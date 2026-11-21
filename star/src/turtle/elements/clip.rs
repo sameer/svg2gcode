@@ -228,7 +228,8 @@ mod tests {
 
     #[hegel::test]
     fn clip_preserves_variant_soundness_completeness_and_continuity(tc: TestCase) {
-        const CLIP_BOUNDS: Box2D<f64> = Box2D::new(Point::new(-20.0, -20.0), Point::new(20.0, 20.0));
+        const CLIP_BOUNDS: Box2D<f64> =
+            Box2D::new(Point::new(-20.0, -20.0), Point::new(20.0, 20.0));
         const CMD_BOUNDS: Box2D<f64> = Box2D::new(Point::new(-30.0, -30.0), Point::new(30.0, 30.0));
 
         let clip_rect = tc.draw(rect_in(CLIP_BOUNDS, 2.0));
@@ -293,8 +294,10 @@ mod tests {
 
     #[hegel::test]
     fn clip_outside_is_empty_and_disjoint_regions_split(tc: TestCase) {
-        const CLIP_BOUNDS: Box2D<f64> = Box2D::new(Point::new(-10.0, -10.0), Point::new(10.0, 10.0));
-        const OUTSIDE_BOUNDS: Box2D<f64> = Box2D::new(Point::new(15.0, 15.0), Point::new(30.0, 30.0));
+        const CLIP_BOUNDS: Box2D<f64> =
+            Box2D::new(Point::new(-10.0, -10.0), Point::new(10.0, 10.0));
+        const OUTSIDE_BOUNDS: Box2D<f64> =
+            Box2D::new(Point::new(15.0, 15.0), Point::new(30.0, 30.0));
 
         let clip_rect = tc.draw(rect_in(CLIP_BOUNDS, 2.0));
         let outside_cmd = tc.draw(draw_command(OUTSIDE_BOUNDS));
@@ -349,7 +352,8 @@ mod tests {
 
     #[hegel::test]
     fn clip_stack_nested_intersection_and_pop(tc: TestCase) {
-        const CLIP_BOUNDS: Box2D<f64> = Box2D::new(Point::new(-20.0, -20.0), Point::new(20.0, 20.0));
+        const CLIP_BOUNDS: Box2D<f64> =
+            Box2D::new(Point::new(-20.0, -20.0), Point::new(20.0, 20.0));
         const CMD_BOUNDS: Box2D<f64> = Box2D::new(Point::new(-25.0, -25.0), Point::new(25.0, 25.0));
 
         let first_rect = tc.draw(rect_in(CLIP_BOUNDS, 2.0));
