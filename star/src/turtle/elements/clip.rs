@@ -199,7 +199,8 @@ mod tests {
                         lo = m1;
                     }
                 }
-                best_sq = best_sq.min((command.sample(f64::midpoint(lo, hi)) - target).square_length());
+                best_sq =
+                    best_sq.min((command.sample(f64::midpoint(lo, hi)) - target).square_length());
             }
         }
         best_sq.sqrt()
