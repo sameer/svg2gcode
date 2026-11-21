@@ -110,10 +110,13 @@ pub fn draw_command(tc: &TestCase, bounds: Box2D<f64>) -> DrawCommand {
 /// Axis-aligned rectangle within `bounds` with width and height >= `min_extent`.
 #[hegel::composite]
 pub fn rect_in(tc: &TestCase, bounds: Box2D<f64>, min_extent: f64) -> Box2D<f64> {
-    let corners: [Point<f64>; 2] = tc.draw(gs::arrays(point_in(bounds)));
-    let rect = Box2D::from_points(corners);
-    tc.assume(rect.width() >= min_extent && rect.height() >= min_extent);
-    rect
+    let width = tc.draw(coord(min_extent, bounds.width()));
+    let height = tc.draw(coord(min_extent, bounds.height()));
+    let min = tc.draw(point_in(Box2D::new(
+        bounds.min,
+        point(bounds.max.x - width, bounds.max.y - height),
+    )));
+    Box2D::new(min, min + vector(width, height))
 }
 
 #[hegel::composite]

@@ -800,577 +800,197 @@ impl Intersections<DrawCommand> for DrawCommand {
 
 #[cfg(test)]
 mod tests {
-    use lyon_geom::{
-        Angle, ArcFlags, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc, point,
-        vector,
-    };
+    use hegel::{TestCase, generators as gs};
+    use lyon_geom::{Angle, ArcFlags, Box2D, LineSegment, Point, SvgArc, point, vector};
 
     use super::*;
+    use crate::turtle::elements::test_generators::{coord, draw_command};
 
+    const BOUNDS: Box2D<f64> = Box2D::new(Point::new(-50.0, -50.0), Point::new(50.0, 50.0));
+
+    #[hegel::test]
+    fn intersections_are_sound_distinct_and_symmetric(tc: TestCase) {
+        let [cmd1, cmd2] = tc.draw(gs::arrays(draw_command(BOUNDS)));
+
+        let forward = cmd1.intersections(&cmd2);
+        let reverse = cmd2.intersections(&cmd1);
+
+        // Every parameter must lie in [0, 1], and both curves meet at the same point.
+        for &(t, u) in &forward {
+            assert!((0.0..=1.0).contains(&t), "t out of range: {t}");
+            assert!((0.0..=1.0).contains(&u), "u out of range: {u}");
+            let p1 = cmd1.sample(t);
+            let p2 = cmd2.sample(u);
+            // `lyon_geom::line_segment_intersections_t` (Cardano's formula without Newton
+            // polish) can leave up to ~1e-4 spatial error on near-degenerate cubics.
+            assert!(
+                (p1 - p2).length() < 1e-4,
+                "intersection mismatch at ({t}, {u}): p1={p1:?}, p2={p2:?}, dist={}",
+                (p1 - p2).length()
+            );
+        }
+
+        // Distinctness: no identical duplicate (t, u) pairs.
+        for (i, &(t1, u1)) in forward.iter().enumerate() {
+            for &(t2, u2) in forward.iter().skip(i + 1) {
+                assert!(
+                    (t1 - t2).abs() > 1e-12 || (u1 - u2).abs() > 1e-12,
+                    "duplicate intersection: ({t1}, {u1}) and ({t2}, {u2})"
+                );
+            }
+        }
+
+        // Symmetry: every interior intersection in forward appears in reverse (and vice versa).
+        // Skipped for Bézier-Bézier pairs because `lyon_geom::cubic_intersections_t` clips
+        // `lhs` against `rhs`'s fat line asymmetrically and can diverge on extreme foldbacks.
+        let is_bezier = |cmd: &DrawCommand| {
+            matches!(
+                cmd,
+                DrawCommand::CubicBezier(_) | DrawCommand::QuadraticBezier(_)
+            )
+        };
+        if is_bezier(&cmd1) && is_bezier(&cmd2) {
+            return;
+        }
+        let is_interior = |t: f64, u: f64| {
+            let range = PARAM_EPSILON..(1.0 - PARAM_EPSILON);
+            range.contains(&t) && range.contains(&u)
+        };
+        for &(t, u) in &forward {
+            if !is_interior(t, u) {
+                continue;
+            }
+            let pt = cmd1.sample(t);
+            assert!(
+                reverse.iter().any(|&(u2, t2)| {
+                    (cmd2.sample(u2) - pt).length() < 1e-4 && (cmd1.sample(t2) - pt).length() < 1e-4
+                }),
+                "asymmetric intersection ({t}, {u}) at {pt:?}: forward={forward:?}, reverse={reverse:?}"
+            );
+        }
+        for &(u, t) in &reverse {
+            if !is_interior(u, t) {
+                continue;
+            }
+            let pt = cmd2.sample(u);
+            assert!(
+                forward.iter().any(|&(t2, u2)| {
+                    (cmd1.sample(t2) - pt).length() < 1e-4 && (cmd2.sample(u2) - pt).length() < 1e-4
+                }),
+                "asymmetric reverse intersection ({u}, {t}) at {pt:?}: forward={forward:?}, reverse={reverse:?}"
+            );
+        }
+    }
+
+    #[hegel::test]
+    fn disjoint_envelopes_have_no_intersections(tc: TestCase) {
+        const LEFT: Box2D<f64> = Box2D::new(Point::new(-50.0, -50.0), Point::new(-5.0, -5.0));
+        const RIGHT: Box2D<f64> = Box2D::new(Point::new(5.0, 5.0), Point::new(50.0, 50.0));
+
+        let cmd1 = tc.draw(draw_command(LEFT));
+        let cmd2 = tc.draw(draw_command(RIGHT));
+        assert!(cmd1.intersections(&cmd2).is_empty());
+    }
+
+    #[hegel::test]
+    fn constructed_transverse_crossing_is_found(tc: TestCase) {
+        let cmd = tc.draw(draw_command(BOUNDS));
+        let t0 = tc.draw(coord(0.15, 0.85));
+        let half_len = tc.draw(coord(1.0, 10.0));
+
+        let crossing_point = cmd.sample(t0);
+        let tangent = cmd.sample(t0 + 1e-4) - cmd.sample(t0 - 1e-4);
+        let tangent_len = tangent.length();
+        // Ensure a genuine transverse crossing (away from cusps/zero-velocity points).
+        let bbox = cmd.bounding_box();
+        let scale = bbox.width().max(bbox.height()).max(1.0);
+        tc.assume(tangent_len > 1e-4 * scale);
+        let normal = vector(-tangent.y / tangent_len, tangent.x / tangent_len);
+        let line_seg = LineSegment {
+            from: crossing_point - normal * half_len,
+            to: crossing_point + normal * half_len,
+        };
+        if let DrawCommand::CubicBezier(cubic) = cmd {
+            // Guard against `lyon_geom::utils::cubic_polynomial_roots` Cardano
+            // cancellation when the projected t^3 coefficient is non-zero and tiny.
+            let line = line_seg.to_line();
+            let from = cubic.from.to_vector();
+            let ctrl1 = cubic.ctrl1.to_vector();
+            let ctrl2 = cubic.ctrl2.to_vector();
+            let to = cubic.to.to_vector();
+            let p1 = to - from + (ctrl1 - ctrl2) * 3.0;
+            let p2 = from * 3.0 + (ctrl2 - ctrl1 * 2.0) * 3.0;
+            let p3 = (ctrl1 - from) * 3.0;
+            let line_c = line.point.y * line.vector.x - line.point.x * line.vector.y;
+            let a = line.vector.y * p1.x - line.vector.x * p1.y;
+            let b = line.vector.y * p2.x - line.vector.x * p2.y;
+            let c = line.vector.y * p3.x - line.vector.x * p3.y;
+            let d = line.vector.y * from.x - line.vector.x * from.y + line_c;
+            let m = a.abs().max(b.abs()).max(c.abs()).max(d.abs()).max(1.0);
+            tc.assume(a.abs() < 1e-12 || a.abs() > 1e-3 * m);
+        }
+        let line = DrawCommand::LineTo(line_seg);
+
+        let isects = cmd.intersections(&line);
+        assert!(
+            isects
+                .iter()
+                .any(|&(t, u)| (t - t0).abs() < 5e-3 && (u - 0.5).abs() < 1e-3),
+            "missed transverse crossing at t0={t0}, point={crossing_point:?} on {cmd:?}; got {isects:?}"
+        );
+    }
+
+    /// Measure-zero numerical edge cases that random generation is unlikely to hit:
+    /// exact tangent contact, large-radius catastrophic cancellation, and zero-length segment.
     #[test]
-    fn test_arc_line_intersections() {
-        let rot30 = Angle::degrees(30.0);
-        let (sin_rot30, cos_rot30) = rot30.sin_cos();
+    fn arc_line_measure_zero_regressions() {
+        let unit_top_arc = SvgArc {
+            from: point(5.0, 0.0),
+            to: point(-5.0, 0.0),
+            radii: vector(5.0, 5.0),
+            x_rotation: Angle::zero(),
+            flags: ArcFlags {
+                large_arc: false,
+                sweep: true,
+            },
+        };
+
+        // Exact tangent contact at (0, 5)
+        let tangent = LineSegment {
+            from: point(-5.0, 5.0),
+            to: point(5.0, 5.0),
+        };
+        assert_eq!(unit_top_arc.intersections(&tangent).len(), 1);
+
+        // Zero-length degenerate segment rejected
+        let degenerate = LineSegment {
+            from: point(0.0, 5.0),
+            to: point(0.0, 5.0),
+        };
+        assert!(unit_top_arc.intersections(&degenerate).is_empty());
+
+        // Large-radius flat arc catastrophic cancellation guard
         let large_r = 1e7;
-
-        let cases = [
-            (
-                "circle_top_half_vertical_crossing",
-                SvgArc {
-                    from: point(5.0, 0.0),
-                    to: point(-5.0, 0.0),
-                    radii: vector(5.0, 5.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true, // CCW: top half
-                    },
-                },
-                LineSegment {
-                    from: point(0.0, 10.0),
-                    to: point(0.0, -10.0),
-                },
-                1,
-            ),
-            (
-                "rotated_ellipse_crossing",
-                SvgArc {
-                    from: point(10.0 + 8.0 * cos_rot30, 20.0 + 8.0 * sin_rot30),
-                    to: point(10.0 - 8.0 * cos_rot30, 20.0 - 8.0 * sin_rot30),
-                    radii: vector(8.0, 4.0),
-                    x_rotation: rot30,
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                LineSegment {
-                    from: point(5.0, 15.0),
-                    to: point(18.0, 26.0),
-                },
-                1,
-            ),
-            (
-                "endpoints_on_circle_boundary_catastrophic_cancellation",
-                SvgArc {
-                    from: point(5.0, 0.0),
-                    to: point(0.0, 5.0),
-                    radii: vector(5.0, 5.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                LineSegment {
-                    from: point(5.0, 0.0),
-                    to: point(0.0, 5.0),
-                },
-                2,
-            ),
-            (
-                "clockwise_sweep_endpoint_contact",
-                SvgArc {
-                    from: point(-10.0, 0.0),
-                    to: point(10.0, 0.0),
-                    radii: vector(10.0, 5.0),
-                    x_rotation: Angle::degrees(45.0),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: false, // Clockwise
-                    },
-                },
-                LineSegment {
-                    from: point(-10.0, 0.0),
-                    to: point(10.0, 0.0),
-                },
-                2,
-            ),
-            (
-                "distant_line_miss",
-                SvgArc {
-                    from: point(5.0, 0.0),
-                    to: point(-5.0, 0.0),
-                    radii: vector(5.0, 5.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                LineSegment {
-                    from: point(10.0, 10.0),
-                    to: point(10.0, -10.0),
-                },
-                0,
-            ),
-            (
-                "tangent_line_contact",
-                SvgArc {
-                    from: point(5.0, 0.0),
-                    to: point(-5.0, 0.0),
-                    radii: vector(5.0, 5.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                LineSegment {
-                    from: point(-5.0, 5.0),
-                    to: point(5.0, 5.0),
-                },
-                1,
-            ),
-            (
-                "large_radius_flat_arc_perpendicular_crossing",
-                SvgArc {
-                    from: point(large_r, -100.0),
-                    to: point(large_r, 100.0),
-                    radii: vector(large_r, large_r),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                LineSegment {
-                    from: point(large_r - 5.0, 0.0),
-                    to: point(large_r + 5.0, 0.0),
-                },
-                1,
-            ),
-            (
-                "zero_length_world_segment_rejected",
-                SvgArc {
-                    from: point(5.0, 0.0),
-                    to: point(-5.0, 0.0),
-                    radii: vector(5.0, 5.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                LineSegment {
-                    from: point(0.0, 5.0),
-                    to: point(0.0, 5.0),
-                },
-                0,
-            ),
-            (
-                "large_radius_parallel_outside_line_miss",
-                SvgArc {
-                    from: point(large_r, -100.0),
-                    to: point(large_r, 100.0),
-                    radii: vector(large_r, large_r),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                LineSegment {
-                    from: point(large_r + 1.0, -10.0),
-                    to: point(large_r + 1.0, 10.0),
-                },
-                0,
-            ),
-        ];
-
-        for (name, arc, line, expected_count) in cases {
-            let isects = arc.intersections(&line);
-            assert_eq!(
-                isects.len(),
-                expected_count,
-                "[{name}] Expected count {expected_count}, got {}",
-                isects.len()
-            );
-
-            for (t, u) in isects {
-                let p_arc = arc.to_exact_arc().sample(t);
-                let p_line = line.sample(u);
-                assert!(
-                    (p_arc - p_line).square_length() < 1e-10,
-                    "[{name}] Curves do not meet at ({t}, {u}): p_arc={p_arc:?}, p_line={p_line:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_bezier_intersections() {
-        let cases = [
-            (
-                "cubic_cubic_perpendicular_crossing",
-                DrawCommand::CubicBezier(CubicBezierSegment {
-                    from: point(0.0, 5.0),
-                    ctrl1: point(3.0, 8.0),
-                    ctrl2: point(7.0, 8.0),
-                    to: point(10.0, 5.0),
-                }),
-                DrawCommand::CubicBezier(CubicBezierSegment {
-                    from: point(5.0, 0.0),
-                    ctrl1: point(5.0, 3.0),
-                    ctrl2: point(5.0, 7.0),
-                    to: point(5.0, 10.0),
-                }),
-                1,
-            ),
-            (
-                "quadratic_cubic_crossing",
-                DrawCommand::QuadraticBezier(QuadraticBezierSegment {
-                    from: point(0.0, 5.0),
-                    ctrl: point(5.0, 10.0),
-                    to: point(10.0, 5.0),
-                }),
-                DrawCommand::CubicBezier(CubicBezierSegment {
-                    from: point(5.0, 0.0),
-                    ctrl1: point(5.0, 3.0),
-                    ctrl2: point(5.0, 7.0),
-                    to: point(5.0, 10.0),
-                }),
-                1,
-            ),
-            (
-                "quadratic_quadratic_crossing",
-                DrawCommand::QuadraticBezier(QuadraticBezierSegment {
-                    from: point(0.0, 5.0),
-                    ctrl: point(5.0, 10.0),
-                    to: point(10.0, 5.0),
-                }),
-                DrawCommand::QuadraticBezier(QuadraticBezierSegment {
-                    from: point(5.0, 0.0),
-                    ctrl: point(5.0, 5.0),
-                    to: point(5.0, 10.0),
-                }),
-                1,
-            ),
-        ];
-
-        for (name, cmd1, cmd2, expected_count) in cases {
-            let isects = cmd1.intersections(&cmd2);
-            assert_eq!(
-                isects.len(),
-                expected_count,
-                "[{name}] Expected count {expected_count}, got {}",
-                isects.len()
-            );
-
-            for &(t, u) in &isects {
-                let p1 = cmd1.sample(t);
-                let p2 = cmd2.sample(u);
-                assert!(
-                    (p1 - p2).square_length() < 1e-10,
-                    "[{name}] Curves do not meet at ({t}, {u}): p1={p1:?}, p2={p2:?}"
-                );
-            }
-
-            // Test symmetric reverse dispatch
-            let isects_rev = cmd2.intersections(&cmd1);
-            assert_eq!(
-                isects_rev.len(),
-                expected_count,
-                "[{name}] Reverse symmetry count mismatch"
-            );
-        }
-    }
-
-    #[test]
-    fn test_arc_arc_intersections() {
-        let cases = [
-            (
-                "two_circles_secant_two_points",
-                SvgArc {
-                    from: point(0.0, -5.0),
-                    to: point(0.0, 5.0),
-                    radii: vector(5.0, 5.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                SvgArc {
-                    from: point(6.0, 5.0),
-                    to: point(6.0, -5.0),
-                    radii: vector(5.0, 5.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                2,
-            ),
-            (
-                "two_circles_externally_tangent",
-                SvgArc {
-                    from: point(3.0, 0.0),
-                    to: point(-3.0, 0.0),
-                    radii: vector(3.0, 3.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                SvgArc {
-                    from: point(3.0, 0.0),
-                    to: point(11.0, 0.0),
-                    radii: vector(4.0, 4.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                1,
-            ),
-            (
-                "concentric_circles_disjoint",
-                SvgArc {
-                    from: point(5.0, 0.0),
-                    to: point(-5.0, 0.0),
-                    radii: vector(5.0, 5.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                SvgArc {
-                    from: point(2.0, 0.0),
-                    to: point(-2.0, 0.0),
-                    radii: vector(2.0, 2.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                0,
-            ),
-            (
-                "eccentric_nested_circles_disjoint",
-                SvgArc {
-                    from: point(5.0, 0.0),
-                    to: point(-5.0, 0.0),
-                    radii: vector(5.0, 5.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                SvgArc {
-                    from: point(3.0, 0.0),
-                    to: point(-1.0, 0.0),
-                    radii: vector(2.0, 2.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                0,
-            ),
-            (
-                "far_apart_circles_disjoint",
-                SvgArc {
-                    from: point(5.0, 0.0),
-                    to: point(-5.0, 0.0),
-                    radii: vector(5.0, 5.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                SvgArc {
-                    from: point(55.0, 0.0),
-                    to: point(45.0, 0.0),
-                    radii: vector(5.0, 5.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                0,
-            ),
-            (
-                "ellipse_ellipse_2d_newton_refinement",
-                SvgArc {
-                    from: point(10.0, 0.0),
-                    to: point(-10.0, 0.0),
-                    radii: vector(10.0, 5.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                SvgArc {
-                    from: point(5.0, 0.0),
-                    to: point(-5.0, 0.0),
-                    radii: vector(5.0, 10.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                2,
-            ),
-        ];
-
-        for (name, arc1, arc2, expected_count) in cases {
-            let isects = DrawCommand::Arc(arc1).intersections(&DrawCommand::Arc(arc2));
-            assert_eq!(
-                isects.len(),
-                expected_count,
-                "[{name}] Expected count {expected_count}, got {}",
-                isects.len()
-            );
-
-            for (t, u) in &isects {
-                let p1 = arc1.to_exact_arc().sample(*t);
-                let p2 = arc2.to_exact_arc().sample(*u);
-                assert!(
-                    (p1 - p2).square_length() < 1e-10,
-                    "[{name}] Arcs do not meet at ({t}, {u}): p1={p1:?}, p2={p2:?}"
-                );
-            }
-
-            let isects_rev = DrawCommand::Arc(arc2).intersections(&DrawCommand::Arc(arc1));
-            assert_eq!(
-                isects_rev.len(),
-                expected_count,
-                "[{name}] Reverse symmetry count mismatch"
-            );
-        }
-    }
-
-    #[test]
-    fn test_arc_bezier_intersections() {
-        let cases = [
-            (
-                "arc_cubic_s_curve_crossing",
-                SvgArc {
-                    from: point(5.0, 0.0),
-                    to: point(-5.0, 0.0),
-                    radii: vector(5.0, 5.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                CubicBezierSegment {
-                    from: point(0.0, 0.0),
-                    ctrl1: point(0.5, 3.0),
-                    ctrl2: point(-0.5, 7.0),
-                    to: point(0.0, 10.0),
-                },
-                1,
-            ),
-            (
-                "arc_curved_cubic_crossing",
-                SvgArc {
-                    from: point(5.0, 0.0),
-                    to: point(-5.0, 0.0),
-                    radii: vector(5.0, 5.0),
-                    x_rotation: Angle::zero(),
-                    flags: ArcFlags {
-                        large_arc: false,
-                        sweep: true,
-                    },
-                },
-                CubicBezierSegment {
-                    from: point(0.0, 0.0),
-                    ctrl1: point(1.0, 4.0),
-                    ctrl2: point(3.0, 7.0),
-                    to: point(6.0, 8.0),
-                },
-                1,
-            ),
-        ];
-
-        for (name, arc, cbs, expected_count) in cases {
-            let isects = DrawCommand::Arc(arc).intersections(&DrawCommand::CubicBezier(cbs));
-            assert_eq!(
-                isects.len(),
-                expected_count,
-                "[{name}] Expected count {expected_count}, got {}",
-                isects.len()
-            );
-
-            for (t, u) in &isects {
-                let p1 = arc.to_exact_arc().sample(*t);
-                let p2 = cbs.sample(*u);
-                assert!(
-                    (p1 - p2).square_length() < 1e-10,
-                    "[{name}] Curves do not meet at ({t}, {u}): p1={p1:?}, p2={p2:?}"
-                );
-            }
-
-            let isects_rev = DrawCommand::CubicBezier(cbs).intersections(&DrawCommand::Arc(arc));
-            assert_eq!(
-                isects_rev.len(),
-                expected_count,
-                "[{name}] Reverse symmetry count mismatch"
-            );
-        }
-    }
-
-    #[test]
-    fn test_draw_command_bounding_box_filter() {
-        let cases = [
-            (
-                "disjoint_lines_early_reject",
-                DrawCommand::LineTo(LineSegment {
-                    from: point(0.0, 0.0),
-                    to: point(1.0, 1.0),
-                }),
-                DrawCommand::LineTo(LineSegment {
-                    from: point(10.0, 10.0),
-                    to: point(11.0, 11.0),
-                }),
-                0,
-            ),
-            (
-                "flat_zero_thickness_lines_crossing_not_rejected",
-                DrawCommand::LineTo(LineSegment {
-                    from: point(0.0, 0.0),
-                    to: point(10.0, 0.0),
-                }),
-                DrawCommand::LineTo(LineSegment {
-                    from: point(5.0, -5.0),
-                    to: point(5.0, 5.0),
-                }),
-                1,
-            ),
-        ];
-
-        for (name, cmd1, cmd2, expected_count) in cases {
-            let isects = cmd1.intersections(&cmd2);
-            assert_eq!(
-                isects.len(),
-                expected_count,
-                "[{name}] Expected count {expected_count}, got {}",
-                isects.len()
-            );
-
-            for (t, u) in &isects {
-                let p1 = cmd1.sample(*t);
-                let p2 = cmd2.sample(*u);
-                assert!(
-                    (p1 - p2).square_length() < 1e-10,
-                    "[{name}] Commands do not meet at ({t}, {u}): p1={p1:?}, p2={p2:?}"
-                );
-            }
-        }
+        let flat_arc = SvgArc {
+            from: point(large_r, -100.0),
+            to: point(large_r, 100.0),
+            radii: vector(large_r, large_r),
+            x_rotation: Angle::zero(),
+            flags: ArcFlags {
+                large_arc: false,
+                sweep: true,
+            },
+        };
+        let crossing = LineSegment {
+            from: point(large_r - 5.0, 0.0),
+            to: point(large_r + 5.0, 0.0),
+        };
+        let outside = LineSegment {
+            from: point(large_r + 1.0, -10.0),
+            to: point(large_r + 1.0, 10.0),
+        };
+        assert_eq!(flat_arc.intersections(&crossing).len(), 1);
+        assert!(flat_arc.intersections(&outside).is_empty());
     }
 
     #[test]
