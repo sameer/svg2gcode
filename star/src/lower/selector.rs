@@ -1,5 +1,7 @@
 //! Really rough implementation of CSS selectors for node filtering.
 //!
+//! TODO: + / ~ support
+//!
 //! <https://developer.mozilla.org/en-US/docs/Web/CSS/Guides/Selectors>
 
 use roxmltree::Node;
@@ -342,215 +344,315 @@ impl AttributeSelector {
 
 #[cfg(test)]
 mod tests {
+    use hegel::{TestCase, generators as gs};
+
     use super::*;
+    use crate::lower::test_generators::{CLASSES, IDS, LABEL_VALS, TAGS, svg_doc};
 
-    #[test]
-    fn test_parse() {
-        // (selector, whether expected to parse successfully)
-        let cases: &[(&str, bool)] = &[
-            // types
-            ("path", true),
-            ("g", true),
-            ("svg", true),
-            // id & class
-            ("#layer1", true),
-            ("g#layer1", true),
-            (".cut", true),
-            ("path.cut", true),
-            // attributes
-            ("[id]", true),
-            ("[id=foo]", true),
-            ("[id=\"foo bar\"]", true),
-            ("[style*=\"display:none\"]", true),
-            ("[inkscape\\:label=\"Layer 1\"]", true),
-            ("[inkscape:label=\"Layer 1\"]", false),
-            ("g\\#layer1", true),
-            // combinators
-            ("g path", true),
-            ("g > path", true),
-            ("g.layer1 > path.cut", true),
-            // selector list
-            ("path, rect", true),
-            ("path,rect", true),
-            (".cut, .engrave, #border", true),
-            // pseudo-classes
-            (":not(.draft)", true),
-            ("path:not(.draft)", true),
-            (":is(path, rect)", true),
-            (":is(path, rect):not(.draft)", true),
-            (":not(path, rect)", true),
-            (":has(path)", true),
-            (":has(path.cut)", true),
-            (":has(> path)", true),
-            (":has(:not(.draft))", true),
-            (":has(:is(path, rect))", true),
-            // :has() inside :has() is forbidden
-            (":has(:has(path))", false),
-            (":has(:is(:has(path)))", false),
-            (":has(:not(:has(path)))", false),
-            // errors
-            ("", false),
-            (",", false),
-            ("path >", false),
-        ];
-
-        for &(input, ok) in cases {
-            let result = SelectorList::parse(input);
-            if ok {
-                result.unwrap_or_else(|e| panic!("expected parse ok for {input:?}: {e}"));
-            } else {
-                assert!(result.is_err(), "expected parse error for {input:?}");
+    #[hegel::composite]
+    fn simple_selector(tc: &TestCase, depth: u8, allow_has: bool) -> String {
+        let max_choice = if depth > 0 {
+            if allow_has { 7 } else { 6 }
+        } else {
+            4
+        };
+        match tc.draw(gs::integers::<u8>().min_value(0).max_value(max_choice)) {
+            // anything
+            0 => "*".to_string(),
+            // element tag
+            1 => tc.draw(gs::sampled_from(TAGS)).to_string(),
+            // by id
+            2 => format!("#{}", tc.draw(gs::sampled_from(IDS))),
+            // by class
+            3 => format!(".{}", tc.draw(gs::sampled_from(CLASSES))),
+            // by attribute value
+            4 => {
+                let val = tc.draw(gs::sampled_from(LABEL_VALS));
+                if tc.draw(gs::booleans()) {
+                    format!("[inkscape\\:label=\"{val}\"]")
+                } else {
+                    format!("[data-k*=\"{val}\"]")
+                }
+            }
+            // needs a nested selector
+            5 => format!(":not({})", tc.draw(selector_list(depth - 1, allow_has))),
+            // needs a nested selector
+            6 => format!(":is({})", tc.draw(selector_list(depth - 1, allow_has))),
+            _ => {
+                // parent combinator
+                let prefix = if tc.draw(gs::booleans()) { "> " } else { "" };
+                format!(
+                    ":has({prefix}{})",
+                    tc.draw(complex_selector(depth - 1, false))
+                )
             }
         }
     }
 
-    #[test]
-    fn test_match() {
-        let svg = r#"<svg xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape">
-            <g id="layer1" inkscape:label="Layer 1">
-                <path id="p-cut"    class="cut"/>
-                <path id="p-draft"  class="draft"/>
-                <g id="nested">
-                    <path id="p-nested"/>
-                </g>
-            </g>
-            <path   id="p-outer"  style="display:none"/>
-            <rect   id="r-draft"  class="draft"/>
-            <circle id="c1"/>
-        </svg>"#;
-        let doc = roxmltree::Document::parse(svg).unwrap();
+    #[hegel::composite]
+    fn compound_selector(tc: &TestCase, depth: u8, allow_has: bool) -> String {
+        let parts = tc.draw(
+            gs::vecs(simple_selector(depth, allow_has))
+                .min_size(1)
+                .max_size(2),
+        );
+        parts.concat()
+    }
 
-        // (selector, node id in fixture, expected match result)
-        let cases: &[(&str, &str, bool)] = &[
-            // type selector
-            ("path", "p-cut", true),
-            ("path", "r-draft", false),
-            ("circle", "c1", true),
-            // id selector
-            ("#layer1", "layer1", true),
-            ("#layer1", "p-cut", false),
-            // class selector
-            (".cut", "p-cut", true),
-            (".cut", "p-draft", false),
-            (".draft", "r-draft", true),
-            // attribute selector
-            ("[style*=\"display:none\"]", "p-outer", true),
-            ("[style*=\"display:none\"]", "r-draft", false),
-            ("[inkscape\\:label=\"Layer 1\"]", "layer1", true),
-            ("[inkscape\\:label=\"Layer 1\"]", "p-cut", false),
-            // descendant combinator — p-cut is inside layer1, p-outer is not
-            ("#layer1 path", "p-cut", true),
-            ("#layer1 path", "p-nested", true),
-            ("#layer1 path", "p-outer", false),
-            // child combinator — p-cut is a direct child of layer1
-            ("#layer1 > path", "p-cut", true),
-            ("#layer1 > path", "p-nested", false), // nested is child of g#nested
-            // `#layer1 *` matches descendants of layer1, not layer1 itself
-            ("#layer1 *", "p-cut", true),
-            ("#layer1 *", "p-outer", false),
-            ("#layer1", "p-cut", false), // per-node: layer1 ≠ p-cut
-            // :not()
-            (":not(.draft)", "p-cut", true),
-            (":not(.draft)", "p-draft", false),
-            (":not(.draft)", "r-draft", false),
-            ("path:not(.draft)", "p-cut", true),
-            ("path:not(.draft)", "p-draft", false),
-            ("path:not(.draft)", "r-draft", false), // rect, not path
-            // :is()
-            (":is(path, rect)", "p-cut", true),
-            (":is(path, rect)", "r-draft", true),
-            (":is(path, rect)", "c1", false),
-            // :is() + :not() AND grouping
-            (":is(path, rect):not(.draft)", "p-cut", true),
-            (":is(path, rect):not(.draft)", "r-draft", false),
-            (":is(path, rect):not(.draft)", "c1", false),
-            // :not() with selector list
-            (":not(path, rect)", "c1", true),
-            (":not(path, rect)", "p-cut", false),
-            (":not(path, rect)", "r-draft", false),
-            // :has() — matches the container, not the descendant
-            (":has(path)", "layer1", true), // layer1 contains paths
-            (":has(path)", "p-cut", false), // p-cut has no path descendants
-            (":has(path)", "c1", false),
-            (":has(.cut)", "layer1", true),
-            (":has(.cut)", "nested", false), // nested only contains p-nested (no class)
-            (":has(> path)", "layer1", true), // layer1 has direct child paths
-            (":has(> path)", "nested", true), // nested has direct child p-nested
-            ("g:has(path.cut)", "layer1", true), // g containing path.cut
-            ("g:has(path.cut)", "nested", false), // nested has no path.cut
-            // selector list (OR)
-            ("path, rect", "p-cut", true),
-            ("path, rect", "r-draft", true),
-            ("path, rect", "c1", false),
-        ];
+    #[hegel::composite]
+    fn complex_selector(tc: &TestCase, depth: u8, allow_has: bool) -> String {
+        let mut out = tc.draw(compound_selector(depth, allow_has));
+        let extra = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+        for _ in 0..extra {
+            out.push_str(tc.draw(gs::sampled_from(&[" ", " > "])));
+            out.push_str(&tc.draw(compound_selector(depth, allow_has)));
+        }
+        out
+    }
 
-        for &(selector, id, expected) in cases {
-            let sel = SelectorList::parse(selector)
-                .unwrap_or_else(|e| panic!("parse failed for {selector:?}: {e}"));
-            let node = doc
-                .root()
-                .descendants()
-                .find(|n| n.attribute("id") == Some(id))
-                .unwrap_or_else(|| panic!("no node with id={id:?} in fixture"));
-            let got = sel.matches(node);
-            assert_eq!(
-                got, expected,
-                "selector={selector:?} node={id:?}: expected {expected}, got {got}"
+    #[hegel::composite]
+    fn selector_list(tc: &TestCase, depth: u8, allow_has: bool) -> String {
+        let items = tc.draw(
+            gs::vecs(complex_selector(depth, allow_has))
+                .min_size(1)
+                .max_size(2),
+        );
+        items.join(", ")
+    }
+
+    #[hegel::test]
+    fn parse_accepts_valid_and_rejects_nested_has(tc: TestCase) {
+        let valid = tc.draw(selector_list(2, true));
+        assert!(
+            SelectorList::parse(&valid).is_ok(),
+            "generated valid selector failed to parse: {valid:?}"
+        );
+
+        let inner = tc.draw(complex_selector(0, false));
+        for nested in [
+            format!(":has(:has({inner}))"),
+            format!(":has(:is(:has({inner})))"),
+            format!(":has(:not(:has({inner})))"),
+        ] {
+            assert!(
+                SelectorList::parse(&nested).is_err(),
+                "nested :has() must be rejected: {nested:?}"
             );
         }
     }
 
-    #[test]
-    fn test_descendant_backtracking() {
-        let svg = r#"<svg>
-            <g class="a">
-                <g class="b">
-                    <g class="b">
-                        <path id="p1"/>
-                    </g>
-                </g>
-            </g>
-        </svg>"#;
-        let doc = roxmltree::Document::parse(svg).unwrap();
-        let sel = SelectorList::parse(".a > .b path").unwrap();
-        let p1 = doc
-            .root()
-            .descendants()
-            .find(|n| n.attribute("id") == Some("p1"))
-            .unwrap();
-        assert!(sel.matches(p1));
+    #[hegel::test]
+    fn boolean_and_combinator_laws(tc: TestCase) {
+        let xml = tc.draw(svg_doc(3)).to_xml();
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+
+        let s1_str = tc.draw(complex_selector(1, true));
+        let s2_str = tc.draw(complex_selector(1, true));
+        let a_str = tc.draw(compound_selector(0, false));
+        let b_str = tc.draw(compound_selector(0, false));
+
+        let star = SelectorList::parse("*").unwrap();
+        let s1 = SelectorList::parse(&s1_str).unwrap();
+        let s2 = SelectorList::parse(&s2_str).unwrap();
+        let not_s1 = SelectorList::parse(&format!(":not({s1_str})")).unwrap();
+        let or_list = SelectorList::parse(&format!("{s1_str}, {s2_str}")).unwrap();
+        let is_list = SelectorList::parse(&format!(":is({s1_str}, {s2_str})")).unwrap();
+        let and_list = SelectorList::parse(&format!(":is({s1_str}):is({s2_str})")).unwrap();
+        let a = SelectorList::parse(&a_str).unwrap();
+        let b = SelectorList::parse(&b_str).unwrap();
+        let child = SelectorList::parse(&format!("{a_str} > {b_str}")).unwrap();
+        let desc = SelectorList::parse(&format!("{a_str} {b_str}")).unwrap();
+
+        for node in doc.descendants().filter(roxmltree::Node::is_element) {
+            assert!(star.matches(node));
+
+            let m1 = s1.matches(node);
+            let m2 = s2.matches(node);
+            assert_eq!(not_s1.matches(node), !m1);
+            assert_eq!(or_list.matches(node), m1 || m2);
+            assert_eq!(is_list.matches(node), m1 || m2);
+            assert_eq!(and_list.matches(node), m1 && m2);
+
+            let expected_child = b.matches(node)
+                && node
+                    .parent()
+                    .filter(roxmltree::Node::is_element)
+                    .is_some_and(|p| a.matches(p));
+            assert_eq!(child.matches(node), expected_child);
+
+            let expected_desc = b.matches(node)
+                && std::iter::successors(node.parent(), roxmltree::Node::parent)
+                    .filter(roxmltree::Node::is_element)
+                    .any(|anc| a.matches(anc));
+            assert_eq!(desc.matches(node), expected_desc);
+
+            if child.matches(node) {
+                assert!(desc.matches(node));
+            }
+        }
     }
 
-    #[test]
-    fn test_has_scoping_does_not_match_host() {
-        let svg = r#"<svg>
-            <g id="direct">
-                <path/>
-            </g>
-            <g id="nested">
-                <g>
-                    <path/>
-                </g>
-            </g>
-        </svg>"#;
-        let doc = roxmltree::Document::parse(svg).unwrap();
-        let direct = doc
-            .root()
-            .descendants()
-            .find(|n| n.attribute("id") == Some("direct"))
-            .unwrap();
-        let nested = doc
-            .root()
-            .descendants()
-            .find(|n| n.attribute("id") == Some("nested"))
-            .unwrap();
+    #[hegel::test]
+    fn has_scoping_matches_strict_descendants_only(tc: TestCase) {
+        let xml = tc.draw(svg_doc(3)).to_xml();
+        let doc = roxmltree::Document::parse(&xml).unwrap();
 
-        let sel = SelectorList::parse(":has(g > path)").unwrap();
-        assert!(!sel.matches(direct));
-        assert!(sel.matches(nested));
+        let a_str = tc.draw(compound_selector(0, false));
+        let b_str = tc.draw(compound_selector(0, false));
 
-        let sel_child = SelectorList::parse(":has(> g > path)").unwrap();
-        assert!(!sel_child.matches(direct));
-        assert!(sel_child.matches(nested));
+        let a = SelectorList::parse(&a_str).unwrap();
+        let b = SelectorList::parse(&b_str).unwrap();
+        let has_desc = SelectorList::parse(&format!(":has({b_str})")).unwrap();
+        let has_child = SelectorList::parse(&format!(":has(> {b_str})")).unwrap();
+        let has_nested_pair = SelectorList::parse(&format!(":has({a_str} > {b_str})")).unwrap();
+        let has_direct_pair = SelectorList::parse(&format!(":has(> {a_str} > {b_str})")).unwrap();
+
+        for node in doc.descendants().filter(roxmltree::Node::is_element) {
+            let strict_descendants: Vec<_> = node
+                .descendants()
+                .skip(1)
+                .filter(roxmltree::Node::is_element)
+                .collect();
+
+            assert_eq!(
+                has_desc.matches(node),
+                strict_descendants.iter().any(|&d| b.matches(d))
+            );
+            assert_eq!(
+                has_child.matches(node),
+                node.children()
+                    .filter(roxmltree::Node::is_element)
+                    .any(|c| b.matches(c))
+            );
+            // `a` must also be a strict descendant of `node`
+            assert_eq!(
+                has_nested_pair.matches(node),
+                strict_descendants.iter().any(|&d| {
+                    b.matches(d)
+                        && d.parent().is_some_and(|p| {
+                            p != node && strict_descendants.contains(&p) && a.matches(p)
+                        })
+                })
+            );
+            assert_eq!(
+                has_direct_pair.matches(node),
+                strict_descendants.iter().any(|&d| {
+                    b.matches(d)
+                        && d.parent()
+                            .is_some_and(|p| p.parent() == Some(node) && a.matches(p))
+                })
+            );
+        }
+    }
+
+    #[hegel::composite]
+    fn ascii_token(tc: &TestCase) -> String {
+        let bytes: [u8; 3] = tc.draw(gs::arrays(
+            gs::integers::<u8>().min_value(b'a').max_value(b'z'),
+        ));
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[hegel::test]
+    fn attribute_selector_laws(tc: TestCase) {
+        let xml = tc.draw(svg_doc(3)).to_xml();
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+
+        let needle = tc.draw(gs::sampled_from(&[
+            "foo", "bar", "Layer", "1", "display", "baz", "none",
+        ]));
+
+        let presence_sel = SelectorList::parse("[data-k]").unwrap();
+        let namespaced_presence_sel = SelectorList::parse("[inkscape\\:label]").unwrap();
+        let equal_sel = SelectorList::parse(&format!("[data-k=\"{needle}\"]")).unwrap();
+        let includes_sel = SelectorList::parse(&format!("[data-k~=\"{needle}\"]")).unwrap();
+        let dash_match_sel = SelectorList::parse(&format!("[data-k|=\"{needle}\"]")).unwrap();
+        let prefix_sel = SelectorList::parse(&format!("[data-k^=\"{needle}\"]")).unwrap();
+        let suffix_sel = SelectorList::parse(&format!("[data-k$=\"{needle}\"]")).unwrap();
+        let substring_sel = SelectorList::parse(&format!("[data-k*=\"{needle}\"]")).unwrap();
+
+        let op = tc.draw(gs::sampled_from(&["=", "~=", "|=", "^=", "$=", "*="]));
+        let double_quoted = SelectorList::parse(&format!("[data-k{op}\"{needle}\"]")).unwrap();
+        let single_quoted = SelectorList::parse(&format!("[data-k{op}'{needle}']")).unwrap();
+        let unquoted = SelectorList::parse(&format!("[data-k{op}{needle}]")).unwrap();
+        let namespaced =
+            SelectorList::parse(&format!("[inkscape\\:label{op}\"{needle}\"]")).unwrap();
+
+        for node in doc.descendants().filter(roxmltree::Node::is_element) {
+            let has_attr = presence_sel.matches(node);
+            assert_eq!(namespaced_presence_sel.matches(node), has_attr);
+
+            let matches_equal = equal_sel.matches(node);
+            let matches_includes = includes_sel.matches(node);
+            let matches_dash_match = dash_match_sel.matches(node);
+            let matches_prefix = prefix_sel.matches(node);
+            let matches_suffix = suffix_sel.matches(node);
+            let matches_substring = substring_sel.matches(node);
+
+            // Assert by implication. If A, then X, Y, Z must necessarily be true.
+            if matches_equal {
+                assert!(
+                    matches_includes
+                        && matches_dash_match
+                        && matches_prefix
+                        && matches_suffix
+                        && matches_substring
+                );
+            }
+            if matches_dash_match {
+                assert!(matches_prefix);
+            }
+            if matches_includes || matches_prefix || matches_suffix {
+                assert!(matches_substring);
+            }
+            if matches_substring {
+                assert!(has_attr);
+            }
+
+            let expected = double_quoted.matches(node);
+            assert_eq!(single_quoted.matches(node), expected);
+            assert_eq!(unquoted.matches(node), expected);
+            assert_eq!(namespaced.matches(node), expected);
+        }
+    }
+
+    #[hegel::test]
+    fn attribute_selector_operator_witnesses(tc: TestCase) {
+        let [first, second, third] = tc.draw(gs::arrays(ascii_token()));
+        tc.assume(first != second && second != third && first != third);
+
+        let xml = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><g id="dash" v="{first}-{second}"/><g id="words" v="{first} {second} {third}"/><g id="concat" v="{first}{second}"/></svg>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let node_by_id = |id: &str| {
+            doc.descendants()
+                .find(|node| node.attribute("id") == Some(id))
+                .unwrap()
+        };
+        let matches = |node, selector: &str| SelectorList::parse(selector).unwrap().matches(node);
+
+        let dash_node = node_by_id("dash");
+        assert!(matches(dash_node, &format!("[v|={first}]")));
+        assert!(matches(dash_node, &format!("[v^={first}]")));
+        assert!(matches(dash_node, &format!("[v$={second}]")));
+        assert!(!matches(dash_node, &format!("[v={first}]")));
+        assert!(!matches(dash_node, &format!("[v~={first}]")));
+        assert!(!matches(dash_node, &format!("[v|={second}]")));
+
+        let words_node = node_by_id("words");
+        assert!(matches(words_node, &format!("[v~={second}]")));
+        assert!(matches(words_node, &format!("[v*={second}]")));
+        assert!(!matches(words_node, &format!("[v={second}]")));
+        assert!(!matches(words_node, &format!("[v^={second}]")));
+        assert!(!matches(words_node, &format!("[v$={second}]")));
+        assert!(!matches(words_node, &format!("[v|={second}]")));
+
+        let concat_node = node_by_id("concat");
+        assert!(matches(concat_node, &format!("[v^={first}]")));
+        assert!(matches(concat_node, &format!("[v$={second}]")));
+        assert!(!matches(concat_node, &format!("[v|={first}]")));
+        assert!(!matches(concat_node, &format!("[v~={first}]")));
+        assert!(!matches(concat_node, &format!("[v={first}]")));
     }
 }

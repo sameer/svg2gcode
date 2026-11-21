@@ -28,6 +28,8 @@ mod elements;
 mod length_serde;
 mod selector;
 mod style;
+#[cfg(test)]
+pub(crate) mod test_generators;
 mod transform;
 mod units;
 mod visit;
@@ -369,5 +371,47 @@ mod test {
             serde_json::to_string(&options).unwrap(),
             r#"{"dimensions":[{"number":4.0,"unit":"Mm"},null]}"#
         );
+    }
+}
+
+#[cfg(test)]
+mod pipeline_tests {
+    use hegel::{TestCase, generators as gs};
+
+    use super::{test_generators::svg_doc, *};
+
+    #[hegel::test]
+    fn svg_to_turtle_emits_finite_strokes(tc: TestCase) {
+        let xml = tc.draw(svg_doc(3)).to_xml();
+        let doc = Document::parse(&xml).unwrap();
+
+        let coord_sys = if tc.draw(gs::booleans()) {
+            CoordinateSystem::YUp
+        } else {
+            CoordinateSystem::YDown
+        };
+        let optimize_path_order = tc.draw(gs::booleans());
+        let config = ConversionConfig {
+            optimize_path_order,
+            ..ConversionConfig::default()
+        };
+
+        let turtle = svg_to_turtle(
+            &doc,
+            &config,
+            ConversionOptions::default(),
+            StrokeCollectingTurtle::default(),
+            coord_sys,
+        );
+        for stroke in turtle.into_strokes() {
+            let bb = stroke.bounding_box();
+            assert!(
+                bb.min.x.is_finite()
+                    && bb.min.y.is_finite()
+                    && bb.max.x.is_finite()
+                    && bb.max.y.is_finite(),
+                "non-finite stroke bbox {bb:?} from SVG:\n{xml}"
+            );
+        }
     }
 }
