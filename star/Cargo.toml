@@ -44,4 +44,4 @@ optional = true
 
 [dev-dependencies]
 hegeltest = "0.54.1"
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }

@@ -312,61 +312,62 @@ fn node_name<'input>(node: Node<'_, 'input>, attr_to_print: Option<&str>) -> Cow
 
 #[cfg(all(test, feature = "serde"))]
 mod test {
+    use hegel::{TestCase, generators as gs};
     use svgtypes::LengthUnit;
 
     use super::*;
 
-    #[test]
-    fn serde_conversion_options_is_correct() {
-        let default_struct = ConversionOptions::default();
-        let default_json = r#"{"dimensions":[null,null]}"#;
+    const ALL_LENGTH_UNITS: [LengthUnit; 10] = [
+        LengthUnit::None,
+        LengthUnit::Em,
+        LengthUnit::Ex,
+        LengthUnit::Px,
+        LengthUnit::In,
+        LengthUnit::Cm,
+        LengthUnit::Mm,
+        LengthUnit::Pt,
+        LengthUnit::Pc,
+        LengthUnit::Percent,
+    ];
 
-        assert_eq!(
-            serde_json::to_string(&default_struct).unwrap(),
-            default_json
-        );
-        assert_eq!(
-            serde_json::from_str::<ConversionOptions>(default_json).unwrap(),
-            default_struct
-        );
+    #[hegel::composite]
+    fn optional_length(tc: &TestCase) -> Option<Length> {
+        tc.draw(gs::booleans()).then(|| {
+            let number = tc.draw(
+                gs::floats::<f64>()
+                    .allow_nan(false)
+                    .allow_infinity(false)
+                    .allow_subnormal(false),
+            );
+            let unit = tc.draw(gs::sampled_from(&ALL_LENGTH_UNITS));
+            Length { number, unit }
+        })
+    }
+
+    #[hegel::test]
+    fn serde_conversion_options_roundtrip(tc: TestCase) {
+        let options = ConversionOptions {
+            dimensions: tc.draw(gs::arrays(optional_length())),
+        };
+        let json = serde_json::to_string(&options).unwrap();
+        let decoded: ConversionOptions = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, options);
     }
 
     #[test]
-    fn serde_conversion_options_with_single_dimension_is_correct() {
-        let mut r#struct = ConversionOptions::default();
-        r#struct.dimensions[0] = Some(Length {
-            number: 4.,
-            unit: LengthUnit::Mm,
-        });
-        let json = r#"{"dimensions":[{"number":4.0,"unit":"Mm"},null]}"#;
-
-        assert_eq!(serde_json::to_string(&r#struct).unwrap(), json);
-        assert_eq!(
-            serde_json::from_str::<ConversionOptions>(json).unwrap(),
-            r#struct
-        );
-    }
-
-    #[test]
-    fn serde_conversion_options_with_both_dimensions_is_correct() {
-        let r#struct = ConversionOptions {
+    fn serde_conversion_options_wire_format() {
+        let options = ConversionOptions {
             dimensions: [
                 Some(Length {
-                    number: 4.,
+                    number: 4.0,
                     unit: LengthUnit::Mm,
                 }),
-                Some(Length {
-                    number: 10.5,
-                    unit: LengthUnit::In,
-                }),
+                None,
             ],
         };
-        let json = r#"{"dimensions":[{"number":4.0,"unit":"Mm"},{"number":10.5,"unit":"In"}]}"#;
-
-        assert_eq!(serde_json::to_string(&r#struct).unwrap(), json);
         assert_eq!(
-            serde_json::from_str::<ConversionOptions>(json).unwrap(),
-            r#struct
+            serde_json::to_string(&options).unwrap(),
+            r#"{"dimensions":[{"number":4.0,"unit":"Mm"},null]}"#
         );
     }
 }
