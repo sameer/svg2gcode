@@ -240,15 +240,19 @@ impl CombinatorSelector {
                     Combinator::Child => node.parent() == Some(root),
                 });
         };
-        rightmost.matches(node) && self.matches_left(self.rest.len() - 1, node, scope)
+        rightmost.matches(node) && self.matches_left(self.rest.as_slice(), node, scope)
     }
 
-    fn matches_left(&self, idx: usize, current: Node, scope: Option<(Node, &Combinator)>) -> bool {
-        let (combinator, _) = &self.rest[idx];
-        let target = if idx == 0 {
-            &self.first
-        } else {
-            &self.rest[idx - 1].1
+    fn matches_left(
+        &self,
+        rest_slice: &[(Combinator, CompoundSelector)],
+        current: Node,
+        scope: Option<(Node, &Combinator)>,
+    ) -> bool {
+        let (target, combinator) = match rest_slice {
+            [.., second_last, last] => (&second_last.1, &last.0),
+            [last] => (&self.first, &last.0),
+            [] => unreachable!(),
         };
 
         let satisfied = |candidate: Node| {
@@ -256,14 +260,20 @@ impl CombinatorSelector {
                 if candidate == root {
                     return false;
                 }
-                if idx == 0
+                if rest_slice.len() == 1
                     && matches!(leading, Combinator::Child)
                     && candidate.parent() != Some(root)
                 {
                     return false;
                 }
             }
-            target.matches(candidate) && (idx == 0 || self.matches_left(idx - 1, candidate, scope))
+            target.matches(candidate)
+                && (rest_slice.len() == 1
+                    || self.matches_left(
+                        rest_slice.split_last().expect("non-empty").1,
+                        candidate,
+                        scope,
+                    ))
         };
 
         match combinator {

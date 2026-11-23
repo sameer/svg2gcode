@@ -307,8 +307,10 @@ mod tests {
             </svg>
         "#;
         let strokes = collect_strokes(svg);
-        assert_eq!(strokes.len(), 1);
-        let ((sx, sy), (ex, ey)) = stroke_endpoints(&strokes[0]);
+        let [stroke] = strokes.as_slice() else {
+            panic!("not length 1");
+        };
+        let ((sx, sy), (ex, ey)) = stroke_endpoints(stroke);
         assert_approx(sx, 20.0);
         assert_approx(sy, 50.0);
         assert_approx(ex, 50.0);
@@ -329,9 +331,11 @@ mod tests {
             </svg>
         "#;
         let strokes = collect_strokes(svg);
-        assert_eq!(strokes.len(), 2);
-        let ((s0x, _), (e0x, _)) = stroke_endpoints(&strokes[0]);
-        let ((s1x, _), (e1x, _)) = stroke_endpoints(&strokes[1]);
+        let [s0, s1] = strokes.as_slice() else {
+            panic!("not length 2");
+        };
+        let ((s0x, _), (e0x, _)) = stroke_endpoints(s0);
+        let ((s1x, _), (e1x, _)) = stroke_endpoints(s1);
         assert_approx(s0x, 10.0);
         assert_approx(e0x, 30.0);
         assert_approx(s1x, 60.0);
@@ -356,8 +360,10 @@ mod tests {
             </svg>
         "#;
         let strokes = collect_strokes(svg);
-        assert_eq!(strokes.len(), 1);
-        let ((sx, _), (ex, _)) = stroke_endpoints(&strokes[0]);
+        let [stroke] = strokes.as_slice() else {
+            panic!("not length 1");
+        };
+        let ((sx, _), (ex, _)) = stroke_endpoints(stroke);
         assert_approx(sx, 30.0);
         assert_approx(ex, 60.0);
     }
@@ -376,8 +382,10 @@ mod tests {
             </svg>
         "##;
         let strokes = collect_strokes(svg);
-        assert_eq!(strokes.len(), 1);
-        let ((sx, _), (ex, _)) = stroke_endpoints(&strokes[0]);
+        let [stroke] = strokes.as_slice() else {
+            panic!("not length 1");
+        };
+        let ((sx, _), (ex, _)) = stroke_endpoints(stroke);
         assert_approx(sx, 20.0);
         assert_approx(ex, 40.0);
     }
@@ -399,8 +407,10 @@ mod tests {
             "#
         );
         let nonzero_strokes = collect_strokes(&svg_nonzero);
-        assert_eq!(nonzero_strokes.len(), 1);
-        let ((sx, _), (ex, _)) = stroke_endpoints(&nonzero_strokes[0]);
+        let [nonzero_stroke] = nonzero_strokes.as_slice() else {
+            panic!("not length 1");
+        };
+        let ((sx, _), (ex, _)) = stroke_endpoints(nonzero_stroke);
         assert_approx(sx, 10.0);
         assert_approx(ex, 90.0);
 
@@ -417,9 +427,12 @@ mod tests {
             "#
         );
         let evenodd_strokes = collect_strokes(&svg_evenodd);
+        let [evenodd_stroke_0, evenodd_stroke_1] = evenodd_strokes.as_slice() else {
+            panic!("not length 2");
+        };
         assert_eq!(evenodd_strokes.len(), 2);
-        let ((s0x, _), (e0x, _)) = stroke_endpoints(&evenodd_strokes[0]);
-        let ((s1x, _), (e1x, _)) = stroke_endpoints(&evenodd_strokes[1]);
+        let ((s0x, _), (e0x, _)) = stroke_endpoints(evenodd_stroke_0);
+        let ((s1x, _), (e1x, _)) = stroke_endpoints(evenodd_stroke_1);
         assert_approx(s0x, 10.0);
         assert_approx(e0x, 30.0);
         assert_approx(s1x, 70.0);
@@ -466,8 +479,10 @@ mod tests {
             </svg>
         "#;
         let strokes = collect_strokes(svg);
-        assert_eq!(strokes.len(), 1);
-        let ((sx, sy), (ex, ey)) = stroke_endpoints(&strokes[0]);
+        let [stroke] = strokes.as_slice() else {
+            panic!("not length 1");
+        };
+        let ((sx, sy), (ex, ey)) = stroke_endpoints(stroke);
         assert_approx(sx, 30.0);
         assert_approx(sy, 30.0);
         assert_approx(ex, 50.0);
@@ -529,9 +544,11 @@ mod tests {
             </svg>
         "#;
         let strokes = collect_strokes(svg);
-        assert_eq!(strokes.len(), 2);
-        let ((s0x, _), (e0x, _)) = stroke_endpoints(&strokes[0]);
-        let ((s1x, _), (e1x, _)) = stroke_endpoints(&strokes[1]);
+        let [s0, s1] = strokes.as_slice() else {
+            panic!("not length 2");
+        };
+        let ((s0x, _), (e0x, _)) = stroke_endpoints(s0);
+        let ((s1x, _), (e1x, _)) = stroke_endpoints(s1);
         assert_approx(s0x, 20.0);
         assert_approx(e0x, 50.0);
         assert_approx(s1x, 0.0);
