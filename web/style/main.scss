@@ -39,3 +39,57 @@ div.input-group,
 div.has-icon-right {
   flex: auto;
 }
+
+details.help {
+  margin: -0.2rem 0 0.8rem;
+  font-size: 0.7rem;
+
+  summary {
+    cursor: pointer;
+    color: #5755d9;
+    user-select: none;
+
+    &::before {
+      content: "? ";
+      font-weight: bold;
+    }
+  }
+
+  .help-body {
+    margin-top: 0.4rem;
+    padding: 0.5rem 0.75rem;
+    border-left: 0.15rem solid #5755d9;
+    background: #f7f8f9;
+
+    p,
+    ul {
+      margin: 0 0 0.5rem;
+    }
+
+    li {
+      margin-top: 0.15rem;
+    }
+
+    ul {
+      margin-left: 1rem;
+    }
+
+    code {
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    table {
+      width: 100%;
+      margin-bottom: 0.5rem;
+      border-collapse: collapse;
+      font-size: inherit;
+
+      td {
+        padding: 0.15rem 0.3rem;
+        vertical-align: top;
+        border-bottom: 1px solid #e7e9ed;
+      }
+    }
+  }
+}

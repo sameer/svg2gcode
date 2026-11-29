@@ -22,9 +22,11 @@ use crate::{
 };
 
 mod editors;
+mod help;
 mod inputs;
 
 use editors::{BeginSequenceInput, EndSequenceInput, ToolOffSequenceInput, ToolOnSequenceInput};
+use help::{CleanupHelp, SelectorFilterHelp};
 use inputs::{
     BedHeightInput, BedWidthInput, DpiInput, FeedrateInput, FitAreaHeightInput, FitAreaWidthInput,
     MinShapeSizeInput, OriginXInput, OriginYInput, SelectorFilterInput, SimplifyInput,
@@ -226,12 +228,16 @@ pub fn settings_form() -> Html {
                     </div>
                     <div class="column col-12">
                         <SelectorFilterInput/>
+                        <SelectorFilterHelp/>
                     </div>
                     <div class="column col-6 col-sm-12">
                         <MinShapeSizeInput/>
                     </div>
                     <div class="column col-6 col-sm-12">
                         <SimplifyInput/>
+                    </div>
+                    <div class="column col-12">
+                        <CleanupHelp/>
                     </div>
                     <div class="column col-12">
                         <ToolOnSequenceInput/>

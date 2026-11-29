@@ -690,3 +690,23 @@ pub fn card(props: &CardProps) -> Html {
         </div>
     }
 }
+
+#[derive(Properties, PartialEq, Clone)]
+pub struct HelpProps {
+    pub title: &'static str,
+    #[prop_or_default]
+    pub children: Children,
+}
+
+/// Collapsible help text, closed until clicked.
+#[function_component(Help)]
+pub fn help(props: &HelpProps) -> Html {
+    html! {
+        <details class="help">
+            <summary>{ props.title }</summary>
+            <div class="help-body">
+                { for props.children.iter() }
+            </div>
+        </details>
+    }
+}
