@@ -134,3 +134,48 @@ pub fn selector_filter_input() -> Html {
         </FormGroup>
     }
 }
+
+/// Defines inputs for optional millimeter settings, where an empty field means disabled.
+macro_rules! optional_mm_input {
+    ($($name: ident { $label: literal, $desc: literal, $field: ident, })*) => {
+        $(
+            paste! {
+                #[function_component([<$name Input>])]
+                pub fn [<$name:snake:lower _input>]() -> Html {
+                    let app_state = use_store_value::<AppState>();
+                    let (form_state, form_dispatch) = use_store::<FormState>();
+                    let oninput = form_dispatch.reduce_mut_callback_with(|state, event: InputEvent| {
+                        let value = event.target_unchecked_into::<HtmlInputElement>().value();
+                        state.$field = if value.trim().is_empty() {
+                            None
+                        } else {
+                            Some(value.trim().parse::<f64>())
+                        };
+                    });
+                    html! {
+                        <FormGroup success={form_state.$field.as_ref().map(Result::is_ok)}>
+                            <Input<f64, ParseFloatError> label=$label desc=$desc
+                                default={app_state.settings.conversion.inner.$field}
+                                parsed={form_state.$field.clone()}
+                                oninput={oninput}
+                            />
+                        </FormGroup>
+                    }
+                }
+            }
+        )*
+    };
+}
+
+optional_mm_input! {
+    MinShapeSize {
+        "Minimum shape size (mm)",
+        "Skip paths smaller than this in both width and height, such as dithering specks. Leave empty to disable.",
+        min_shape_size,
+    }
+    Simplify {
+        "Simplify (mm)",
+        "Remove detail finer than this, such as tracing wobble. Around your pen width is a good start. Leave empty to disable.",
+        simplify,
+    }
+}

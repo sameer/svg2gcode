@@ -15,6 +15,7 @@ use crate::turtle::elements::{DrawCommand, FillRule, Stroke, clip::ClipStack};
 /// Intermediate representation of elements used by a [`Turtle`].
 pub mod elements;
 
+mod cleanup;
 mod collect;
 mod dpi;
 
@@ -22,8 +23,8 @@ mod preprocess;
 mod svg_preview;
 
 pub use self::{
-    collect::StrokeCollectingTurtle, dpi::DpiConvertingTurtle, preprocess::PreprocessTurtle,
-    svg_preview::SvgPreviewTurtle,
+    cleanup::CleanupTurtle, collect::StrokeCollectingTurtle, dpi::DpiConvertingTurtle,
+    preprocess::PreprocessTurtle, svg_preview::SvgPreviewTurtle,
 };
 
 /// The coordinate system expected by a [`Turtle`] implementation.
