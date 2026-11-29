@@ -326,3 +326,57 @@ fn issue_105_optimize_path_order_does_not_shrink_output() {
     optimized_values.sort_by(f64::total_cmp);
     assert_eq!(normal_values, optimized_values);
 }
+
+fn convert_with(input: &str, inner: ConversionConfig) -> Vec<Token<'_>> {
+    let gcode_config = GCodeConfig {
+        inner,
+        ..GCodeConfig::default()
+    };
+    let document = roxmltree::Document::parse(input).unwrap();
+    let machine = Machine::new(SupportedFunctionality::default(), None, None, None, None);
+    svg_to_gcode(
+        &document,
+        &gcode_config,
+        ConversionOptions::default(),
+        machine,
+    )
+}
+
+/// [`ConversionConfig::fill_as_outline`] draws filled shapes as if they were stroked.
+#[test]
+fn fill_as_outline_matches_stroked_equivalent() {
+    let filled = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="20mm" viewBox="0 0 20 20">
+        <path d="M 2,2 H 18 V 18 H 2 Z M 6,6 V 14 H 14 V 6 Z" fill="#123456" fill-rule="evenodd"/>
+        <rect x="1" y="1" width="3" height="3"/>
+        <circle cx="10" cy="10" r="2" fill="none" stroke="red"/>
+        <circle cx="15" cy="15" r="1" fill="none"/>
+    </svg>"##;
+    let stroked = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="20mm" viewBox="0 0 20 20">
+        <path d="M 2,2 H 18 V 18 H 2 Z M 6,6 V 14 H 14 V 6 Z" fill="none" stroke="black"/>
+        <rect x="1" y="1" width="3" height="3" fill="none" stroke="black"/>
+        <circle cx="10" cy="10" r="2" fill="none" stroke="red"/>
+        <circle cx="15" cy="15" r="1" fill="none"/>
+    </svg>"#;
+
+    let outlined = convert_with(
+        filled,
+        ConversionConfig {
+            fill_as_outline: true,
+            ..ConversionConfig::default()
+        },
+    );
+    assert_close(outlined, convert_with(stroked, ConversionConfig::default()));
+
+    // Off by default: only the explicitly stroked circle is drawn.
+    let default = convert_with(filled, ConversionConfig::default());
+    let only_circle = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="20mm" viewBox="0 0 20 20">
+        <path d="M 2,2 H 18 V 18 H 2 Z M 6,6 V 14 H 14 V 6 Z" fill="none"/>
+        <rect x="1" y="1" width="3" height="3" fill="none"/>
+        <circle cx="10" cy="10" r="2" fill="none" stroke="red"/>
+        <circle cx="15" cy="15" r="1" fill="none"/>
+    </svg>"#;
+    assert_close(
+        default,
+        convert_with(only_circle, ConversionConfig::default()),
+    );
+}
