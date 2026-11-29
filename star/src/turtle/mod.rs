@@ -770,6 +770,91 @@ mod tests {
         }
     }
 
+    /// [`ConversionConfig::fit_to_area`] uniformly scales the drawing into the area at the origin.
+    #[test]
+    fn test_fit_to_area_scales_and_positions_drawing() {
+        #[derive(Debug, Default)]
+        struct BoundsTurtle {
+            bounds: Option<lyon_geom::Box2D<f64>>,
+        }
+        impl Turtle for BoundsTurtle {
+            fn begin(&mut self) {}
+            fn end(&mut self) {}
+            fn stroke(&mut self, stroke: Stroke) {
+                let b = stroke.bounding_box();
+                self.bounds = Some(match self.bounds {
+                    Some(old) => lyon_geom::Box2D::from_points([old.min, old.max, b.min, b.max]),
+                    None => b,
+                });
+            }
+            fn fill(&mut self, _shape: Shape) {}
+            #[cfg(feature = "image")]
+            fn image(&mut self, _image: super::elements::RasterImage) {}
+        }
+
+        // A 40mm x 20mm rectangle offset inside a 100mm page.
+        let doc = roxmltree::Document::parse(
+            r#"<svg width="100mm" height="100mm" viewBox="0 0 100 100"
+                xmlns="http://www.w3.org/2000/svg">
+                <path d="M 30,30 H 70 V 50 H 30 Z" fill="none" stroke="black"/></svg>"#,
+        )
+        .unwrap();
+
+        for (area, origin, expected_min, expected_max) in [
+            // Width-limited: 40 -> 200 (scale 5), height becomes 100
+            (
+                [Some(200.), Some(150.)],
+                [Some(0.), Some(0.)],
+                point(0., 0.),
+                point(200., 100.),
+            ),
+            // Height-limited, scaling down: 20 -> 10 (scale 0.5)
+            (
+                [Some(200.), Some(10.)],
+                [Some(5.), Some(7.)],
+                point(5., 7.),
+                point(25., 17.),
+            ),
+            // Only width constrained, empty origin axes treated as 0
+            (
+                [Some(80.), None],
+                [None, None],
+                point(0., 0.),
+                point(80., 40.),
+            ),
+        ] {
+            for shrink_only in [false, true] {
+                // Shrink-only keeps the 40mm x 20mm size when the drawing already fits.
+                let (expected_min, expected_max) =
+                    if shrink_only && expected_max.x - expected_min.x > 40. {
+                        (expected_min, expected_min + lyon_geom::vector(40., 20.))
+                    } else {
+                        (expected_min, expected_max)
+                    };
+                let config = ConversionConfig {
+                    fit_to_area: area,
+                    fit_shrink_only: shrink_only,
+                    origin,
+                    ..ConversionConfig::default()
+                };
+                let bounds = svg_to_turtle(
+                    &doc,
+                    &config,
+                    ConversionOptions::default(),
+                    BoundsTurtle::default(),
+                    CoordinateSystem::YUp,
+                )
+                .bounds
+                .unwrap();
+                assert!(
+                    (bounds.min - expected_min).length() < 1e-6
+                        && (bounds.max - expected_max).length() < 1e-6,
+                    "{area:?} {origin:?} shrink_only={shrink_only}: expected {expected_min:?}..{expected_max:?}, got {bounds:?}"
+                );
+            }
+        }
+    }
+
     /// [`ConversionConfig::origin`] shifts overflowing geometry relative to the coordinate system.
     #[test]
     fn test_origin_adheres_to_coordinate_system() {

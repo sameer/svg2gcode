@@ -80,4 +80,28 @@ form_input! {
         origin => 1,
         settings.conversion.inner.origin => 1,
     }
+    FitAreaWidth {
+        "Fit to area width (mm)",
+        "Scale the drawing to fit within this width, preserving aspect ratio. Leave empty to disable.",
+        fit_to_area => 0,
+        settings.conversion.inner.fit_to_area => 0,
+    }
+    FitAreaHeight {
+        "Fit to area height (mm)",
+        "Scale the drawing to fit within this height, preserving aspect ratio. Leave empty to disable.",
+        fit_to_area => 1,
+        settings.conversion.inner.fit_to_area => 1,
+    }
+    BedWidth {
+        "Bed width (mm)",
+        "Width of the machine's bed, starting at X 0. Leave empty to skip checking.",
+        bed_size => 0,
+        settings.machine.bed_size => 0,
+    }
+    BedHeight {
+        "Bed height (mm)",
+        "Height of the machine's bed, starting at Y 0. Leave empty to skip checking.",
+        bed_size => 1,
+        settings.machine.bed_size => 1,
+    }
 }

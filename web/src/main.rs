@@ -14,7 +14,7 @@ use getrandom as _; // activate wasm_js backend for wasm32-unknown-unknown
 use js_sys::Date;
 use log::Level;
 use roxmltree::{Document, ParsingOptions};
-use svg2gcode::{Machine, svg_to_gcode};
+use svg2gcode::{Machine, check_bed_bounds, config::BedCheck, svg_to_gcode_with_bounds};
 use svg2star::{
     lower::{ConversionOptions, svg_to_turtle},
     turtle::{CoordinateSystem, SvgPreviewTurtle},
@@ -64,6 +64,9 @@ fn app() -> Html {
             generating_setter.set(true);
             let mut zip = ZipWriter::new(Cursor::new(vec![]));
             let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+            let mut bed_messages = vec![];
+            let mut zipped_files = 0;
 
             if app_store.svgs.len() > 1 {
                 zip.add_directory("svg2gcode_output", opts).unwrap();
@@ -118,8 +121,31 @@ fn app() -> Html {
                 )
                 .unwrap();
 
-                let program =
-                    svg_to_gcode(&document, &app_store.settings.conversion, options, machine);
+                let (program, bounds) = svg_to_gcode_with_bounds(
+                    &document,
+                    &app_store.settings.conversion,
+                    options,
+                    machine,
+                );
+
+                if let Err(out_of_bounds) =
+                    check_bed_bounds(bounds, app_store.settings.machine.bed_size)
+                {
+                    match app_store.settings.machine.bed_check {
+                        BedCheck::Error => {
+                            bed_messages.push(format!(
+                                "{}: {out_of_bounds}. Skipped, no G-Code was generated.",
+                                svg.filename
+                            ));
+                            continue;
+                        }
+                        BedCheck::Warn => {
+                            log::warn!("{}: {out_of_bounds}", svg.filename);
+                            bed_messages
+                                .push(format!("Warning for {}: {out_of_bounds}.", svg.filename));
+                        }
+                    }
+                }
 
                 let filepath = if app_store.svgs.len() > 1 {
                     PathBuf::from("svg2gcode_output")
@@ -152,6 +178,7 @@ fn app() -> Html {
                         prompt_download(filepath, gcode.as_bytes());
                     }
                     _multiple => {
+                        zipped_files += 1;
                         zip.start_file(filepath.to_string_lossy(), opts).unwrap();
 
                         format_gcode_io(
@@ -172,7 +199,17 @@ fn app() -> Html {
                 }
             }
 
-            if app_store.svgs.len() > 1 {
+            if !bed_messages.is_empty() {
+                let message = format!(
+                    "The drawing does not fit on the machine's bed.\n\n{}\n\nAdjust the bed size, origin, or fit to area in Settings.",
+                    bed_messages.join("\n\n")
+                );
+                if let Some(window) = web_sys::window() {
+                    let _ = window.alert_with_message(&message);
+                }
+            }
+
+            if app_store.svgs.len() > 1 && zipped_files > 0 {
                 zip.set_comment(format!(
                     "Created with svg2gcode: https://sameer.github.io/svg2gcode/\n{}",
                     env!("CARGO_PKG_DESCRIPTION")
