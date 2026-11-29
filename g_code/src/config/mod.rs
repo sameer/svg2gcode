@@ -109,6 +109,25 @@ pub struct MachineConfig {
         serde(default, deserialize_with = "deserialize_string_or_strings")
     )]
     pub end_sequence: Option<String>,
+    /// Width and height of the machine's bed in millimeters, starting at `(0, 0)`.
+    ///
+    /// When set, the drawing is checked against it after conversion (see [`MachineConfig::bed_check`]).
+    /// Setting an axis to `None` disables the check for that axis.
+    pub bed_size: [Option<f64>; 2],
+    /// What to do when the drawing extends past [`MachineConfig::bed_size`].
+    pub bed_check: BedCheck,
+}
+
+/// What to do when the drawing does not fit on the machine's bed.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum BedCheck {
+    /// Refuse to produce g-code.
+    #[default]
+    Error,
+    /// Produce g-code anyway, but warn about it.
+    Warn,
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
