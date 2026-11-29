@@ -27,7 +27,7 @@ mod inputs;
 use editors::{BeginSequenceInput, EndSequenceInput, ToolOffSequenceInput, ToolOnSequenceInput};
 use inputs::{
     BedHeightInput, BedWidthInput, DpiInput, FeedrateInput, FitAreaHeightInput, FitAreaWidthInput,
-    OriginXInput, OriginYInput, ToleranceInput,
+    OriginXInput, OriginYInput, SelectorFilterInput, ToleranceInput,
 };
 
 #[function_component(SettingsForm)]
@@ -59,7 +59,11 @@ pub fn settings_form() -> Html {
             .begin_sequence
             .as_ref()
             .is_some_and(Result::is_err)
-        || form_state.end_sequence.as_ref().is_some_and(Result::is_err);
+        || form_state.end_sequence.as_ref().is_some_and(Result::is_err)
+        || form_state
+            .selector_filter
+            .as_ref()
+            .is_some_and(Result::is_err);
 
     let close_ref = use_node_ref();
 
@@ -215,6 +219,9 @@ pub fn settings_form() -> Html {
                     </div>
                     <div class="column col-12">
                         <DpiInput/>
+                    </div>
+                    <div class="column col-12">
+                        <SelectorFilterInput/>
                     </div>
                     <div class="column col-12">
                         <ToolOnSequenceInput/>

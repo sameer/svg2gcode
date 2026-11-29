@@ -29,6 +29,7 @@ pub struct FormState {
     pub fit_to_area: [Option<Result<f64, ParseFloatError>>; 2],
     pub fit_shrink_only: bool,
     pub fill_as_outline: bool,
+    pub selector_filter: Option<Result<String, String>>,
     pub bed_size: [Option<Result<f64, ParseFloatError>>; 2],
     pub bed_check_warn_only: bool,
 }
@@ -46,6 +47,8 @@ pub enum FormStateConversionError {
     Float(#[from] ParseFloatError),
     #[error("could not parse gcode: {0}")]
     GCode(String),
+    #[error("{0}")]
+    Selector(String),
 }
 
 impl TryInto<Settings> for &FormState {
@@ -62,7 +65,11 @@ impl TryInto<Settings> for &FormState {
                     ],
                     extra_attribute_name: None,
                     optimize_path_order: self.optimize_path_order,
-                    selector_filter: None,
+                    selector_filter: self
+                        .selector_filter
+                        .clone()
+                        .transpose()
+                        .map_err(FormStateConversionError::Selector)?,
                     starting_point: [
                         self.starting_point[0].clone().transpose()?,
                         self.starting_point[1].clone().transpose()?,
@@ -153,6 +160,7 @@ impl From<&Settings> for FormState {
             ],
             fit_shrink_only: settings.conversion.inner.fit_shrink_only,
             fill_as_outline: settings.conversion.inner.fill_as_outline,
+            selector_filter: settings.conversion.inner.selector_filter.clone().map(Ok),
             bed_size: [
                 settings.machine.bed_size[0].map(Ok),
                 settings.machine.bed_size[1].map(Ok),
