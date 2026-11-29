@@ -13,12 +13,12 @@ use g_code::{
     emit::{FormatOptions, format_gcode_io},
     parse::snippet_parser,
 };
-use log::{error, info};
+use log::{error, info, warn};
 use roxmltree::ParsingOptions;
 use svg2gcode::{
-    Machine,
-    config::{ConversionOptions, Settings, SupportedFunctionality, Version},
-    svg_to_gcode,
+    Machine, check_bed_bounds,
+    config::{BedCheck, ConversionOptions, Settings, SupportedFunctionality, Version},
+    svg_to_gcode_with_bounds,
 };
 use svgtypes::LengthListParser;
 
@@ -111,6 +111,73 @@ struct Opt {
     /// Starting point , usefull only if try optimize path
     #[arg(long)]
     starting_point: Option<String>,
+    /// Scale the drawing to fit within an area of this width and height in mm (i.e. 200,150)
+    ///
+    /// The aspect ratio is preserved and the drawing's corner is placed at `--origin`.
+    /// Leave an axis empty to leave it unconstrained (i.e. "200," or ",150").
+    #[arg(long)]
+    fit_to_area: Option<String>,
+    /// With `--fit-to-area`, only shrink drawings that are too large; never enlarge small ones
+    #[arg(long)]
+    fit_shrink_only: Option<bool>,
+    /// Trace the outline of filled shapes that have no stroke, instead of ignoring them
+    ///
+    /// Useful for SVGs traced from images, which are often made of filled shapes only.
+    #[arg(long)]
+    fill_as_outline: Option<bool>,
+    /// Skip paths smaller than this many mm in both width and height (i.e. dithering specks)
+    ///
+    /// Measured on the final drawing, after scaling.
+    #[arg(long)]
+    min_shape_size: Option<f64>,
+    /// Simplify paths to within this many mm of the original, removing detail finer than the pen
+    ///
+    /// Measured on the final drawing, after scaling. Simplified paths use straight lines only.
+    /// A value around your pen width (i.e. 0.3) is a good start.
+    #[arg(long)]
+    simplify: Option<f64>,
+    /// Width and height of the machine's bed in mm (i.e. 300,200), starting at 0,0
+    ///
+    /// The drawing is checked against it after conversion; see `--bed-check`.
+    /// Leave an axis empty to skip checking it (i.e. "300," or ",200").
+    #[arg(long)]
+    bed_size: Option<String>,
+    /// What to do when the drawing goes past the edges of `--bed-size`
+    #[arg(long, value_enum)]
+    bed_check: Option<BedCheckArg>,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum BedCheckArg {
+    /// Refuse to write g-code (default)
+    Error,
+    /// Write g-code anyway and print a warning
+    Warn,
+}
+
+impl From<BedCheckArg> for BedCheck {
+    fn from(arg: BedCheckArg) -> Self {
+        match arg {
+            BedCheckArg::Error => BedCheck::Error,
+            BedCheckArg::Warn => BedCheck::Warn,
+        }
+    }
+}
+
+/// Parses "width,height" in mm, where either may be empty.
+fn parse_area(value: &str, what: &str) -> [Option<f64>; 2] {
+    let mut area = [None; 2];
+    for (i, dimension) in value.split(',').take(2).enumerate() {
+        let dimension = dimension.trim();
+        if !dimension.is_empty() {
+            let dimension = dimension
+                .parse::<f64>()
+                .unwrap_or_else(|_| panic!("could not parse {what} dimension"));
+            assert!(dimension > 0., "{what} dimensions must be positive");
+            area[i] = Some(dimension);
+        }
+    }
+    area
 }
 
 fn main() -> io::Result<()> {
@@ -190,6 +257,32 @@ fn main() -> io::Result<()> {
                     settings.conversion.inner.starting_point[i] = Some(dimension_starting_point);
                 }
             }
+        }
+        if let Some(fit_to_area) = opt.fit_to_area {
+            settings.conversion.inner.fit_to_area = parse_area(&fit_to_area, "area");
+        }
+        if let Some(min_shape_size) = opt.min_shape_size {
+            assert!(
+                min_shape_size >= 0.,
+                "--min-shape-size must not be negative"
+            );
+            settings.conversion.inner.min_shape_size = Some(min_shape_size);
+        }
+        if let Some(simplify) = opt.simplify {
+            assert!(simplify >= 0., "--simplify must not be negative");
+            settings.conversion.inner.simplify = Some(simplify);
+        }
+        if let Some(fill_as_outline) = opt.fill_as_outline {
+            settings.conversion.inner.fill_as_outline = fill_as_outline;
+        }
+        if let Some(fit_shrink_only) = opt.fit_shrink_only {
+            settings.conversion.inner.fit_shrink_only = fit_shrink_only;
+        }
+        if let Some(bed_size) = opt.bed_size {
+            settings.machine.bed_size = parse_area(&bed_size, "bed");
+        }
+        if let Some(bed_check) = opt.bed_check {
+            settings.machine.bed_check = bed_check.into();
         }
 
         if let Some(line_numbers) = opt.line_numbers {
@@ -358,7 +451,20 @@ fn main() -> io::Result<()> {
     )
     .unwrap();
 
-    let program = svg_to_gcode(&document, &settings.conversion, options, machine);
+    let (program, bounds) =
+        svg_to_gcode_with_bounds(&document, &settings.conversion, options, machine);
+
+    if let Err(out_of_bounds) = check_bed_bounds(bounds, settings.machine.bed_size) {
+        match settings.machine.bed_check {
+            BedCheck::Error => {
+                error!(
+                    "{out_of_bounds}. No g-code was written. Try --fit-to-area or --origin to move the drawing onto the bed, or --bed-check warn to write it anyway."
+                );
+                std::process::exit(1);
+            }
+            BedCheck::Warn => warn!("{out_of_bounds}"),
+        }
+    }
 
     if let Some(out_path) = opt.out {
         format_gcode_io(

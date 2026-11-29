@@ -2,7 +2,8 @@ use std::{convert::TryInto, num::ParseFloatError};
 
 use serde::{Deserialize, Serialize};
 use svg2gcode::config::{
-    ConversionConfig, MachineConfig, PostprocessConfig, Settings, SupportedFunctionality, Version,
+    BedCheck, ConversionConfig, MachineConfig, PostprocessConfig, Settings, SupportedFunctionality,
+    Version,
 };
 use svgtypes::Length;
 use thiserror::Error;
@@ -25,6 +26,14 @@ pub struct FormState {
     pub line_numbers: bool,
     pub newline_before_comment: bool,
     pub starting_point: [Option<Result<f64, ParseFloatError>>; 2],
+    pub fit_to_area: [Option<Result<f64, ParseFloatError>>; 2],
+    pub fit_shrink_only: bool,
+    pub fill_as_outline: bool,
+    pub selector_filter: Option<Result<String, String>>,
+    pub min_shape_size: Option<Result<f64, ParseFloatError>>,
+    pub simplify: Option<Result<f64, ParseFloatError>>,
+    pub bed_size: [Option<Result<f64, ParseFloatError>>; 2],
+    pub bed_check_warn_only: bool,
 }
 
 impl Default for FormState {
@@ -40,6 +49,8 @@ pub enum FormStateConversionError {
     Float(#[from] ParseFloatError),
     #[error("could not parse gcode: {0}")]
     GCode(String),
+    #[error("{0}")]
+    Selector(String),
 }
 
 impl TryInto<Settings> for &FormState {
@@ -56,11 +67,23 @@ impl TryInto<Settings> for &FormState {
                     ],
                     extra_attribute_name: None,
                     optimize_path_order: self.optimize_path_order,
-                    selector_filter: None,
+                    selector_filter: self
+                        .selector_filter
+                        .clone()
+                        .transpose()
+                        .map_err(FormStateConversionError::Selector)?,
                     starting_point: [
                         self.starting_point[0].clone().transpose()?,
                         self.starting_point[1].clone().transpose()?,
                     ],
+                    fit_to_area: [
+                        self.fit_to_area[0].clone().transpose()?,
+                        self.fit_to_area[1].clone().transpose()?,
+                    ],
+                    fit_shrink_only: self.fit_shrink_only,
+                    fill_as_outline: self.fill_as_outline,
+                    min_shape_size: self.min_shape_size.clone().transpose()?,
+                    simplify: self.simplify.clone().transpose()?,
                 },
                 tolerance: self.tolerance.clone()?,
                 feedrate: self.feedrate.clone()?,
@@ -89,6 +112,15 @@ impl TryInto<Settings> for &FormState {
                     .clone()
                     .transpose()
                     .map_err(FormStateConversionError::GCode)?,
+                bed_size: [
+                    self.bed_size[0].clone().transpose()?,
+                    self.bed_size[1].clone().transpose()?,
+                ],
+                bed_check: if self.bed_check_warn_only {
+                    BedCheck::Warn
+                } else {
+                    BedCheck::Error
+                },
             },
             postprocess: PostprocessConfig {
                 checksums: self.checksums,
@@ -126,6 +158,20 @@ impl From<&Settings> for FormState {
                 settings.conversion.inner.starting_point[0].map(Ok),
                 settings.conversion.inner.starting_point[1].map(Ok),
             ],
+            fit_to_area: [
+                settings.conversion.inner.fit_to_area[0].map(Ok),
+                settings.conversion.inner.fit_to_area[1].map(Ok),
+            ],
+            fit_shrink_only: settings.conversion.inner.fit_shrink_only,
+            fill_as_outline: settings.conversion.inner.fill_as_outline,
+            selector_filter: settings.conversion.inner.selector_filter.clone().map(Ok),
+            min_shape_size: settings.conversion.inner.min_shape_size.map(Ok),
+            simplify: settings.conversion.inner.simplify.map(Ok),
+            bed_size: [
+                settings.machine.bed_size[0].map(Ok),
+                settings.machine.bed_size[1].map(Ok),
+            ],
+            bed_check_warn_only: settings.machine.bed_check == BedCheck::Warn,
         }
     }
 }
