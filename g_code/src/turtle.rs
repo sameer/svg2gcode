@@ -1,7 +1,7 @@
 use std::{borrow::Cow, fmt::Debug};
 
 use ::g_code::{command, emit::Token};
-use lyon_geom::{LineSegment, Point, SvgArc};
+use lyon_geom::{Box2D, LineSegment, Point, SvgArc};
 use rust_decimal::{Decimal, prelude::*};
 use svg2star::turtle::{
     Turtle,
@@ -18,6 +18,8 @@ pub struct GCodeTurtle<'input> {
     pub feedrate: Decimal,
     pub program: Vec<Token<'input>>,
     last_position: Option<(Decimal, Decimal)>,
+    /// Bounding box of everything drawn with the tool on, in millimeters.
+    pub bounds: Option<Box2D<f64>>,
 }
 
 impl<'input> GCodeTurtle<'input> {
@@ -28,6 +30,7 @@ impl<'input> GCodeTurtle<'input> {
             feedrate,
             program: vec![],
             last_position: None,
+            bounds: None,
         }
     }
     /// Rounds `val` to the number of decimal places in [`Self::tolerance`].
@@ -184,6 +187,11 @@ impl Turtle for GCodeTurtle<'_> {
 
     fn stroke(&mut self, stroke: Stroke) {
         let start = stroke.start_point();
+        let stroke_bounds = stroke.bounding_box();
+        self.bounds = Some(match self.bounds {
+            Some(b) => Box2D::from_points([b.min, b.max, stroke_bounds.min, stroke_bounds.max]),
+            None => stroke_bounds,
+        });
 
         self.tool_off();
 

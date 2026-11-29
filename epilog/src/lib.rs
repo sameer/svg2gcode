@@ -390,6 +390,7 @@ mod tests {
                 optimize_path_order: false,
                 selector_filter: None,
                 starting_point: [None; 2],
+                ..Default::default()
             },
             title: "negative-test".to_string(),
             autofocus: false,
@@ -468,6 +469,7 @@ mod tests {
                 optimize_path_order: false,
                 selector_filter: None,
                 starting_point: [None; 2],
+                ..Default::default()
             },
             title: "negative-image-only-test".to_string(),
             autofocus: false,
@@ -520,6 +522,7 @@ mod tests {
                 optimize_path_order: false,
                 selector_filter: None,
                 starting_point: [None; 2],
+                ..Default::default()
             },
             title: "partial-image-test".to_string(),
             autofocus: false,
