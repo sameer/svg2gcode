@@ -125,6 +125,17 @@ struct Opt {
     /// Useful for SVGs traced from images, which are often made of filled shapes only.
     #[arg(long)]
     fill_as_outline: Option<bool>,
+    /// Skip paths smaller than this many mm in both width and height (i.e. dithering specks)
+    ///
+    /// Measured on the final drawing, after scaling.
+    #[arg(long)]
+    min_shape_size: Option<f64>,
+    /// Simplify paths to within this many mm of the original, removing detail finer than the pen
+    ///
+    /// Measured on the final drawing, after scaling. Simplified paths use straight lines only.
+    /// A value around your pen width (i.e. 0.3) is a good start.
+    #[arg(long)]
+    simplify: Option<f64>,
     /// Width and height of the machine's bed in mm (i.e. 300,200), starting at 0,0
     ///
     /// The drawing is checked against it after conversion; see `--bed-check`.
@@ -249,6 +260,17 @@ fn main() -> io::Result<()> {
         }
         if let Some(fit_to_area) = opt.fit_to_area {
             settings.conversion.inner.fit_to_area = parse_area(&fit_to_area, "area");
+        }
+        if let Some(min_shape_size) = opt.min_shape_size {
+            assert!(
+                min_shape_size >= 0.,
+                "--min-shape-size must not be negative"
+            );
+            settings.conversion.inner.min_shape_size = Some(min_shape_size);
+        }
+        if let Some(simplify) = opt.simplify {
+            assert!(simplify >= 0., "--simplify must not be negative");
+            settings.conversion.inner.simplify = Some(simplify);
         }
         if let Some(fill_as_outline) = opt.fill_as_outline {
             settings.conversion.inner.fill_as_outline = fill_as_outline;

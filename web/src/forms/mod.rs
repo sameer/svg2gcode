@@ -27,7 +27,8 @@ mod inputs;
 use editors::{BeginSequenceInput, EndSequenceInput, ToolOffSequenceInput, ToolOnSequenceInput};
 use inputs::{
     BedHeightInput, BedWidthInput, DpiInput, FeedrateInput, FitAreaHeightInput, FitAreaWidthInput,
-    OriginXInput, OriginYInput, SelectorFilterInput, ToleranceInput,
+    MinShapeSizeInput, OriginXInput, OriginYInput, SelectorFilterInput, SimplifyInput,
+    ToleranceInput,
 };
 
 #[function_component(SettingsForm)]
@@ -63,7 +64,10 @@ pub fn settings_form() -> Html {
         || form_state
             .selector_filter
             .as_ref()
-            .is_some_and(Result::is_err);
+            .is_some_and(Result::is_err)
+        || [&form_state.min_shape_size, &form_state.simplify]
+            .iter()
+            .any(|opt| opt.as_ref().is_some_and(Result::is_err));
 
     let close_ref = use_node_ref();
 
@@ -222,6 +226,12 @@ pub fn settings_form() -> Html {
                     </div>
                     <div class="column col-12">
                         <SelectorFilterInput/>
+                    </div>
+                    <div class="column col-6 col-sm-12">
+                        <MinShapeSizeInput/>
+                    </div>
+                    <div class="column col-6 col-sm-12">
+                        <SimplifyInput/>
                     </div>
                     <div class="column col-12">
                         <ToolOnSequenceInput/>

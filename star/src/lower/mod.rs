@@ -17,8 +17,8 @@ use crate::{
         visit::ExpansionState,
     },
     turtle::{
-        CoordinateSystem, DpiConvertingTurtle, PreprocessTurtle, StrokeCollectingTurtle, Terrarium,
-        Turtle,
+        CleanupTurtle, CoordinateSystem, DpiConvertingTurtle, PreprocessTurtle,
+        StrokeCollectingTurtle, Terrarium, Turtle,
         elements::{Stroke, minimize_travel_time},
     },
 };
@@ -73,6 +73,16 @@ pub struct ConversionConfig {
     ///
     /// Useful for SVGs traced from images, which are often made of filled shapes only.
     pub fill_as_outline: bool,
+    /// Skip paths whose width and height are both smaller than this, in millimeters.
+    ///
+    /// Removes specks such as dithering from traced images. Measured on the final drawing,
+    /// after scaling. `None` disables the behavior.
+    pub min_shape_size: Option<f64>,
+    /// Simplify paths so they stay within this distance of the original, in millimeters.
+    ///
+    /// Removes detail finer than the pen, such as wobble from tracing. Simplified paths are made of
+    /// straight lines only. Measured on the final drawing, after scaling. `None` disables the behavior.
+    pub simplify: Option<f64>,
 }
 
 const fn zero_origin() -> [Option<f64>; 2] {
@@ -91,6 +101,8 @@ impl Default for ConversionConfig {
             fit_to_area: [None; 2],
             fit_shrink_only: false,
             fill_as_outline: false,
+            min_shape_size: None,
+            simplify: None,
         }
     }
 }
@@ -249,7 +261,10 @@ pub fn svg_to_turtle<T: Turtle>(
     };
 
     let mut conversion_visitor = ConversionVisitor {
-        terrarium: Terrarium::new(DpiConvertingTurtle::new(config.dpi, turtle)),
+        terrarium: Terrarium::new(DpiConvertingTurtle::new(
+            config.dpi,
+            CleanupTurtle::new(turtle, config.min_shape_size, config.simplify),
+        )),
         coordinate_system,
         config,
         options: options.clone(),
@@ -287,7 +302,11 @@ pub fn svg_to_turtle<T: Turtle>(
     conversion_visitor.end();
     conversion_visitor.terrarium.pop_transform();
 
-    conversion_visitor.terrarium.finish().into_inner()
+    conversion_visitor
+        .terrarium
+        .finish()
+        .into_inner()
+        .into_inner()
 }
 
 /// Builds a transform (in user units) that uniformly scales the drawing's bounding box `bb` (in mm)
