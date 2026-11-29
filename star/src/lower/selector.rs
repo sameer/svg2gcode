@@ -195,6 +195,20 @@ peg::parser!(grammar selector_parser() for str {
         { RelativeSelectorList(selectors) }
 });
 
+/// Checks that `input` is a selector [`crate::lower::ConversionConfig::selector_filter`] accepts.
+///
+/// Returns a short, human readable error otherwise.
+pub fn validate(input: &str) -> Result<(), String> {
+    selector_parser::selector_list(input)
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "Invalid selector at character {}: expected {}",
+                e.location.column, e.expected
+            )
+        })
+}
+
 impl SelectorList {
     pub fn parse(input: &str) -> Result<Self, String> {
         selector_parser::selector_list(input)
@@ -343,6 +357,14 @@ impl AttributeSelector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_validate() {
+        assert!(validate(r#":not([d^=" M 0.00 0.00 L 683.00 0.00"])"#).is_ok());
+        assert!(validate(r"g > path:not(#\#fafafcff)").is_ok());
+        let err = validate("g >").unwrap_err();
+        assert!(err.starts_with("Invalid selector at character"), "{err}");
+    }
 
     #[test]
     fn test_parse() {

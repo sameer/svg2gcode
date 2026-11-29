@@ -32,6 +32,8 @@ mod transform;
 mod units;
 mod visit;
 
+pub use selector::validate as validate_selector_filter;
+
 /// High-level output configuration
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
