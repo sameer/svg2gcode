@@ -1,6 +1,8 @@
 use std::num::ParseFloatError;
 
 use paste::paste;
+use svg2star::lower::validate_selector_filter;
+use web_sys::HtmlInputElement;
 use yew::prelude::*;
 use yewdux::functional::{use_store, use_store_value};
 
@@ -103,5 +105,32 @@ form_input! {
         "Height of the machine's bed, starting at Y 0. Leave empty to skip checking.",
         bed_size => 1,
         settings.machine.bed_size => 1,
+    }
+}
+
+/// CSS selector choosing which SVG elements are converted. Empty disables filtering.
+#[function_component(SelectorFilterInput)]
+pub fn selector_filter_input() -> Html {
+    let app_state = use_store_value::<AppState>();
+    let (form_state, form_dispatch) = use_store::<FormState>();
+    let oninput = form_dispatch.reduce_mut_callback_with(|state, event: InputEvent| {
+        let value = event.target_unchecked_into::<HtmlInputElement>().value();
+        state.selector_filter = if value.trim().is_empty() {
+            None
+        } else {
+            Some(validate_selector_filter(&value).map(|()| value))
+        };
+    });
+    html! {
+        <FormGroup success={form_state.selector_filter.as_ref().map(Result::is_ok)}>
+            <Input<String, String>
+                label="Selector filter"
+                desc="Only convert SVG elements matching this CSS selector (supports :not, :is and :has). Leave empty to convert everything."
+                placeholder={Some(":not(#background)".to_owned())}
+                default={app_state.settings.conversion.inner.selector_filter.clone()}
+                parsed={form_state.selector_filter.clone()}
+                oninput={oninput}
+            />
+        </FormGroup>
     }
 }
