@@ -120,6 +120,11 @@ struct Opt {
     /// With `--fit-to-area`, only shrink drawings that are too large; never enlarge small ones
     #[arg(long)]
     fit_shrink_only: Option<bool>,
+    /// Trace the outline of filled shapes that have no stroke, instead of ignoring them
+    ///
+    /// Useful for SVGs traced from images, which are often made of filled shapes only.
+    #[arg(long)]
+    fill_as_outline: Option<bool>,
     /// Width and height of the machine's bed in mm (i.e. 300,200), starting at 0,0
     ///
     /// The drawing is checked against it after conversion; see `--bed-check`.
@@ -244,6 +249,9 @@ fn main() -> io::Result<()> {
         }
         if let Some(fit_to_area) = opt.fit_to_area {
             settings.conversion.inner.fit_to_area = parse_area(&fit_to_area, "area");
+        }
+        if let Some(fill_as_outline) = opt.fill_as_outline {
+            settings.conversion.inner.fill_as_outline = fill_as_outline;
         }
         if let Some(fit_shrink_only) = opt.fit_shrink_only {
             settings.conversion.inner.fit_shrink_only = fit_shrink_only;

@@ -28,6 +28,7 @@ pub struct FormState {
     pub starting_point: [Option<Result<f64, ParseFloatError>>; 2],
     pub fit_to_area: [Option<Result<f64, ParseFloatError>>; 2],
     pub fit_shrink_only: bool,
+    pub fill_as_outline: bool,
     pub bed_size: [Option<Result<f64, ParseFloatError>>; 2],
     pub bed_check_warn_only: bool,
 }
@@ -71,6 +72,7 @@ impl TryInto<Settings> for &FormState {
                         self.fit_to_area[1].clone().transpose()?,
                     ],
                     fit_shrink_only: self.fit_shrink_only,
+                    fill_as_outline: self.fill_as_outline,
                 },
                 tolerance: self.tolerance.clone()?,
                 feedrate: self.feedrate.clone()?,
@@ -150,6 +152,7 @@ impl From<&Settings> for FormState {
                 settings.conversion.inner.fit_to_area[1].map(Ok),
             ],
             fit_shrink_only: settings.conversion.inner.fit_shrink_only,
+            fill_as_outline: settings.conversion.inner.fill_as_outline,
             bed_size: [
                 settings.machine.bed_size[0].map(Ok),
                 settings.machine.bed_size[1].map(Ok),

@@ -76,6 +76,10 @@ pub fn settings_form() -> Html {
             form.optimize_path_order = event.target_unchecked_into::<HtmlInputElement>().checked();
         });
 
+    let on_fill_as_outline_change = form_dispatch.reduce_mut_callback_with(|form, event: Event| {
+        form.fill_as_outline = event.target_unchecked_into::<HtmlInputElement>().checked();
+    });
+
     let on_fit_shrink_only_change = form_dispatch.reduce_mut_callback_with(|form, event: Event| {
         form.fit_shrink_only = event.target_unchecked_into::<HtmlInputElement>().checked();
     });
@@ -186,6 +190,16 @@ pub fn settings_form() -> Html {
                                 desc="Your machine must support G2/G3 commands for this to work"
                                 checked={form_state.circular_interpolation}
                                 onchange={on_circular_interpolation_change}
+                            />
+                        </FormGroup>
+                    </div>
+                    <div class="column col-12">
+                        <FormGroup>
+                            <Checkbox
+                                label="Draw outlines of filled shapes"
+                                desc="Filled shapes without a stroke are normally ignored. Useful for SVGs traced from images."
+                                checked={form_state.fill_as_outline}
+                                onchange={on_fill_as_outline_change}
                             />
                         </FormGroup>
                     </div>

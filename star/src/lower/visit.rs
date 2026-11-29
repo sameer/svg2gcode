@@ -297,7 +297,13 @@ impl<'a, 'input, T: Turtle> XmlVisitor<'a, 'input> for ConversionVisitor<'a, 'in
             .filter(|_| has_fill_attr)
             .and_then(|attr| resolve_url_ref(node.document(), attr));
 
-        if has_stroke_attr {
+        // Plotters can't fill, so optionally trace the outline of filled shapes instead.
+        let outline_fill = self.config.fill_as_outline
+            && has_fill_attr
+            && !has_stroke_attr
+            && !node.has_tag_name(LINE_TAG_NAME);
+
+        if has_stroke_attr || outline_fill {
             self.comment();
             self.terrarium.apply_path(segments.iter().copied());
         }

@@ -67,6 +67,10 @@ pub struct ConversionConfig {
     ///
     /// Drawings that already fit keep their size, but are still moved to the origin.
     pub fit_shrink_only: bool,
+    /// Trace the outline of filled shapes that have no stroke, so they are drawn instead of ignored.
+    ///
+    /// Useful for SVGs traced from images, which are often made of filled shapes only.
+    pub fill_as_outline: bool,
 }
 
 const fn zero_origin() -> [Option<f64>; 2] {
@@ -84,6 +88,7 @@ impl Default for ConversionConfig {
             starting_point: zero_origin(),
             fit_to_area: [None; 2],
             fit_shrink_only: false,
+            fill_as_outline: false,
         }
     }
 }
