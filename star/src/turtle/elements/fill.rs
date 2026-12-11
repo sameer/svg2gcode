@@ -24,6 +24,15 @@ const VERTEX_SNAP_EPSILON_SQ: f64 = VERTEX_SNAP_EPSILON * VERTEX_SNAP_EPSILON;
 /// Minimum absolute signed area for a boundary loop to be considered non-degenerate.
 const MIN_LOOP_AREA: f64 = 1e-6;
 
+/// Returns `cmd`'s R-tree envelope inflated by [`VERTEX_SNAP_EPSILON`] so
+/// axis-aligned edges differing by floating-point roundoff (e.g. 1 ULP) still overlap.
+fn inflated_envelope(cmd: &DrawCommand) -> rstar::AABB<[f64; 2]> {
+    let bb = cmd
+        .bounding_box()
+        .inflate(VERTEX_SNAP_EPSILON, VERTEX_SNAP_EPSILON);
+    rstar::AABB::from_corners([bb.min.x, bb.min.y], [bb.max.x, bb.max.y])
+}
+
 /// Result of evaluating a point against one or more closed non-overlapping [`Stroke`]s.
 #[derive(Default)]
 struct PointRelation {
@@ -393,7 +402,7 @@ impl<'a> InputStrokes<'a> {
         );
 
         for &(cmd_i, s_i, c_i, n_i) in &commands {
-            for entry in tree.locate_in_envelope_intersecting(cmd_i.envelope()) {
+            for entry in tree.locate_in_envelope_intersecting(inflated_envelope(cmd_i)) {
                 let (s_j, c_j, _) = entry.data;
                 if (s_j, c_j) <= (s_i, c_i) {
                     continue;
@@ -632,7 +641,7 @@ impl<'a> InputStrokes<'a> {
         };
 
         for (i, cmd_i) in commands.iter().enumerate() {
-            for entry in tree.locate_in_envelope_intersecting(cmd_i.envelope()) {
+            for entry in tree.locate_in_envelope_intersecting(inflated_envelope(cmd_i)) {
                 let j = entry.data;
                 if j > i {
                     let cmd_j: &DrawCommand = entry.geom();
@@ -1528,6 +1537,39 @@ mod tests {
                     == PointLocation::Exterior
             ),
             "overlap at (0, 0) should be unfilled under EvenOdd; shapes={shapes:?}"
+        );
+    }
+
+    #[test]
+    fn collinear_rect_edges_one_ulp_apart_are_subdivided() {
+        // Two 0.1-grid rectangles whose right edges are -9.4 + 2.7 = -6.7 and
+        // -12.5 + 5.8 = -6.699999999999999 (1 ULP apart).
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            let start = Point::new(x0, y0);
+            let pts = [
+                start,
+                Point::new(x1, y0),
+                Point::new(x1, y1),
+                Point::new(x0, y1),
+            ];
+            let cmds = pts
+                .iter()
+                .zip(pts.iter().cycle().skip(1))
+                .take(pts.len())
+                .map(|(&from, &to)| DrawCommand::LineTo(LineSegment { from, to }))
+                .collect();
+            Stroke::new(start, cmds, None)
+        };
+        let r1 = rect(-9.4, 0.1, -9.4 + 2.7, 0.1 + 0.5);
+        let r2 = rect(-12.5, -0.1, -12.5 + 5.8, -0.1 + 0.5);
+
+        let shapes = strokes_to_shapes(&[r1, r2], FillRule::EvenOdd);
+        assert!(
+            shapes.iter().any(
+                |s| s.contains_point(Point::new(-7.0, 0.0), FillRule::EvenOdd)
+                    == PointLocation::Interior
+            ),
+            "probe (-7.0, 0.0) should be filled under EvenOdd; shapes={shapes:?}"
         );
     }
 }
