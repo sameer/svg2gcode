@@ -1,8 +1,4 @@
-use std::{
-    f64::consts,
-    iter,
-    ops::AddAssign,
-};
+use std::{f64::consts, iter, ops::AddAssign};
 
 use lyon_geom::{LineSegment, Point, Vector};
 use rstar::{
@@ -1368,20 +1364,16 @@ mod tests {
                 .collect();
             Stroke::new(pts[0], cmds, None)
         };
-        let small = poly(&[
-            (0.0, -1.999_999_038_028_298_4),
-            (1.0, 0.0),
-            (0.0, 0.0),
-        ]);
+        let small = poly(&[(0.0, -1.999_999_038_028_298_4), (1.0, 0.0), (0.0, 0.0)]);
         let large = poly(&[(0.0, -2.0), (3.0, 0.0), (0.0, 1.0)]);
 
         for rule in [FillRule::EvenOdd, FillRule::NonZero] {
             let shapes = strokes_to_shapes(&[small.clone(), large.clone()], rule);
             assert!(
-                shapes
-                    .iter()
-                    .any(|s| s.contains_point(Point::new(2.0, 0.0), FillRule::EvenOdd)
-                        == PointLocation::Interior),
+                shapes.iter().any(
+                    |s| s.contains_point(Point::new(2.0, 0.0), FillRule::EvenOdd)
+                        == PointLocation::Interior
+                ),
                 "probe (2.0, 0.0) should be filled under {rule:?}; shapes={shapes:?}"
             );
         }
