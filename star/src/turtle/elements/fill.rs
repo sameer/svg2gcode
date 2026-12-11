@@ -419,8 +419,17 @@ impl<'a> InputStrokes<'a> {
                             return true;
                         }
                     }
-                } else if !cmd_i.intersections(cmd_j).is_empty() {
-                    return true;
+                } else {
+                    let shares_endpoint = [cmd_i.start_point(), cmd_i.end_point()]
+                        .into_iter()
+                        .any(|p| {
+                            (p - cmd_j.start_point()).square_length() <= VERTEX_SNAP_EPSILON_SQ
+                                || (p - cmd_j.end_point()).square_length()
+                                    <= VERTEX_SNAP_EPSILON_SQ
+                        });
+                    if shares_endpoint || !cmd_i.intersections(cmd_j).is_empty() {
+                        return true;
+                    }
                 }
             }
         }
@@ -1492,6 +1501,33 @@ mod tests {
         assert_eq!(
             shapes[0].contains_point(Point::new(0.0, 1.0), FillRule::EvenOdd),
             PointLocation::Exterior
+        );
+    }
+
+    #[test]
+    fn overlapping_diamonds_sharing_only_vertices_cut_evenodd_hole() {
+        // Two diamonds overlapping in the middle while touching only at (-9.375, 0) and (1, 0).
+        // `has_intersections` must detect shared endpoints so `try_fast_path` doesn't skip planarization.
+        let poly = |pts: &[(f64, f64)]| {
+            let pts: Vec<Point<f64>> = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
+            let cmds = pts
+                .iter()
+                .zip(pts.iter().cycle().skip(1))
+                .take(pts.len())
+                .map(|(&from, &to)| DrawCommand::LineTo(LineSegment { from, to }))
+                .collect();
+            Stroke::new(pts[0], cmds, None)
+        };
+        let d1 = poly(&[(0.0, -2.0), (1.0, 0.0), (0.0, 1.0), (-9.375, 0.0)]);
+        let d2 = poly(&[(-9.375, 0.0), (0.0, -1.0), (1.0, 0.0), (0.0, 2.0)]);
+
+        let shapes = strokes_to_shapes(&[d1, d2], FillRule::EvenOdd);
+        assert!(
+            shapes.iter().all(
+                |s| s.contains_point(Point::new(0.0, 0.0), FillRule::EvenOdd)
+                    == PointLocation::Exterior
+            ),
+            "overlap at (0, 0) should be unfilled under EvenOdd; shapes={shapes:?}"
         );
     }
 }
