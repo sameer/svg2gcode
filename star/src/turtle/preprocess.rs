@@ -7,6 +7,8 @@ use super::{Turtle, elements::Shape};
 #[derive(Debug, Default)]
 pub struct PreprocessTurtle {
     bounding_box: Option<Box2D<f64>>,
+    /// Bounding box of strokes only, i.e. what a plotter actually draws.
+    stroke_bounding_box: Option<Box2D<f64>>,
 }
 
 impl PreprocessTurtle {
@@ -14,11 +16,22 @@ impl PreprocessTurtle {
         self.bounding_box
     }
 
-    fn expand(&mut self, bbox: Box2D<f64>) {
-        self.bounding_box = Some(match self.bounding_box {
+    /// Bounding box of strokes only, falling back to the bounding box of everything when there are none.
+    ///
+    /// Used by [`crate::lower::ConversionConfig::fit_to_area`] since fills and images are not plotted.
+    pub fn into_stroke_bounding_box(self) -> Option<Box2D<f64>> {
+        self.stroke_bounding_box.or(self.bounding_box)
+    }
+
+    fn union(existing: Option<Box2D<f64>>, bbox: Box2D<f64>) -> Box2D<f64> {
+        match existing {
             Some(existing) => Box2D::from_points([existing.min, existing.max, bbox.min, bbox.max]),
             None => bbox,
-        });
+        }
+    }
+
+    fn expand(&mut self, bbox: Box2D<f64>) {
+        self.bounding_box = Some(Self::union(self.bounding_box, bbox));
     }
 }
 
@@ -37,6 +50,8 @@ impl Turtle for PreprocessTurtle {
     }
 
     fn stroke(&mut self, stroke: super::elements::Stroke) {
-        self.expand(stroke.bounding_box());
+        let bbox = stroke.bounding_box();
+        self.stroke_bounding_box = Some(Self::union(self.stroke_bounding_box, bbox));
+        self.expand(bbox);
     }
 }

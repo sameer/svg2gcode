@@ -1,6 +1,8 @@
 use std::num::ParseFloatError;
 
 use paste::paste;
+use svg2star::lower::validate_selector_filter;
+use web_sys::HtmlInputElement;
 use yew::prelude::*;
 use yewdux::functional::{use_store, use_store_value};
 
@@ -79,5 +81,101 @@ form_input! {
         "Y-axis position of the bottom-left corner of the page. Leave empty to disable.",
         origin => 1,
         settings.conversion.inner.origin => 1,
+    }
+    FitAreaWidth {
+        "Fit to area width (mm)",
+        "Scale the drawing to fit within this width, preserving aspect ratio. Leave empty to disable.",
+        fit_to_area => 0,
+        settings.conversion.inner.fit_to_area => 0,
+    }
+    FitAreaHeight {
+        "Fit to area height (mm)",
+        "Scale the drawing to fit within this height, preserving aspect ratio. Leave empty to disable.",
+        fit_to_area => 1,
+        settings.conversion.inner.fit_to_area => 1,
+    }
+    BedWidth {
+        "Bed width (mm)",
+        "Width of the machine's bed, starting at X 0. Leave empty to skip checking.",
+        bed_size => 0,
+        settings.machine.bed_size => 0,
+    }
+    BedHeight {
+        "Bed height (mm)",
+        "Height of the machine's bed, starting at Y 0. Leave empty to skip checking.",
+        bed_size => 1,
+        settings.machine.bed_size => 1,
+    }
+}
+
+/// CSS selector choosing which SVG elements are converted. Empty disables filtering.
+#[function_component(SelectorFilterInput)]
+pub fn selector_filter_input() -> Html {
+    let app_state = use_store_value::<AppState>();
+    let (form_state, form_dispatch) = use_store::<FormState>();
+    let oninput = form_dispatch.reduce_mut_callback_with(|state, event: InputEvent| {
+        let value = event.target_unchecked_into::<HtmlInputElement>().value();
+        state.selector_filter = if value.trim().is_empty() {
+            None
+        } else {
+            Some(validate_selector_filter(&value).map(|()| value))
+        };
+    });
+    html! {
+        <FormGroup success={form_state.selector_filter.as_ref().map(Result::is_ok)}>
+            <Input<String, String>
+                label="Selector filter"
+                desc="Only convert SVG elements matching this CSS selector (supports :not, :is and :has). Leave empty to convert everything."
+                placeholder={Some(":not(#background)".to_owned())}
+                default={app_state.settings.conversion.inner.selector_filter.clone()}
+                parsed={form_state.selector_filter.clone()}
+                oninput={oninput}
+            />
+        </FormGroup>
+    }
+}
+
+/// Defines inputs for optional millimeter settings, where an empty field means disabled.
+macro_rules! optional_mm_input {
+    ($($name: ident { $label: literal, $desc: literal, $field: ident, })*) => {
+        $(
+            paste! {
+                #[function_component([<$name Input>])]
+                pub fn [<$name:snake:lower _input>]() -> Html {
+                    let app_state = use_store_value::<AppState>();
+                    let (form_state, form_dispatch) = use_store::<FormState>();
+                    let oninput = form_dispatch.reduce_mut_callback_with(|state, event: InputEvent| {
+                        let value = event.target_unchecked_into::<HtmlInputElement>().value();
+                        state.$field = if value.trim().is_empty() {
+                            None
+                        } else {
+                            Some(value.trim().parse::<f64>())
+                        };
+                    });
+                    html! {
+                        <FormGroup success={form_state.$field.as_ref().map(Result::is_ok)}>
+                            <Input<f64, ParseFloatError> label=$label desc=$desc
+                                default={app_state.settings.conversion.inner.$field}
+                                parsed={form_state.$field.clone()}
+                                oninput={oninput}
+                            />
+                        </FormGroup>
+                    }
+                }
+            }
+        )*
+    };
+}
+
+optional_mm_input! {
+    MinShapeSize {
+        "Minimum shape size (mm)",
+        "Skip paths smaller than this in both width and height, such as dithering specks. Leave empty to disable.",
+        min_shape_size,
+    }
+    Simplify {
+        "Simplify (mm)",
+        "Remove detail finer than this, such as tracing wobble. Around your pen width is a good start. Leave empty to disable.",
+        simplify,
     }
 }

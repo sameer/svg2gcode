@@ -22,10 +22,16 @@ use crate::{
 };
 
 mod editors;
+mod help;
 mod inputs;
 
 use editors::{BeginSequenceInput, EndSequenceInput, ToolOffSequenceInput, ToolOnSequenceInput};
-use inputs::{DpiInput, FeedrateInput, OriginXInput, OriginYInput, ToleranceInput};
+use help::{CleanupHelp, SelectorFilterHelp};
+use inputs::{
+    BedHeightInput, BedWidthInput, DpiInput, FeedrateInput, FitAreaHeightInput, FitAreaWidthInput,
+    MinShapeSizeInput, OriginXInput, OriginYInput, SelectorFilterInput, SimplifyInput,
+    ToleranceInput,
+};
 
 #[function_component(SettingsForm)]
 pub fn settings_form() -> Html {
@@ -40,6 +46,11 @@ pub fn settings_form() -> Html {
             .iter()
             .all(|opt| opt.as_ref().is_some_and(Result::is_err))
         || form_state
+            .fit_to_area
+            .iter()
+            .chain(form_state.bed_size.iter())
+            .any(|opt| opt.as_ref().is_some_and(Result::is_err))
+        || form_state
             .tool_on_sequence
             .as_ref()
             .is_some_and(Result::is_err)
@@ -51,7 +62,14 @@ pub fn settings_form() -> Html {
             .begin_sequence
             .as_ref()
             .is_some_and(Result::is_err)
-        || form_state.end_sequence.as_ref().is_some_and(Result::is_err);
+        || form_state.end_sequence.as_ref().is_some_and(Result::is_err)
+        || form_state
+            .selector_filter
+            .as_ref()
+            .is_some_and(Result::is_err)
+        || [&form_state.min_shape_size, &form_state.simplify]
+            .iter()
+            .any(|opt| opt.as_ref().is_some_and(Result::is_err));
 
     let close_ref = use_node_ref();
 
@@ -66,6 +84,19 @@ pub fn settings_form() -> Html {
     let on_optimize_path_order_change =
         form_dispatch.reduce_mut_callback_with(|form, event: Event| {
             form.optimize_path_order = event.target_unchecked_into::<HtmlInputElement>().checked();
+        });
+
+    let on_fill_as_outline_change = form_dispatch.reduce_mut_callback_with(|form, event: Event| {
+        form.fill_as_outline = event.target_unchecked_into::<HtmlInputElement>().checked();
+    });
+
+    let on_fit_shrink_only_change = form_dispatch.reduce_mut_callback_with(|form, event: Event| {
+        form.fit_shrink_only = event.target_unchecked_into::<HtmlInputElement>().checked();
+    });
+
+    let on_bed_check_warn_only_change =
+        form_dispatch.reduce_mut_callback_with(|form, event: Event| {
+            form.bed_check_warn_only = event.target_unchecked_into::<HtmlInputElement>().checked();
         });
 
     let on_checksums_change = form_dispatch.reduce_mut_callback_with(|form, event: Event| {
@@ -130,6 +161,38 @@ pub fn settings_form() -> Html {
                     <div class="column col-6 col-sm-12">
                         <OriginYInput/>
                     </div>
+                    <div class="column col-6 col-sm-12">
+                        <FitAreaWidthInput/>
+                    </div>
+                    <div class="column col-6 col-sm-12">
+                        <FitAreaHeightInput/>
+                    </div>
+                    <div class="column col-12">
+                        <FormGroup>
+                            <Checkbox
+                                label="Only shrink to fit"
+                                desc="Shrink drawings that are too large for the fit area, but never enlarge small ones"
+                                checked={form_state.fit_shrink_only}
+                                onchange={on_fit_shrink_only_change}
+                            />
+                        </FormGroup>
+                    </div>
+                    <div class="column col-6 col-sm-12">
+                        <BedWidthInput/>
+                    </div>
+                    <div class="column col-6 col-sm-12">
+                        <BedHeightInput/>
+                    </div>
+                    <div class="column col-12">
+                        <FormGroup>
+                            <Checkbox
+                                label="Only warn when the drawing does not fit the bed"
+                                desc="By default, no G-Code is generated for drawings that go past the bed's edges"
+                                checked={form_state.bed_check_warn_only}
+                                onchange={on_bed_check_warn_only_change}
+                            />
+                        </FormGroup>
+                    </div>
                     <div class="column col-12">
                         <FormGroup>
                             <Checkbox
@@ -137,6 +200,16 @@ pub fn settings_form() -> Html {
                                 desc="Your machine must support G2/G3 commands for this to work"
                                 checked={form_state.circular_interpolation}
                                 onchange={on_circular_interpolation_change}
+                            />
+                        </FormGroup>
+                    </div>
+                    <div class="column col-12">
+                        <FormGroup>
+                            <Checkbox
+                                label="Draw outlines of filled shapes"
+                                desc="Filled shapes without a stroke are normally ignored. Useful for SVGs traced from images."
+                                checked={form_state.fill_as_outline}
+                                onchange={on_fill_as_outline_change}
                             />
                         </FormGroup>
                     </div>
@@ -152,6 +225,19 @@ pub fn settings_form() -> Html {
                     </div>
                     <div class="column col-12">
                         <DpiInput/>
+                    </div>
+                    <div class="column col-12">
+                        <SelectorFilterInput/>
+                        <SelectorFilterHelp/>
+                    </div>
+                    <div class="column col-6 col-sm-12">
+                        <MinShapeSizeInput/>
+                    </div>
+                    <div class="column col-6 col-sm-12">
+                        <SimplifyInput/>
+                    </div>
+                    <div class="column col-12">
+                        <CleanupHelp/>
                     </div>
                     <div class="column col-12">
                         <ToolOnSequenceInput/>
