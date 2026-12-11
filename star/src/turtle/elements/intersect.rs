@@ -77,11 +77,66 @@ impl Intersections<LineSegment<f64>> for LineSegment<f64> {
     }
 }
 
+/// Clamps pairs to [0, 1] and deduplicates within [`PARAM_EPSILON`].
+fn clean_intersections(pairs: impl IntoIterator<Item = (f64, f64)>) -> SmallVec<[(f64, f64); 3]> {
+    let mut out: SmallVec<[(f64, f64); 3]> = SmallVec::new();
+    for (t, u) in pairs {
+        let (t, u) = (t.clamp(0.0, 1.0), u.clamp(0.0, 1.0));
+        if !out.iter().any(|&(other_t, other_u)| {
+            (other_t - t).abs() < PARAM_EPSILON && (other_u - u).abs() < PARAM_EPSILON
+        }) {
+            out.push((t, u));
+        }
+    }
+    out
+}
+
+/// Refines a cubic-cubic intersection with 2D Newton's method.
+fn refine_cubic_cubic(
+    cbs_1: &CubicBezierSegment<f64>,
+    cbs_2: &CubicBezierSegment<f64>,
+    mut t: f64,
+    mut u: f64,
+) -> (f64, f64) {
+    // Math here is similar to refine_arc_arc.
+    t = t.clamp(0.0, 1.0);
+    u = u.clamp(0.0, 1.0);
+
+    for _ in 0..NEWTON_MAX_ITERATIONS {
+        let err = cbs_2.sample(u) - cbs_1.sample(t);
+        let err_sq = err.square_length();
+        if err_sq <= NEWTON_EPSILON.powi(2) {
+            break;
+        }
+        let d1 = cbs_1.derivative(t);
+        let d2 = cbs_2.derivative(u);
+        let det = d1.cross(d2);
+        if det.abs() < NEWTON_EPSILON {
+            break;
+        }
+        let dt = err.cross(d2) / det;
+        let du = err.cross(d1) / det;
+
+        let next_t = (t + dt).clamp(0.0, 1.0);
+        let next_u = (u + du).clamp(0.0, 1.0);
+
+        if (cbs_2.sample(next_u) - cbs_1.sample(next_t)).square_length() < err_sq {
+            t = next_t;
+            u = next_u;
+        } else {
+            // No improvement
+            break;
+        }
+        if dt.abs() < NEWTON_EPSILON && du.abs() < NEWTON_EPSILON {
+            break;
+        }
+    }
+    (t, u)
+}
+
 impl Intersections<LineSegment<f64>> for CubicBezierSegment<f64> {
     fn intersections(&self, line_seg: &LineSegment<f64>) -> SmallVec<[(f64, f64); 3]> {
-        self.line_segment_intersections_t(line_seg)
-            .into_iter()
-            .collect()
+        clean_intersections(self.line_segment_intersections_t(line_seg))
     }
 }
 
@@ -93,15 +148,38 @@ impl Intersections<LineSegment<f64>> for QuadraticBezierSegment<f64> {
     }
 }
 
+/// Wraps [`lyon_geom::CubicBezierSegment::cubic_intersections_t`] with:
+/// - symmetric `from == to` splitting (workaround for `lyon_geom` only splitting `rhs`),
+/// - 2D Newton's method refinement (`lyon_geom` uses `1e-4`, we want `~1e-12`)
 impl Intersections<CubicBezierSegment<f64>> for CubicBezierSegment<f64> {
     fn intersections(&self, rhs: &CubicBezierSegment<f64>) -> SmallVec<[(f64, f64); 3]> {
-        self.cubic_intersections_t(rhs).into_iter().collect()
+        let split_if_closed =
+            |c: &CubicBezierSegment<f64>| -> SmallVec<[(CubicBezierSegment<f64>, f64, f64); 2]> {
+                if c.from == c.to && (c.ctrl1 != c.from || c.ctrl2 != c.from) {
+                    let (first, second) = c.split(0.5);
+                    smallvec![(first, 0.0, 0.5), (second, 0.5, 0.5)]
+                } else {
+                    smallvec![(*c, 0.0, 1.0)]
+                }
+            };
+
+        let mut refined: SmallVec<[(f64, f64); 3]> = SmallVec::new();
+        for (sub_l, l_start, l_scale) in split_if_closed(self) {
+            for (sub_r, r_start, r_scale) in split_if_closed(rhs) {
+                for (t_sub, u_sub) in sub_l.cubic_intersections_t(&sub_r) {
+                    let t = l_start + t_sub * l_scale;
+                    let u = r_start + u_sub * r_scale;
+                    refined.push(refine_cubic_cubic(self, rhs, t, u));
+                }
+            }
+        }
+        clean_intersections(refined)
     }
 }
 
 impl Intersections<QuadraticBezierSegment<f64>> for CubicBezierSegment<f64> {
     fn intersections(&self, rhs: &QuadraticBezierSegment<f64>) -> SmallVec<[(f64, f64); 3]> {
-        self.quadratic_intersections_t(rhs).into_iter().collect()
+        self.intersections(&rhs.to_cubic())
     }
 }
 
@@ -362,7 +440,7 @@ impl Intersections<CubicBezierSegment<f64>> for SvgArc<f64> {
         let mut results: SmallVec<[(f64, f64); 3]> = SmallVec::new();
 
         arc.for_each_cubic_bezier(&mut |arc_sub| {
-            for (u_cbs, _t_sub) in cbs.cubic_intersections_t(arc_sub) {
+            for (u_cbs, _t_sub) in cbs.intersections(arc_sub) {
                 let u = to_canonical.refine_bezier_intersection(cbs, u_cbs);
                 let pt = cbs.sample(u);
                 if let Some(t_arc) = to_canonical.world_point_to_arc_t(pt)
@@ -598,7 +676,7 @@ impl Intersections<SvgArc<f64>> for SvgArc<f64> {
         let mut results: SmallVec<[(f64, f64); 3]> = SmallVec::new();
         arc1.for_each_cubic_bezier(&mut |sub1| {
             arc2.for_each_cubic_bezier(&mut |sub2| {
-                for (t_sub1, _t_sub2) in sub1.cubic_intersections_t(sub2) {
+                for (t_sub1, _t_sub2) in sub1.intersections(sub2) {
                     let pt = sub1.sample(t_sub1);
                     if let (Some(seed_t1), Some(seed_t2)) = (
                         to_canonical1.world_point_to_arc_t(pt),
