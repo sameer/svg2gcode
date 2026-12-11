@@ -171,9 +171,7 @@ impl Intersections<CubicBezierSegment<f64>> for CubicBezierSegment<f64> {
                     let u = r_start + u_sub * r_scale;
                     let (t, u) = refine_cubic_cubic(self, rhs, t, u);
                     // Reject false positives.
-                    if (self.sample(t) - rhs.sample(u)).square_length()
-                        <= PARAM_EPSILON.powi(2)
-                    {
+                    if (self.sample(t) - rhs.sample(u)).square_length() <= PARAM_EPSILON.powi(2) {
                         refined.push((t, u));
                     }
                 }
@@ -1332,7 +1330,10 @@ mod tests {
 
         for (t, u) in quad.intersections(&cubic) {
             let dist = (quad.sample(t) - cubic.sample(u)).length();
-            assert!(dist <= PARAM_EPSILON, "false positive at ({t}, {u}): dist={dist}");
+            assert!(
+                dist <= PARAM_EPSILON,
+                "false positive at ({t}, {u}): dist={dist}"
+            );
         }
     }
 }
