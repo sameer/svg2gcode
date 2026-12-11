@@ -331,16 +331,6 @@ impl Stroke {
     }
 }
 
-/// Evaluates crossings and winding strictly ahead of `point` along unit direction `ray_dir`.
-fn query_ray(strokes: &[Stroke], point: Point<f64>, ray_dir: Vector<f64>) -> PointRelation {
-    strokes
-        .iter()
-        .fold(PointRelation::default(), |mut total, stroke| {
-            total += stroke.ray_relationship(point, ray_dir);
-            total
-        })
-}
-
 /// A directed edge connecting two topological vertices in the planar boundary arrangement.
 struct DirectedEdge {
     from: usize,
@@ -603,7 +593,7 @@ impl<'a> InputStrokes<'a> {
     }
 
     /// Subdivides all commands at non-endpoint intersections into [`SubdividedSegments::segments`].
-    fn subdivide_intersections(self) -> SubdividedSegments<'a> {
+    fn subdivide_intersections(self) -> SubdividedSegments {
         let commands: Vec<DrawCommand> = self
             .strokes
             .iter()
@@ -671,7 +661,6 @@ impl<'a> InputStrokes<'a> {
         }
 
         SubdividedSegments {
-            input_strokes: self.strokes,
             fill_rule: self.fill_rule,
             segments,
         }
@@ -679,13 +668,12 @@ impl<'a> InputStrokes<'a> {
 }
 
 /// Strokes subdivided into segments at any non-endpoint intersections.
-struct SubdividedSegments<'a> {
-    input_strokes: &'a [Stroke],
+struct SubdividedSegments {
     fill_rule: FillRule,
     segments: Vec<DrawCommand>,
 }
 
-impl SubdividedSegments<'_> {
+impl SubdividedSegments {
     /// Builds a directed graph of boundary edges from the given subdivided segments.
     ///
     /// A segment is included in the graph if it is a boundary (namely if one side is filled, the other is not),
@@ -696,6 +684,20 @@ impl SubdividedSegments<'_> {
         let mut vertex_tree: RTree<GeomWithData<[f64; 2], usize>> = RTree::new();
         let mut edges: Vec<DirectedEdge> = Vec::new();
         let mut adjacency_map: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+
+        let Some(first_seg) = self.segments.first() else {
+            return BoundaryGraph {
+                edges,
+                adjacency_map,
+            };
+        };
+        let all_bbox = self
+            .segments
+            .iter()
+            .skip(1)
+            .map(DrawCommand::bounding_box)
+            .fold(first_seg.bounding_box(), |acc, b| acc.union(&b));
+        let ray_len = all_bbox.size().to_vector().length() + RAY_PADDING;
 
         let mut snap_vertex = |point: Point<f64>| {
             let pt = [point.x, point.y];
@@ -711,7 +713,8 @@ impl SubdividedSegments<'_> {
             }
         };
 
-        for mut segment in self.segments {
+        for (seg_idx, &orig_segment) in self.segments.iter().enumerate() {
+            let mut segment = orig_segment;
             let start = segment.start_point();
             let end = segment.end_point();
             let midpoint = segment.sample(0.5);
@@ -723,17 +726,48 @@ impl SubdividedSegments<'_> {
                 continue;
             }
 
-            // Cast rays from `midpoint` to the left/right half-planes, tilted by
-            // `RAY_SLOPE` to avoid rational vertices.
+            let mut orig_reversed = orig_segment;
+            orig_reversed.reverse();
+
+            // Cast rays from `midpoint` into the left/right half-planes against the
+            // subdivided segments, skipping `orig_segment` itself and any coincident
+            // duplicate rather than using a spatial dead-zone around `midpoint`.
+            let ray_is_filled = |ray_dir: Vector<f64>| {
+                let ray = LineSegment {
+                    from: midpoint,
+                    to: midpoint + ray_dir * ray_len,
+                };
+                let relation = self
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, other)| {
+                        idx != seg_idx
+                            && !other.approx_eq(&orig_segment)
+                            && !other.approx_eq(&orig_reversed)
+                    })
+                    .fold(PointRelation::default(), |mut acc, (_, other)| {
+                        for (t_cmd, _u_ray) in other.intersections(&ray) {
+                            let curve_tangent = other.tangent(t_cmd);
+                            acc.crossings += 1;
+                            acc.winding += if ray_dir.cross(curve_tangent).is_sign_positive() {
+                                1
+                            } else {
+                                -1
+                            };
+                        }
+                        acc
+                    });
+                relation.is_filled(self.fill_rule)
+            };
+
             let tangent = segment.tangent(0.5);
             let normal = segment.normal(0.5);
             let left_dir = (normal + tangent * RAY_SLOPE).normalize();
             let right_dir = (-normal + tangent * RAY_SLOPE).normalize();
 
-            let left_filled =
-                query_ray(self.input_strokes, midpoint, left_dir).is_filled(self.fill_rule);
-            let right_filled =
-                query_ray(self.input_strokes, midpoint, right_dir).is_filled(self.fill_rule);
+            let left_filled = ray_is_filled(left_dir);
+            let right_filled = ray_is_filled(right_dir);
 
             // Not a boundary, fully within or fully outside the filled region.
             if left_filled == right_filled {
@@ -1375,6 +1409,35 @@ mod tests {
                         == PointLocation::Interior
                 ),
                 "probe (2.0, 0.0) should be filled under {rule:?}; shapes={shapes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn thin_wedge_side_ray_preserves_boundary_edge() {
+        // Two triangles meeting at (0, 0) whose edges pass ~9.6e-8 apart at y = 0.5
+        // (closer than VERTEX_SNAP_EPSILON = 1e-7).
+        let poly = |pts: &[(f64, f64)]| {
+            let pts: Vec<Point<f64>> = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
+            let cmds = pts
+                .iter()
+                .zip(pts.iter().cycle().skip(1))
+                .take(pts.len())
+                .map(|(&from, &to)| DrawCommand::LineTo(LineSegment { from, to }))
+                .collect();
+            Stroke::new(pts[0], cmds, None)
+        };
+        let right_tri = poly(&[(0.0, 0.0), (1.0, 0.0), (3.852_765_075_862_408e-6, 20.0)]);
+        let left_tri = poly(&[(0.0, -1.0), (0.0, 1.0), (-2.0, 0.0)]);
+
+        for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+            let shapes = strokes_to_shapes(&[right_tri.clone(), left_tri.clone()], rule);
+            assert!(
+                shapes.iter().any(
+                    |s| s.contains_point(Point::new(-1.0, 0.0), FillRule::EvenOdd)
+                        == PointLocation::Interior
+                ),
+                "probe (-1.0, 0.0) should be filled under {rule:?}; shapes={shapes:?}"
             );
         }
     }
