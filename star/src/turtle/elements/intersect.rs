@@ -508,7 +508,8 @@ impl Intersections<CubicBezierSegment<f64>> for SvgArc<f64> {
                 let u = to_canonical.refine_bezier_intersection(cbs, u_cbs);
                 let pt = cbs.sample(u);
                 if let Some(t_arc) = to_canonical.world_point_to_arc_t(pt)
-                // This could happen if the intersection is at the joint of two bezier approximations
+                    && (pt - arc.sample(t_arc)).square_length() <= PARAM_EPSILON * PARAM_EPSILON
+                    // This could happen if the intersection is at the joint of two bezier approximations
                     && !results
                         .iter()
                         .any(|(_, existing_u)| (*existing_u - u).abs() < PARAM_EPSILON)
@@ -1458,5 +1459,33 @@ mod tests {
         };
         assert!((t - 0.25).abs() < 1e-10, "t={t}");
         assert!((u - 0.5).abs() < 1e-10, "u={u}");
+    }
+
+    #[test]
+    fn arc_bezier_intersections_rejects_cubic_approx_false_positive() {
+        // `quad` ends ~0.017 inside the exact ellipse, hitting only `for_each_cubic_bezier`'s
+        // cubic approximation; `world_point_to_arc_t` alone only checks angle, not radius.
+        let quad = QuadraticBezierSegment {
+            from: point(0.0, 0.0),
+            ctrl: point(0.0, 0.0),
+            to: point(30.125, 19.875),
+        };
+        let arc = SvgArc {
+            from: point(47.125, 0.0),
+            to: point(-44.414_654_843_620_49, 3.616_200_206_534_097_5),
+            radii: vector(46.0, 25.625),
+            x_rotation: Angle::zero(),
+            flags: ArcFlags {
+                large_arc: false,
+                sweep: true,
+            },
+        };
+        for (t, u) in arc.intersections(&quad) {
+            let dist = (arc.to_exact_arc().sample(t) - quad.sample(u)).length();
+            assert!(
+                dist <= PARAM_EPSILON,
+                "false positive at ({t}, {u}): dist={dist}"
+            );
+        }
     }
 }
