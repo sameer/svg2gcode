@@ -287,11 +287,10 @@ impl Stroke {
         }
     }
 
-    /// Given two curves that are disjoint (strictly do not intersect), we can simply check
-    /// their bounding box and an arbitrary point
+    /// Given two curves that are disjoint (strictly do not cross, though they may
+    /// touch at vertices), checks their bounding boxes and an interior edge midpoint.
     fn contains_disjoint(&self, rhs: &Stroke) -> bool {
-        self.bounding_box().contains_box(&rhs.bounding_box())
-            && self.contains_point(rhs.start_point(), FillRule::EvenOdd) == PointLocation::Interior
+        self.bounding_box().contains_box(&rhs.bounding_box()) && self.contains_non_crossing(rhs)
     }
 
     /// Checks if `self` encloses `rhs` given that the two curves
@@ -1469,5 +1468,30 @@ mod tests {
             .into_shapes();
         let area: f64 = shapes.iter().map(|s| s.outer.signed_area()).sum();
         assert!((area - 96.0).abs() < 1e-6, "expected area 96, got {area}");
+    }
+
+    #[test]
+    fn hole_touching_outer_at_single_vertex_is_preserved() {
+        // Inner triangle touches outer triangle at their shared start vertex (0, 0).
+        let poly = |pts: &[(f64, f64)]| {
+            let pts: Vec<Point<f64>> = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
+            let cmds = pts
+                .iter()
+                .zip(pts.iter().cycle().skip(1))
+                .take(pts.len())
+                .map(|(&from, &to)| DrawCommand::LineTo(LineSegment { from, to }))
+                .collect();
+            Stroke::new(pts[0], cmds, None)
+        };
+        let outer = poly(&[(-2.0, 0.0), (0.0, 0.0), (2.0, 0.0), (0.0, 5.0)]);
+        let hole = poly(&[(0.0, 0.0), (1.0, 1.0), (-1.0, 2.0)]);
+
+        let shapes = strokes_to_shapes(&[outer, hole], FillRule::EvenOdd);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].holes.len(), 1);
+        assert_eq!(
+            shapes[0].contains_point(Point::new(0.0, 1.0), FillRule::EvenOdd),
+            PointLocation::Exterior
+        );
     }
 }
