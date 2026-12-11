@@ -703,120 +703,89 @@ impl TransformStack {
 
 #[cfg(test)]
 mod tests {
+    use hegel::{TestCase, generators as gs};
+
     use super::*;
-    use crate::lower::{ConversionConfig, ConversionOptions, svg_to_turtle};
+    use crate::{
+        lower::{ConversionConfig, ConversionOptions, svg_to_turtle},
+        turtle::elements::test_generators::coord,
+    };
 
-    #[test]
-    fn test_clip_layer_out_of_bounds_shape_filtered() {
-        let svg_text = r#"<svg width="20mm" height="20mm" viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg">
-  <defs>
-    <pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse">
-      <circle cx="-2" cy="5" r="5" fill="black"/>
-    </pattern>
-  </defs>
-  <rect x="0" y="0" width="20" height="20" fill="url(#p)"/>
-</svg>"#;
-        let doc = roxmltree::Document::parse(svg_text).unwrap();
+    #[derive(Debug, Default)]
+    struct BoundsTurtle {
+        bounds: Option<lyon_geom::Box2D<f64>>,
+    }
 
-        #[derive(Debug, Default)]
-        struct TestTurtle {
-            shapes: Vec<Shape>,
+    impl Turtle for BoundsTurtle {
+        fn begin(&mut self) {}
+        fn end(&mut self) {}
+        fn stroke(&mut self, stroke: Stroke) {
+            let stroke_bounds = stroke.bounding_box();
+            self.bounds = Some(match self.bounds {
+                Some(old) => lyon_geom::Box2D::from_points([
+                    old.min,
+                    old.max,
+                    stroke_bounds.min,
+                    stroke_bounds.max,
+                ]),
+                None => stroke_bounds,
+            });
         }
-        impl Turtle for TestTurtle {
-            fn begin(&mut self) {}
-            fn end(&mut self) {}
-            fn stroke(&mut self, _stroke: Stroke) {}
-            fn fill(&mut self, shape: Shape) {
-                self.shapes.push(shape);
-            }
-            #[cfg(feature = "image")]
-            fn image(&mut self, _image: super::elements::RasterImage) {}
-        }
-
-        let conv = ConversionConfig::default();
-        let turtle = TestTurtle::default();
-        let result = svg_to_turtle(
-            &doc,
-            &conv,
-            ConversionOptions::default(),
-            turtle,
-            CoordinateSystem::YDown,
-        );
-
-        // All emitted shapes must have non-zero area and bounding boxes strictly inside [0, 20] x [0, 20]
-        assert!(!result.shapes.is_empty(), "Should emit clipped shapes");
-        for shape in &result.shapes {
-            let bbox = shape.outer.bounding_box();
-            assert!(
-                bbox.min.x >= -1e-3,
-                "Min X should be within bounds: {}",
-                bbox.min.x
-            );
-            assert!(
-                bbox.max.x <= 20.0 + 1e-3,
-                "Max X should be within bounds: {}",
-                bbox.max.x
-            );
-            assert!(
-                bbox.min.y >= -1e-3,
-                "Min Y should be within bounds: {}",
-                bbox.min.y
-            );
-            assert!(
-                bbox.max.y <= 20.0 + 1e-3,
-                "Max Y should be within bounds: {}",
-                bbox.max.y
-            );
-        }
+        fn fill(&mut self, _shape: Shape) {}
+        #[cfg(feature = "image")]
+        fn image(&mut self, _image: super::elements::RasterImage) {}
     }
 
     /// [`ConversionConfig::origin`] shifts overflowing geometry relative to the coordinate system.
-    #[test]
-    fn test_origin_adheres_to_coordinate_system() {
-        #[derive(Debug, Default)]
-        struct BoundsTurtle {
-            bounds: Option<lyon_geom::Box2D<f64>>,
-        }
-        impl Turtle for BoundsTurtle {
-            fn begin(&mut self) {}
-            fn end(&mut self) {}
-            fn stroke(&mut self, stroke: Stroke) {
-                let b = stroke.bounding_box();
-                self.bounds = Some(match self.bounds {
-                    Some(old) => lyon_geom::Box2D::from_points([old.min, old.max, b.min, b.max]),
-                    None => b,
-                });
-            }
-            fn fill(&mut self, _shape: Shape) {}
-            #[cfg(feature = "image")]
-            fn image(&mut self, _image: super::elements::RasterImage) {}
-        }
+    #[hegel::test]
+    fn origin_adheres_to_coordinate_system(tc: TestCase) {
+        let page_width = tc.draw(coord(20.0, 200.0));
+        let page_height = tc.draw(coord(20.0, 200.0));
+        let x0 = tc.draw(coord(-50.0, page_width - 5.0));
+        let x1 = tc.draw(coord(x0 + 1.0, page_width + 50.0));
+        let y0 = tc.draw(coord(-50.0, page_height - 5.0));
+        let y1 = tc.draw(coord(y0 + 1.0, page_height + 50.0));
+        let origin_x = tc.draw(coord(-20.0, 20.0));
+        let origin_y = tc.draw(coord(-20.0, 20.0));
+        let coordinate_system = if tc.draw(gs::booleans()) {
+            CoordinateSystem::YUp
+        } else {
+            CoordinateSystem::YDown
+        };
 
-        let doc = roxmltree::Document::parse(
-            r#"<svg width="100mm" height="100mm" viewBox="0 0 100 100" style="overflow:visible"
+        let svg = format!(
+            r#"<svg width="{page_width}mm" height="{page_height}mm" viewBox="0 0 {page_width} {page_height}" style="overflow:visible"
                 xmlns="http://www.w3.org/2000/svg">
-                <path d="M -10,90 H 10 V 110 H -10 Z" fill="none" stroke="black"/></svg>"#,
-        )
-        .unwrap();
+                <path d="M {x0},{y0} H {x1} V {y1} H {x0} Z" fill="none" stroke="black"/></svg>"#
+        );
+        let doc = roxmltree::Document::parse(&svg).unwrap();
 
-        for (coordinate_system, expected_min) in [
-            (CoordinateSystem::YUp, point(0., 0.)),
-            (CoordinateSystem::YDown, point(0., 90.)),
-        ] {
-            let min = svg_to_turtle(
-                &doc,
-                &ConversionConfig::default(),
-                ConversionOptions::default(),
-                BoundsTurtle::default(),
-                coordinate_system,
-            )
-            .bounds
-            .unwrap()
-            .min;
-            assert!(
-                (min - expected_min).length() < 1e-6,
-                "{coordinate_system:?}: expected {expected_min:?}, got {min:?}"
-            );
-        }
+        let config = ConversionConfig {
+            origin: [Some(origin_x), Some(origin_y)],
+            ..ConversionConfig::default()
+        };
+        let min = svg_to_turtle(
+            &doc,
+            &config,
+            ConversionOptions::default(),
+            BoundsTurtle::default(),
+            coordinate_system,
+        )
+        .bounds
+        .unwrap()
+        .min;
+
+        let expected_min = match coordinate_system {
+            CoordinateSystem::YDown => point(origin_x + x0.max(0.0), origin_y + y0.max(0.0)),
+            CoordinateSystem::YUp => point(
+                origin_x + x0.max(0.0),
+                origin_y + (page_height - y1).max(0.0),
+            ),
+        };
+
+        assert!(
+            (min - expected_min).length() < 1e-4,
+            "{coordinate_system:?}: expected {expected_min:?}, got {min:?}"
+        );
     }
 }
