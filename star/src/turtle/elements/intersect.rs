@@ -1432,7 +1432,10 @@ mod tests {
         };
         for (t, u) in cubic.intersections(&line) {
             let dist = (cubic.sample(t) - line.sample(u)).length();
-            assert!(dist <= PARAM_EPSILON, "bogus root at ({t}, {u}): dist={dist}");
+            assert!(
+                dist <= PARAM_EPSILON,
+                "bogus root at ({t}, {u}): dist={dist}"
+            );
         }
     }
 

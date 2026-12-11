@@ -429,13 +429,14 @@ impl<'a> InputStrokes<'a> {
                         }
                     }
                 } else {
-                    let shares_endpoint = [cmd_i.start_point(), cmd_i.end_point()]
-                        .into_iter()
-                        .any(|p| {
-                            (p - cmd_j.start_point()).square_length() <= VERTEX_SNAP_EPSILON_SQ
-                                || (p - cmd_j.end_point()).square_length()
-                                    <= VERTEX_SNAP_EPSILON_SQ
-                        });
+                    let shares_endpoint =
+                        [cmd_i.start_point(), cmd_i.end_point()]
+                            .into_iter()
+                            .any(|p| {
+                                (p - cmd_j.start_point()).square_length() <= VERTEX_SNAP_EPSILON_SQ
+                                    || (p - cmd_j.end_point()).square_length()
+                                        <= VERTEX_SNAP_EPSILON_SQ
+                            });
                     if shares_endpoint || !cmd_i.intersections(cmd_j).is_empty() {
                         return true;
                     }
