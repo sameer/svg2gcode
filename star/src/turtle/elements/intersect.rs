@@ -169,7 +169,13 @@ impl Intersections<CubicBezierSegment<f64>> for CubicBezierSegment<f64> {
                 for (t_sub, u_sub) in sub_l.cubic_intersections_t(&sub_r) {
                     let t = l_start + t_sub * l_scale;
                     let u = r_start + u_sub * r_scale;
-                    refined.push(refine_cubic_cubic(self, rhs, t, u));
+                    let (t, u) = refine_cubic_cubic(self, rhs, t, u);
+                    // Reject false positives.
+                    if (self.sample(t) - rhs.sample(u)).square_length()
+                        <= PARAM_EPSILON.powi(2)
+                    {
+                        refined.push((t, u));
+                    }
                 }
             }
         }
@@ -1305,6 +1311,28 @@ mod tests {
                     "[{name}] Commands do not meet at ({t}, {u}): p1={p1:?}, p2={p2:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn cubic_intersections_rejects_lyon_near_miss_false_positive() {
+        // `quad` ends at (-0.015625, ~0) while `cubic` passes ~8.27e-5 below it.
+        // `lyon_geom::cubic_intersections_t` emits a false positive at (1.0, 0.994736).
+        let quad = QuadraticBezierSegment {
+            from: point(1.0, 0.0),
+            ctrl: point(0.0, 1.0),
+            to: point(-0.015_625, -2.775_557_561_562_891_4e-17),
+        };
+        let cubic = CubicBezierSegment {
+            from: point(1.0, 0.0),
+            ctrl1: point(0.0, -1.0),
+            ctrl2: point(-1.0, 0.0),
+            to: point(0.0, 0.0),
+        };
+
+        for (t, u) in quad.intersections(&cubic) {
+            let dist = (quad.sample(t) - cubic.sample(u)).length();
+            assert!(dist <= PARAM_EPSILON, "false positive at ({t}, {u}): dist={dist}");
         }
     }
 }
