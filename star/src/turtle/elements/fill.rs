@@ -1,7 +1,7 @@
 use std::{
     f64::consts,
     iter,
-    ops::{AddAssign, Range},
+    ops::AddAssign,
 };
 
 use lyon_geom::{LineSegment, Point, Vector};
@@ -231,12 +231,6 @@ impl DrawCommand {
                     / 10.0
             }
         }
-    }
-
-    /// Whether this command is negligibly small.
-    fn is_degenerate(&self) -> bool {
-        let eps_sq = PARAM_EPSILON.powi(2);
-        (self.end_point() - self.start_point()).square_length() <= eps_sq
     }
 
     /// Checks whether two commands are approximately equal within [`VERTEX_SNAP_EPSILON`].
@@ -630,19 +624,31 @@ impl<'a> InputStrokes<'a> {
                 .collect(),
         );
 
+        // Use world-space `VERTEX_SNAP_EPSILON` (matching `build_boundary_graph`'s
+        // `snap_vertex`) rather than parameter-space `PARAM_EPSILON` so splits in
+        // `(VERTEX_SNAP_EPSILON, edge_len * PARAM_EPSILON)` are never dropped while
+        // failing to snap to the endpoint.
+        let is_interior_split = |cmd: &DrawCommand, t: f64| {
+            if !(t > 0.0 && t < 1.0) {
+                return false;
+            }
+            let pt = cmd.sample(t);
+            (pt - cmd.start_point()).square_length() >= VERTEX_SNAP_EPSILON_SQ
+                && (pt - cmd.end_point()).square_length() >= VERTEX_SNAP_EPSILON_SQ
+        };
+
         for (i, cmd_i) in commands.iter().enumerate() {
             for entry in tree.locate_in_envelope_intersecting(cmd_i.envelope()) {
                 let j = entry.data;
                 if j > i {
                     let cmd_j: &DrawCommand = entry.geom();
                     for (t_i, t_j) in cmd_i.intersections(cmd_j) {
-                        const NON_ENDPOINT: Range<f64> = PARAM_EPSILON..(1.0 - PARAM_EPSILON);
-                        if NON_ENDPOINT.contains(&t_i)
+                        if is_interior_split(cmd_i, t_i)
                             && let Some(s) = splits_by_t.get_mut(i)
                         {
                             s.push(t_i);
                         }
-                        if NON_ENDPOINT.contains(&t_j)
+                        if is_interior_split(cmd_j, t_j)
                             && let Some(s) = splits_by_t.get_mut(j)
                         {
                             s.push(t_j);
@@ -656,13 +662,16 @@ impl<'a> InputStrokes<'a> {
         let mut segments = Vec::new();
         for (cmd, mut ts) in commands.into_iter().zip(splits_by_t) {
             ts.sort_unstable_by(f64::total_cmp);
-            ts.dedup_by(|a, b| (*a - *b).abs() < PARAM_EPSILON);
+            ts.dedup_by(|a, b| {
+                (*a - *b).abs() < 0.5
+                    && (cmd.sample(*a) - cmd.sample(*b)).square_length() < VERTEX_SNAP_EPSILON_SQ
+            });
 
-            segments.extend(ts.iter().zip(ts.iter().skip(1)).filter_map(|(&t_a, &t_b)| {
-                let sub = cmd.split_range(t_a..t_b);
-                // TODO: is this check overkill?
-                (!sub.is_degenerate()).then_some(sub)
-            }));
+            segments.extend(
+                ts.iter()
+                    .zip(ts.iter().skip(1))
+                    .map(|(&t_a, &t_b)| cmd.split_range(t_a..t_b)),
+            );
         }
 
         SubdividedSegments {
@@ -1343,5 +1352,38 @@ mod tests {
         let third = shapes.get(2).unwrap();
         assert_eq!(third.outer.bounding_box().min, Point::new(200.0, 200.0));
         assert_eq!(third.holes.len(), 0);
+    }
+
+    #[test]
+    fn near_coincident_collinear_vertices_preserve_fill() {
+        // Two triangles sharing x = 0 whose bottom vertices are ~9.6e-7 apart —
+        // larger than VERTEX_SNAP_EPSILON (1e-7) but smaller than edge_len * PARAM_EPSILON (3e-6).
+        let poly = |pts: &[(f64, f64)]| {
+            let pts: Vec<Point<f64>> = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
+            let cmds = pts
+                .iter()
+                .zip(pts.iter().cycle().skip(1))
+                .take(pts.len())
+                .map(|(&from, &to)| DrawCommand::LineTo(LineSegment { from, to }))
+                .collect();
+            Stroke::new(pts[0], cmds, None)
+        };
+        let small = poly(&[
+            (0.0, -1.999_999_038_028_298_4),
+            (1.0, 0.0),
+            (0.0, 0.0),
+        ]);
+        let large = poly(&[(0.0, -2.0), (3.0, 0.0), (0.0, 1.0)]);
+
+        for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+            let shapes = strokes_to_shapes(&[small.clone(), large.clone()], rule);
+            assert!(
+                shapes
+                    .iter()
+                    .any(|s| s.contains_point(Point::new(2.0, 0.0), FillRule::EvenOdd)
+                        == PointLocation::Interior),
+                "probe (2.0, 0.0) should be filled under {rule:?}; shapes={shapes:?}"
+            );
+        }
     }
 }
