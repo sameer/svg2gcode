@@ -116,7 +116,7 @@ impl Turtle for SvgPreviewTurtle {
                         cbs.ctrl1.x, cbs.ctrl1.y, cbs.ctrl2.x, cbs.ctrl2.y, cbs.to.x, cbs.to.y,
                     )
                     .unwrap();
-                    self.add_box(cbs.bounding_box());
+                    self.add_box(DrawCommand::CubicBezier(cbs).bounding_box());
                     self.current_pos = cbs.to;
                 }
                 DrawCommand::QuadraticBezier(qbs) => {

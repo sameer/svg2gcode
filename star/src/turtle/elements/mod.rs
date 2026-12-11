@@ -145,7 +145,7 @@ impl DrawCommand {
         match self {
             Self::LineTo(line) => line.bounding_box(),
             Self::Arc(arc) => arc.to_exact_arc().bounding_box(),
-            Self::CubicBezier(cbs) => cbs.bounding_box(),
+            Self::CubicBezier(cbs) => cubic_bounding_box(cbs),
             Self::QuadraticBezier(qbs) => qbs.bounding_box(),
         }
     }
@@ -364,5 +364,74 @@ impl rstar::RTreeObject for Shape {
     fn envelope(&self) -> Self::Envelope {
         let Box2D { min, max } = self.bounding_box();
         rstar::AABB::from_corners([min.x, min.y], [max.x, max.y])
+    }
+}
+
+/// Returns the tight `[min, max]` range of a 1D cubic Bézier on `t ∈ [0, 1]`.
+fn cubic_axis_bounds(control_points: [f64; 4], sample: impl Fn(f64) -> f64) -> (f64, f64) {
+    let [p0, p1, p2, p3] = control_points;
+    let mut min = p0.min(p3);
+    let mut max = p0.max(p3);
+
+    // Derivative B'(t) / 3 = a*t^2 + 2*b*t + c = 0.
+    let a = (p3 - p0) + 3.0 * (p1 - p2);
+    let b = p2 - 2.0 * p1 + p0;
+    let c = p1 - p0;
+
+    let discriminant = b * b - a * c;
+    if discriminant < 0.0 {
+        return (min, max);
+    }
+
+    // Citardauq's formula avoids catastrophic cancellation when |a| << |b|.
+    // Any division by zero (a == 0 or q == 0) yields ±inf/NaN and is ignored below.
+    let q = -(b + discriminant.sqrt().copysign(b));
+    for t in [q / a, c / q] {
+        if t > 0.0 && t < 1.0 {
+            let value = sample(t);
+            min = min.min(value);
+            max = max.max(value);
+        }
+    }
+
+    (min, max)
+}
+
+/// Computes a tight axis-aligned bounding box of a cubic Bézier curve.
+///
+/// [`lyon_geom::CubicBezierSegment::bounding_box`] uses the textbook quadratic
+/// formula, which suffers from catastrophic cancellation on near-quadratic cubics
+/// (`|a| << |b|`) and can return a box that fails to contain the curve.
+fn cubic_bounding_box(cbs: &CubicBezierSegment<f64>) -> Box2D<f64> {
+    let (min_x, max_x) = cubic_axis_bounds([cbs.from.x, cbs.ctrl1.x, cbs.ctrl2.x, cbs.to.x], |t| {
+        cbs.x(t)
+    });
+    let (min_y, max_y) = cubic_axis_bounds([cbs.from.y, cbs.ctrl1.y, cbs.ctrl2.y, cbs.to.y], |t| {
+        cbs.y(t)
+    });
+
+    Box2D::new(Point::new(min_x, min_y), Point::new(max_x, max_y))
+}
+
+#[cfg(test)]
+mod tests {
+    use lyon_geom::point;
+
+    use super::*;
+
+    #[test]
+    fn near_quadratic_cubic_bounding_box_includes_extremum() {
+        // Near-quadratic cubic where a = -1.33e-15 causes lyon_geom::bounding_box()
+        // to drop the extremum at t = 0.25 (x = 1.125) and return max.x = 4.44e-16.
+        let cubic = CubicBezierSegment {
+            from: point(2.0 * f64::EPSILON, 0.0),
+            ctrl1: point(3.0, 0.0),
+            ctrl2: point(0.0, 0.0),
+            to: point(-9.0, 0.0),
+        };
+        let bbox = DrawCommand::CubicBezier(cubic).bounding_box();
+        assert!((bbox.min.x - (-9.0)).abs() < 1e-12, "bbox={bbox:?}");
+        assert!((bbox.max.x - 1.125).abs() < 1e-12, "bbox={bbox:?}");
+        assert!(bbox.contains_inclusive(cubic.sample(0.4375)));
     }
 }
