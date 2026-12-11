@@ -134,9 +134,65 @@ fn refine_cubic_cubic(
     (t, u)
 }
 
+/// Polishes a cubic-line intersection seed `t` with 1D Newton-Raphson on
+/// `f(t) = (C(t) - line.from) × line_vec = 0`.
+fn refine_cubic_line(
+    cubic: &CubicBezierSegment<f64>,
+    line_seg: &LineSegment<f64>,
+    mut t: f64,
+) -> f64 {
+    let line_vec = line_seg.to_vector();
+    t = t.clamp(0.0, 1.0);
+    for _ in 0..NEWTON_MAX_ITERATIONS {
+        let f = (cubic.sample(t) - line_seg.from).cross(line_vec);
+        let df = cubic.derivative(t).cross(line_vec);
+        if df.abs() < NEWTON_EPSILON {
+            break;
+        }
+        let dt = -f / df;
+        let next_t = (t + dt).clamp(0.0, 1.0);
+        let next_f = (cubic.sample(next_t) - line_seg.from).cross(line_vec);
+        if next_f.abs() < f.abs() {
+            t = next_t;
+        } else {
+            break;
+        }
+        if dt.abs() < NEWTON_EPSILON {
+            break;
+        }
+    }
+    t
+}
+
 impl Intersections<LineSegment<f64>> for CubicBezierSegment<f64> {
     fn intersections(&self, line_seg: &LineSegment<f64>) -> SmallVec<[(f64, f64); 3]> {
-        clean_intersections(self.line_segment_intersections_t(line_seg))
+        if !bounding_boxes_overlap(&self.fast_bounding_box(), &line_seg.bounding_box()) {
+            return smallvec![];
+        }
+        let line_vec = line_seg.to_vector();
+        let line_len_sq = line_vec.square_length();
+        if line_len_sq == 0.0 {
+            return smallvec![];
+        }
+        // Intersect with the infinite line, polish `lyon_geom` Cardano seeds with 1D Newton,
+        // and check segment bounds + residual ourselves (avoiding `lyon_geom`'s brittle
+        // zero-epsilon endpoint reject and unverified `t2` projection).
+        clean_intersections(
+            self.line_intersections_t(&line_seg.to_line())
+                .into_iter()
+                .filter_map(|t_seed| {
+                    let t = refine_cubic_line(self, line_seg, t_seed);
+                    let u = (self.sample(t) - line_seg.from).dot(line_vec) / line_len_sq;
+                    if (-PARAM_EPSILON..=1.0 + PARAM_EPSILON).contains(&u)
+                        && (self.sample(t) - line_seg.sample(u.clamp(0.0, 1.0))).square_length()
+                            <= PARAM_EPSILON * PARAM_EPSILON
+                    {
+                        Some((t, u))
+                    } else {
+                        None
+                    }
+                }),
+        )
     }
 }
 
@@ -1359,5 +1415,48 @@ mod tests {
         let reverse = other.intersections(&spike);
         assert_eq!(forward.len(), 2, "forward={forward:?}");
         assert_eq!(reverse.len(), 2, "reverse={reverse:?}");
+    }
+
+    #[test]
+    fn cubic_line_intersections_rejects_bogus_cardano_root() {
+        let line = LineSegment {
+            from: point(0.0, 0.0),
+            to: point(2.471_150_033_578_34e-5, 31.0),
+        };
+        let cubic = CubicBezierSegment {
+            from: point(0.0, 0.0),
+            ctrl1: point(13.290_301_503_907_045, 0.0),
+            ctrl2: point(13.290_301_503_907_045, 2.0),
+            to: point(0.0, -1.0),
+        };
+        for (t, u) in cubic.intersections(&line) {
+            let dist = (cubic.sample(t) - line.sample(u)).length();
+            assert!(dist <= PARAM_EPSILON, "bogus root at ({t}, {u}): dist={dist}");
+        }
+    }
+
+    #[test]
+    fn cubic_line_intersections_polishes_cardano_cube_root_drift() {
+        // Cardano cube-root cancellation drifts t by ~2.15e-6 (~1.78e-4 spatial error at speed 83);
+        // 1D Newton polish recovers the exact crossing at (0.25, 0.5).
+        let cubic = CubicBezierSegment {
+            from: point(0.0, 0.0),
+            ctrl1: point(49.0, 3.0),
+            ctrl2: point(49.0, 0.0),
+            to: point(49.0, 0.0),
+        };
+        let crossing = cubic.sample(0.25);
+        let tangent = cubic.derivative(0.25).normalize();
+        let normal = vector(-tangent.y, tangent.x);
+        let line = LineSegment {
+            from: crossing - normal,
+            to: crossing + normal,
+        };
+        let isects = cubic.intersections(&line);
+        let &[(t, u)] = isects.as_slice() else {
+            panic!("expected 1 intersection, got {isects:?}");
+        };
+        assert!((t - 0.25).abs() < 1e-10, "t={t}");
+        assert!((u - 0.5).abs() < 1e-10, "u={u}");
     }
 }
