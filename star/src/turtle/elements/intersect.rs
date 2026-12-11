@@ -155,7 +155,11 @@ impl Intersections<CubicBezierSegment<f64>> for CubicBezierSegment<f64> {
     fn intersections(&self, rhs: &CubicBezierSegment<f64>) -> SmallVec<[(f64, f64); 3]> {
         let split_if_closed =
             |c: &CubicBezierSegment<f64>| -> SmallVec<[(CubicBezierSegment<f64>, f64, f64); 2]> {
-                if c.from == c.to && (c.ctrl1 != c.from || c.ctrl2 != c.from) {
+                let eps_sq = PARAM_EPSILON * PARAM_EPSILON;
+                if (c.to - c.from).square_length() <= eps_sq
+                    && ((c.ctrl1 - c.from).square_length() > eps_sq
+                        || (c.ctrl2 - c.from).square_length() > eps_sq)
+                {
                     let (first, second) = c.split(0.5);
                     smallvec![(first, 0.0, 0.5), (second, 0.5, 0.5)]
                 } else {
@@ -1335,5 +1339,25 @@ mod tests {
                 "false positive at ({t}, {u}): dist={dist}"
             );
         }
+    }
+
+    #[test]
+    fn near_closed_cubic_spike_is_symmetric() {
+        let spike = CubicBezierSegment {
+            from: point(0.0, -3.136_978_048_174_959e-11),
+            ctrl1: point(0.0, 0.0),
+            ctrl2: point(0.0, 35.0),
+            to: point(5.595_022_794_059_641e-10, 0.0),
+        };
+        let other = CubicBezierSegment {
+            from: point(-20.0, 0.0),
+            ctrl1: point(0.0, 0.0),
+            ctrl2: point(11.0, 0.0),
+            to: point(0.0, 40.0),
+        };
+        let forward = spike.intersections(&other);
+        let reverse = other.intersections(&spike);
+        assert_eq!(forward.len(), 2, "forward={forward:?}");
+        assert_eq!(reverse.len(), 2, "reverse={reverse:?}");
     }
 }

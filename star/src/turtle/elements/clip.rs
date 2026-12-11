@@ -85,16 +85,31 @@ impl ClipStack {
         ts.sort_by(f64::total_cmp);
         ts.dedup_by(|a, b| (*a - *b).abs() < PARAM_EPSILON);
 
-        // Draw ranges that are active within some clipping shape
-        let is_inside = |pt: Point<f64>| {
-            active
-                .shapes
-                .iter()
-                .any(|p| p.contains_point(pt, FillRule::EvenOdd) == PointLocation::Interior)
+        // Draw ranges that are active within some clipping shape.
+        // If the midpoint lands within `VERTEX_SNAP_EPSILON` of a clip edge (e.g. a near-tangent
+        // turnaround), fall back to quarter-points of the unsplit interval.
+        let classify = |pt: Point<f64>| {
+            let mut on_boundary = false;
+            for shape in &active.shapes {
+                match shape.contains_point(pt, FillRule::EvenOdd) {
+                    PointLocation::Interior => return PointLocation::Interior,
+                    PointLocation::Boundary => on_boundary = true,
+                    PointLocation::Exterior => {}
+                }
+            }
+            if on_boundary {
+                PointLocation::Boundary
+            } else {
+                PointLocation::Exterior
+            }
         };
         for (&t_a, &t_b) in ts.iter().zip(ts.iter().skip(1)) {
-            let t_mid = f64::midpoint(t_a, t_b);
-            if is_inside(cmd.sample(t_mid)) {
+            let inside = [0.5, 0.25, 0.75]
+                .into_iter()
+                .map(|frac| classify(cmd.sample(t_a + (t_b - t_a) * frac)))
+                .find(|&loc| loc != PointLocation::Boundary)
+                == Some(PointLocation::Interior);
+            if inside {
                 cmds.push(cmd.split_range(t_a..t_b));
             }
         }

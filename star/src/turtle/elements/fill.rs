@@ -1,6 +1,6 @@
 use std::{f64::consts, iter, ops::AddAssign};
 
-use lyon_geom::{LineSegment, Point, Vector};
+use lyon_geom::{Box2D, LineSegment, Point, Vector};
 use rstar::{
     RTree, RTreeObject,
     primitives::{GeomWithData, ObjectRef},
@@ -287,11 +287,10 @@ impl Stroke {
         }
     }
 
-    /// Given two curves that are disjoint (strictly do not intersect), we can simply check
-    /// their bounding box and an arbitrary point
+    /// Given two curves that are disjoint (strictly do not cross, though they may
+    /// touch at vertices), checks their bounding boxes and an interior edge midpoint.
     fn contains_disjoint(&self, rhs: &Stroke) -> bool {
-        self.bounding_box().contains_box(&rhs.bounding_box())
-            && self.contains_point(rhs.start_point(), FillRule::EvenOdd) == PointLocation::Interior
+        self.bounding_box().contains_box(&rhs.bounding_box()) && self.contains_non_crossing(rhs)
     }
 
     /// Checks if `self` encloses `rhs` given that the two curves
@@ -696,7 +695,9 @@ impl SubdividedSegments {
             .iter()
             .skip(1)
             .map(DrawCommand::bounding_box)
-            .fold(first_seg.bounding_box(), |acc, b| acc.union(&b));
+            .fold(first_seg.bounding_box(), |acc, b| {
+                Box2D::from_points([acc.min, acc.max, b.min, b.max])
+            });
         let ray_len = all_bbox.size().to_vector().length() + RAY_PADDING;
 
         let mut snap_vertex = |point: Point<f64>| {
@@ -1440,5 +1441,57 @@ mod tests {
                 "probe (-1.0, 0.0) should be filled under {rule:?}; shapes={shapes:?}"
             );
         }
+    }
+
+    #[test]
+    fn tall_axis_aligned_rect_planarizes_full_area() {
+        // Every edge has zero width or height (`Box2D::is_empty()`), so using `Box2D::union`
+        // dropped the vertical edges and produced a ray too short to reach y = 16.
+        let pts = [
+            Point::new(0.0, 0.0),
+            Point::new(6.0, 0.0),
+            Point::new(6.0, 16.0),
+            Point::new(0.0, 16.0),
+        ];
+        let cmds = pts
+            .iter()
+            .zip(pts.iter().cycle().skip(1))
+            .take(pts.len())
+            .map(|(&from, &to)| DrawCommand::LineTo(LineSegment { from, to }))
+            .collect();
+        let rect = Stroke::new(pts[0], cmds, None);
+        let shapes = InputStrokes::new(&[rect], FillRule::EvenOdd)
+            .unwrap()
+            .subdivide_intersections()
+            .build_boundary_graph()
+            .extract_boundary_loops()
+            .into_shapes();
+        let area: f64 = shapes.iter().map(|s| s.outer.signed_area()).sum();
+        assert!((area - 96.0).abs() < 1e-6, "expected area 96, got {area}");
+    }
+
+    #[test]
+    fn hole_touching_outer_at_single_vertex_is_preserved() {
+        // Inner triangle touches outer triangle at their shared start vertex (0, 0).
+        let poly = |pts: &[(f64, f64)]| {
+            let pts: Vec<Point<f64>> = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
+            let cmds = pts
+                .iter()
+                .zip(pts.iter().cycle().skip(1))
+                .take(pts.len())
+                .map(|(&from, &to)| DrawCommand::LineTo(LineSegment { from, to }))
+                .collect();
+            Stroke::new(pts[0], cmds, None)
+        };
+        let outer = poly(&[(-2.0, 0.0), (0.0, 0.0), (2.0, 0.0), (0.0, 5.0)]);
+        let hole = poly(&[(0.0, 0.0), (1.0, 1.0), (-1.0, 2.0)]);
+
+        let shapes = strokes_to_shapes(&[outer, hole], FillRule::EvenOdd);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].holes.len(), 1);
+        assert_eq!(
+            shapes[0].contains_point(Point::new(0.0, 1.0), FillRule::EvenOdd),
+            PointLocation::Exterior
+        );
     }
 }
