@@ -25,7 +25,10 @@ mod editors;
 mod inputs;
 
 use editors::{BeginSequenceInput, EndSequenceInput, ToolOffSequenceInput, ToolOnSequenceInput};
-use inputs::{DpiInput, FeedrateInput, OriginXInput, OriginYInput, ToleranceInput};
+use inputs::{
+    BedHeightInput, BedWidthInput, DpiInput, FeedrateInput, FitAreaHeightInput, FitAreaWidthInput,
+    OriginXInput, OriginYInput, ToleranceInput,
+};
 
 #[function_component(SettingsForm)]
 pub fn settings_form() -> Html {
@@ -39,6 +42,11 @@ pub fn settings_form() -> Html {
             .origin
             .iter()
             .all(|opt| opt.as_ref().is_some_and(Result::is_err))
+        || form_state
+            .fit_to_area
+            .iter()
+            .chain(form_state.bed_size.iter())
+            .any(|opt| opt.as_ref().is_some_and(Result::is_err))
         || form_state
             .tool_on_sequence
             .as_ref()
@@ -66,6 +74,15 @@ pub fn settings_form() -> Html {
     let on_optimize_path_order_change =
         form_dispatch.reduce_mut_callback_with(|form, event: Event| {
             form.optimize_path_order = event.target_unchecked_into::<HtmlInputElement>().checked();
+        });
+
+    let on_fit_shrink_only_change = form_dispatch.reduce_mut_callback_with(|form, event: Event| {
+        form.fit_shrink_only = event.target_unchecked_into::<HtmlInputElement>().checked();
+    });
+
+    let on_bed_check_warn_only_change =
+        form_dispatch.reduce_mut_callback_with(|form, event: Event| {
+            form.bed_check_warn_only = event.target_unchecked_into::<HtmlInputElement>().checked();
         });
 
     let on_checksums_change = form_dispatch.reduce_mut_callback_with(|form, event: Event| {
@@ -129,6 +146,38 @@ pub fn settings_form() -> Html {
                     </div>
                     <div class="column col-6 col-sm-12">
                         <OriginYInput/>
+                    </div>
+                    <div class="column col-6 col-sm-12">
+                        <FitAreaWidthInput/>
+                    </div>
+                    <div class="column col-6 col-sm-12">
+                        <FitAreaHeightInput/>
+                    </div>
+                    <div class="column col-12">
+                        <FormGroup>
+                            <Checkbox
+                                label="Only shrink to fit"
+                                desc="Shrink drawings that are too large for the fit area, but never enlarge small ones"
+                                checked={form_state.fit_shrink_only}
+                                onchange={on_fit_shrink_only_change}
+                            />
+                        </FormGroup>
+                    </div>
+                    <div class="column col-6 col-sm-12">
+                        <BedWidthInput/>
+                    </div>
+                    <div class="column col-6 col-sm-12">
+                        <BedHeightInput/>
+                    </div>
+                    <div class="column col-12">
+                        <FormGroup>
+                            <Checkbox
+                                label="Only warn when the drawing does not fit the bed"
+                                desc="By default, no G-Code is generated for drawings that go past the bed's edges"
+                                checked={form_state.bed_check_warn_only}
+                                onchange={on_bed_check_warn_only_change}
+                            />
+                        </FormGroup>
                     </div>
                     <div class="column col-12">
                         <FormGroup>
