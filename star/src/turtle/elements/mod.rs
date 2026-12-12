@@ -1,19 +1,14 @@
 //! Atomic units operated on by a turtle.
 
-use std::{iter, mem::swap, ops::Range};
+use std::{iter, ops::Range};
 
-use lyon_geom::{
-    Box2D, CubicBezierSegment, LineSegment, Point, QuadraticBezierSegment, SvgArc, Transform,
-    Vector,
+pub use self::tsp::minimize_travel_time;
+pub use crate::geom::flatten::{ArcOrLineSegment, FlattenWithArcs};
+use crate::geom::{
+    curves::{CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc},
+    primitives::{Box2D, Point, Transform, Vector},
+    traits::{BoundingBox, ParamCurve, Transformable},
 };
-
-pub use self::{
-    arc::{ArcOrLineSegment, ExactArc, FlattenWithArcs, Transformed},
-    tsp::minimize_travel_time,
-};
-
-/// Approximate [Bézier curves](https://en.wikipedia.org/wiki/B%C3%A9zier_curve) with [Circular arcs](https://en.wikipedia.org/wiki/Circular_arc)
-mod arc;
 
 /// Reorders strokes to minimize pen-up travel using TSP heuristics
 mod tsp;
@@ -66,20 +61,18 @@ pub struct Shape {
 }
 
 impl Shape {
-    pub fn bounding_box(&self) -> Box2D<f64> {
+    pub fn bounding_box(&self) -> Box2D {
         iter::once(&self.outer)
             .chain(self.holes.iter())
             .map(Stroke::bounding_box)
             .fold(
                 Box2D::new(self.outer.start_point, self.outer.start_point),
-                |bbox, cmd_bbox| {
-                    Box2D::from_points([bbox.min, bbox.max, cmd_bbox.min, cmd_bbox.max])
-                },
+                |bbox, cmd_bbox| bbox.union(&cmd_bbox),
             )
     }
 
     /// Transforms the shape (outer boundary and all holes) in-place.
-    pub fn transform(&mut self, transform: &Transform<f64>) {
+    pub fn transform(&mut self, transform: &Transform) {
         self.outer.transform(transform);
         for hole in &mut self.holes {
             hole.transform(transform);
@@ -93,13 +86,13 @@ impl Shape {
 #[cfg(feature = "image")]
 #[derive(Debug, Clone)]
 pub struct RasterImage {
-    pub dimensions: lyon_geom::Box2D<f64>,
+    pub dimensions: Box2D,
     pub image: image::DynamicImage,
 }
 
 #[cfg(feature = "image")]
 impl RasterImage {
-    pub fn bounding_box(&self) -> Box2D<f64> {
+    pub fn bounding_box(&self) -> Box2D {
         self.dimensions
     }
 }
@@ -119,14 +112,14 @@ impl rstar::RTreeObject for RasterImage {
 /// so the library does not simplify to line segments.
 #[derive(Debug, Clone, Copy)]
 pub enum DrawCommand {
-    LineTo(LineSegment<f64>),
-    Arc(SvgArc<f64>),
-    CubicBezier(CubicBezierSegment<f64>),
-    QuadraticBezier(QuadraticBezierSegment<f64>),
+    LineTo(LineSegment),
+    Arc(SvgArc),
+    CubicBezier(CubicBezierSegment),
+    QuadraticBezier(QuadraticBezierSegment),
 }
 
 impl DrawCommand {
-    pub fn start_point(&self) -> Point<f64> {
+    pub fn start_point(&self) -> Point {
         match self {
             Self::LineTo(line) => line.from,
             Self::Arc(arc) => arc.from,
@@ -135,7 +128,7 @@ impl DrawCommand {
         }
     }
 
-    pub fn end_point(&self) -> Point<f64> {
+    pub fn end_point(&self) -> Point {
         match self {
             Self::LineTo(line) => line.to,
             Self::Arc(arc) => arc.to,
@@ -144,20 +137,20 @@ impl DrawCommand {
         }
     }
 
-    pub fn bounding_box(&self) -> Box2D<f64> {
+    pub fn bounding_box(&self) -> Box2D {
         match self {
             Self::LineTo(line) => line.bounding_box(),
-            Self::Arc(arc) => arc.to_exact_arc().bounding_box(),
-            Self::CubicBezier(cbs) => cubic_bounding_box(cbs),
+            Self::Arc(arc) => arc.to_arc().bounding_box(),
+            Self::CubicBezier(cbs) => cbs.bounding_box(),
             Self::QuadraticBezier(qbs) => qbs.bounding_box(),
         }
     }
 
     /// Calculates the point at parameterized `t` on the curve in [0, 1].
-    pub fn sample(&self, t: f64) -> Point<f64> {
+    pub fn sample(&self, t: f64) -> Point {
         match self {
             Self::LineTo(line) => line.sample(t),
-            Self::Arc(arc) => arc.to_exact_arc().sample(t),
+            Self::Arc(arc) => arc.to_arc().sample(t),
             Self::CubicBezier(cbs) => cbs.sample(t),
             Self::QuadraticBezier(qbs) => qbs.sample(t),
         }
@@ -168,7 +161,7 @@ impl DrawCommand {
         match self {
             Self::LineTo(line) => Self::LineTo(line.split_range(range)),
             Self::Arc(svg_arc) => {
-                let svg_sub_arc = svg_arc.to_exact_arc().split_range(range).to_svg_arc();
+                let svg_sub_arc = svg_arc.to_arc().split_range(range).to_svg_arc();
                 if svg_sub_arc.is_straight_line() {
                     Self::LineTo(LineSegment {
                         from: svg_sub_arc.from,
@@ -184,52 +177,32 @@ impl DrawCommand {
     }
 
     /// Returns the unit tangent vector at `t`.
-    pub fn tangent(&self, t: f64) -> Vector<f64> {
+    pub fn tangent(&self, t: f64) -> Vector {
         match self {
             Self::LineTo(line) => line.to_vector().normalize(),
-            Self::Arc(svg_arc) => {
-                let arc = svg_arc.to_exact_arc();
-                let tangent_vector = arc.sample_tangent(t).normalize();
-                // `sample_tangent` points along increasing angle, sign must be flipped if the arc sweeps backward.
-                if arc.sweep_angle.get().is_sign_negative() {
-                    -tangent_vector
-                } else {
-                    tangent_vector
-                }
-            }
+            Self::Arc(svg_arc) => svg_arc.to_arc().derivative(t).normalize(),
             Self::QuadraticBezier(qbs) => qbs.derivative(t).normalize(),
             Self::CubicBezier(cbs) => cbs.derivative(t).normalize(),
         }
     }
 
     /// Returns the unit normal vector at `t`, perpendicular to the tangent vector.
-    pub fn normal(&self, t: f64) -> Vector<f64> {
-        let tangent = self.tangent(t);
-        Vector::new(-tangent.y, tangent.x)
+    pub fn normal(&self, t: f64) -> Vector {
+        self.tangent(t).perp()
     }
 
     /// Reverses the command so it runs from [`Self::end_point`] to [`Self::start_point`].
     pub fn reverse(&mut self) {
-        match self {
-            Self::LineTo(line) => {
-                swap(&mut line.from, &mut line.to);
-            }
-            Self::Arc(arc) => {
-                swap(&mut arc.to, &mut arc.from);
-                arc.flags.sweep = !arc.flags.sweep;
-            }
-            Self::CubicBezier(cbs) => {
-                swap(&mut cbs.from, &mut cbs.to);
-                swap(&mut cbs.ctrl1, &mut cbs.ctrl2);
-            }
-            Self::QuadraticBezier(qbs) => {
-                swap(&mut qbs.from, &mut qbs.to);
-            }
-        }
+        *self = match *self {
+            Self::LineTo(line) => Self::LineTo(line.reversed()),
+            Self::Arc(arc) => Self::Arc(arc.reversed()),
+            Self::CubicBezier(cbs) => Self::CubicBezier(cbs.reversed()),
+            Self::QuadraticBezier(qbs) => Self::QuadraticBezier(qbs.reversed()),
+        };
     }
 
     /// Transforms the command in-place.
-    pub fn transform(&mut self, transform: &Transform<f64>) {
+    pub fn transform(&mut self, transform: &Transform) {
         match self {
             Self::LineTo(line) => {
                 line.from = transform.transform_point(line.from);
@@ -272,18 +245,14 @@ impl rstar::RTreeObject for DrawCommand {
 /// A continuous path composed of individual commands with a known start point.
 #[derive(Debug, Clone)]
 pub struct Stroke {
-    start_point: Point<f64>,
+    start_point: Point,
     commands: Vec<DrawCommand>,
     /// Largely for debugging purposes.
     comment: Option<String>,
 }
 
 impl Stroke {
-    pub fn new(
-        start_point: Point<f64>,
-        commands: Vec<DrawCommand>,
-        comment: Option<String>,
-    ) -> Self {
+    pub fn new(start_point: Point, commands: Vec<DrawCommand>, comment: Option<String>) -> Self {
         Self {
             start_point,
             commands,
@@ -291,11 +260,11 @@ impl Stroke {
         }
     }
 
-    pub fn start_point(&self) -> Point<f64> {
+    pub fn start_point(&self) -> Point {
         self.start_point
     }
 
-    pub fn end_point(&self) -> Point<f64> {
+    pub fn end_point(&self) -> Point {
         self.commands
             .last()
             .map_or(self.start_point, DrawCommand::end_point)
@@ -306,7 +275,7 @@ impl Stroke {
     }
 
     /// Transforms the stroke in-place, updating its start point and every command.
-    pub fn transform(&mut self, transform: &Transform<f64>) {
+    pub fn transform(&mut self, transform: &Transform) {
         self.start_point = transform.transform_point(self.start_point);
         for cmd in &mut self.commands {
             cmd.transform(transform);
@@ -323,10 +292,10 @@ impl Stroke {
     }
 
     /// Calculate the bounding box of the stroke.
-    pub fn bounding_box(&self) -> Box2D<f64> {
+    pub fn bounding_box(&self) -> Box2D {
         self.commands().iter().map(DrawCommand::bounding_box).fold(
             Box2D::new(self.start_point, self.start_point),
-            |bbox, cmd_bbox| Box2D::from_points([bbox.min, bbox.max, cmd_bbox.min, cmd_bbox.max]),
+            |bbox, cmd_bbox| bbox.union(&cmd_bbox),
         )
     }
 
@@ -370,62 +339,14 @@ impl rstar::RTreeObject for Shape {
     }
 }
 
-/// Returns the tight `[min, max]` range of a 1D cubic Bézier on `t ∈ [0, 1]`.
-fn cubic_axis_bounds(control_points: [f64; 4], sample: impl Fn(f64) -> f64) -> (f64, f64) {
-    let [p0, p1, p2, p3] = control_points;
-    let mut min = p0.min(p3);
-    let mut max = p0.max(p3);
-
-    // Derivative B'(t) / 3 = a*t^2 + 2*b*t + c = 0.
-    let a = (p3 - p0) + 3.0 * (p1 - p2);
-    let b = p2 - 2.0 * p1 + p0;
-    let c = p1 - p0;
-
-    let discriminant = b * b - a * c;
-    if discriminant < 0.0 {
-        return (min, max);
-    }
-
-    // Citardauq's formula avoids catastrophic cancellation when |a| << |b|.
-    // Any division by zero (a == 0 or q == 0) yields ±inf/NaN and is ignored below.
-    let q = -(b + discriminant.sqrt().copysign(b));
-    for t in [q / a, c / q] {
-        if t > 0.0 && t < 1.0 {
-            let value = sample(t);
-            min = min.min(value);
-            max = max.max(value);
-        }
-    }
-
-    (min, max)
-}
-
-/// Computes a tight axis-aligned bounding box of a cubic Bézier curve.
-///
-/// [`lyon_geom::CubicBezierSegment::bounding_box`] uses the textbook quadratic
-/// formula, which suffers from catastrophic cancellation on near-quadratic cubics
-/// (`|a| << |b|`) and can return a box that fails to contain the curve.
-fn cubic_bounding_box(cbs: &CubicBezierSegment<f64>) -> Box2D<f64> {
-    let (min_x, max_x) = cubic_axis_bounds([cbs.from.x, cbs.ctrl1.x, cbs.ctrl2.x, cbs.to.x], |t| {
-        cbs.x(t)
-    });
-    let (min_y, max_y) = cubic_axis_bounds([cbs.from.y, cbs.ctrl1.y, cbs.ctrl2.y, cbs.to.y], |t| {
-        cbs.y(t)
-    });
-
-    Box2D::new(Point::new(min_x, min_y), Point::new(max_x, max_y))
-}
-
 #[cfg(test)]
 mod tests {
-    use lyon_geom::point;
-
     use super::*;
+    use crate::geom::primitives::point;
 
     #[test]
     fn near_quadratic_cubic_bounding_box_includes_extremum() {
-        // Near-quadratic cubic where a = -1.33e-15 causes lyon_geom::bounding_box()
-        // to drop the extremum at t = 0.25 (x = 1.125) and return max.x = 4.44e-16.
+        // Near-quadratic cubic (leading t^3 coefficient ~ -1.33e-15) with extremum at t = 0.25 (x = 1.125).
         let cubic = CubicBezierSegment {
             from: point(2.0 * f64::EPSILON, 0.0),
             ctrl1: point(3.0, 0.0),

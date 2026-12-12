@@ -1,9 +1,8 @@
-use euclid::default::Transform2D;
 use log::warn;
-use lyon_geom::{Box2D, vector};
 use roxmltree::Node;
 
 use crate::{
+    geom::primitives::{Box2D, Transform, vector},
     lower::{
         ConversionVisitor, TemplatedExpansion,
         elements::{SVG_TAG_NAME, SYMBOL_TAG_NAME, SimpleElement, USE_TAG_NAME},
@@ -125,7 +124,7 @@ impl<'a, 'input> ClipPathElement<'a, 'input> {
         }
 
         let units_transform = match clip_node.attribute("clipPathUnits") {
-            Some("userSpaceOnUse") | None => Transform2D::identity(),
+            Some("userSpaceOnUse") | None => Transform::identity(),
             Some("objectBoundingBox") => {
                 let Some(bbox) = target_node.and_then(|n| local_element_bbox(visitor, n)) else {
                     warn!("Could not compute objectBoundingBox for {clip_node:?}");
@@ -136,7 +135,7 @@ impl<'a, 'input> ClipPathElement<'a, 'input> {
                     visitor.terrarium.push_clip_layer(vec![]);
                     return 1;
                 }
-                Transform2D::scale(bbox.width(), bbox.height())
+                Transform::scale(bbox.width(), bbox.height())
                     .then_translate(vector(bbox.min.x, bbox.min.y))
             }
             Some(other) => {
@@ -196,7 +195,7 @@ fn push_clip_for_node<'a, 'input, T: Turtle>(
 fn local_element_bbox<'a, 'input, T: Turtle>(
     visitor: &ConversionVisitor<'a, 'input, T>,
     node: Node<'a, 'input>,
-) -> Option<Box2D<f64>> {
+) -> Option<Box2D> {
     if let Ok(elem) = SimpleElement::new(node) {
         let segments = elem.segments(&visitor.viewport).ok()?;
         let mut sub = Terrarium::new(StrokeCollectingTurtle::default());
@@ -205,7 +204,7 @@ fn local_element_bbox<'a, 'input, T: Turtle>(
         return strokes
             .into_iter()
             .map(|s| s.bounding_box())
-            .reduce(|a, b| Box2D::from_points([a.min, a.max, b.min, b.max]));
+            .reduce(|a, b| a.union(&b));
     }
 
     #[cfg(feature = "image")]
@@ -218,8 +217,8 @@ fn local_element_bbox<'a, 'input, T: Turtle>(
         });
         return (width > 0. && height > 0.).then(|| {
             Box2D::new(
-                lyon_geom::point(x, y),
-                lyon_geom::point(x + width, y + height),
+                crate::geom::primitives::point(x, y),
+                crate::geom::primitives::point(x + width, y + height),
             )
         });
     }

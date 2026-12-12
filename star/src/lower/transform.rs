@@ -1,14 +1,12 @@
-use euclid::{
-    Angle,
-    default::{Transform2D, Transform3D},
-};
-use lyon_geom::vector;
 use roxmltree::Node;
 use svgtypes::{
     Align, AspectRatio, LengthListParser, TransformListParser, TransformListToken, ViewBox,
 };
 
-use crate::lower::{elements::ViewportState, units::DimensionHint};
+use crate::{
+    geom::primitives::{Angle, Transform, vector},
+    lower::{elements::ViewportState, units::DimensionHint},
+};
 
 /// <https://www.w3.org/TR/SVG/coords.html#ComputingAViewportsTransform>
 pub fn get_viewport_transform(
@@ -16,7 +14,7 @@ pub fn get_viewport_transform(
     preserve_aspect_ratio: Option<AspectRatio>,
     viewport_size: [f64; 2],
     viewport_pos: [Option<f64>; 2],
-) -> Transform2D<f64> {
+) -> Transform {
     let [element_width, element_height] = viewport_size;
     let [element_x, element_y] = viewport_pos.map(|pos| pos.unwrap_or(0.));
 
@@ -56,21 +54,21 @@ pub fn get_viewport_transform(
         }
         Align::None | Align::XMinYMin | Align::XMidYMin | Align::XMaxYMin => {}
     }
-    Transform2D::scale(scale_x, scale_y).then_translate(vector(translate_x, translate_y))
+    Transform::scale(scale_x, scale_y).then_translate(vector(translate_x, translate_y))
 }
 
-pub fn parse_transform_list(transform: &str) -> Transform2D<f64> {
+pub fn parse_transform_list(transform: &str) -> Transform {
     // https://stackoverflow.com/questions/18582935/the-applying-order-of-svg-transforms
     TransformListParser::from(transform)
         .map(|token| token.expect("could not parse a transform in a list of transforms"))
-        .map(svg_transform_into_euclid_transform)
-        .fold(Transform2D::identity(), |acc, t| t.then(&acc))
+        .map(svg_transform_into_transform)
+        .fold(Transform::identity(), |acc, t| t.then(&acc))
 }
 
-pub fn node_transform(node: Node, viewport: &ViewportState) -> Transform2D<f64> {
+pub fn node_transform(node: Node, viewport: &ViewportState) -> Transform {
     let mut flattened_transform = node
         .attribute("transform")
-        .map_or_else(Transform2D::identity, parse_transform_list);
+        .map_or_else(Transform::identity, parse_transform_list);
 
     // https://www.w3.org/TR/css-transforms-1/#transform-origin-property
     if let Some(to_str) = node.attribute("transform-origin") {
@@ -84,25 +82,25 @@ pub fn node_transform(node: Node, viewport: &ViewportState) -> Transform2D<f64> 
         if ox != 0. || oy != 0. {
             // https://www.w3.org/TR/css-transforms-1/#transformation-matrix-computation
             // Steps 2 & 4
-            flattened_transform = Transform2D::translation(-ox, -oy)
+            flattened_transform = Transform::translation(-ox, -oy)
                 .then(&flattened_transform)
-                .then(&Transform2D::translation(ox, oy));
+                .then(&Transform::translation(ox, oy));
         }
     }
 
     flattened_transform
 }
 
-pub fn svg_transform_into_euclid_transform(svg_transform: TransformListToken) -> Transform2D<f64> {
+pub fn svg_transform_into_transform(svg_transform: TransformListToken) -> Transform {
     use TransformListToken::{Matrix, Rotate, Scale, SkewX, SkewY, Translate};
     match svg_transform {
-        Matrix { a, b, c, d, e, f } => Transform2D::new(a, b, c, d, e, f),
-        Translate { tx, ty } => Transform2D::translation(tx, ty),
-        Scale { sx, sy } => Transform2D::scale(sx, sy),
-        Rotate { angle } => Transform2D::rotation(Angle::degrees(angle)),
+        Matrix { a, b, c, d, e, f } => Transform::new(a, b, c, d, e, f),
+        Translate { tx, ty } => Transform::translation(tx, ty),
+        Scale { sx, sy } => Transform::scale(sx, sy),
+        Rotate { angle } => Transform::rotation(Angle::degrees(angle)),
         // https://drafts.csswg.org/css-transforms/#SkewXDefined
-        SkewX { angle } => Transform3D::skew(Angle::degrees(angle), Angle::zero()).to_2d(),
+        SkewX { angle } => Transform::skew_x(Angle::degrees(angle)),
         // https://drafts.csswg.org/css-transforms/#SkewYDefined
-        SkewY { angle } => Transform3D::skew(Angle::zero(), Angle::degrees(angle)).to_2d(),
+        SkewY { angle } => Transform::skew_y(Angle::degrees(angle)),
     }
 }

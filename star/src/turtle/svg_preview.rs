@@ -1,10 +1,13 @@
 use std::fmt::Write;
 
-use lyon_geom::{Box2D, LineSegment, Point};
-
 use super::{
     Turtle,
     elements::{DrawCommand, Stroke},
+};
+use crate::geom::{
+    curves::LineSegment,
+    primitives::{Box2D, Point},
+    traits::BoundingBox,
 };
 
 /// Builds an SVG preview of the toolpath:
@@ -17,22 +20,19 @@ use super::{
 pub struct SvgPreviewTurtle {
     tool_on_paths: String,
     rapid_paths: String,
-    bounding_box: Option<Box2D<f64>>,
-    current_pos: Point<f64>,
+    bounding_box: Option<Box2D>,
+    current_pos: Point,
 }
 
 impl SvgPreviewTurtle {
-    fn add_box(&mut self, bb: Box2D<f64>) {
+    fn add_box(&mut self, bb: Box2D) {
         self.bounding_box = Some(
             self.bounding_box
-                // Box2D::union discards empty boxes
-                .map_or(bb, |existing| {
-                    Box2D::from_points([existing.min, existing.max, bb.min, bb.max])
-                }),
+                .map_or(bb, |existing| existing.union(&bb)),
         );
     }
 
-    fn add_point(&mut self, p: Point<f64>) {
+    fn add_point(&mut self, p: Point) {
         self.add_box(Box2D { min: p, max: p });
     }
 

@@ -3,7 +3,6 @@ use std::{
     ops::{Index, RangeInclusive},
 };
 
-use lyon_geom::{LineSegment, Point};
 use rstar::{RTree, primitives::GeomWithData};
 
 use super::{
@@ -11,7 +10,10 @@ use super::{
     moves::{LinkSwap, LinkSwapKind, Relocate, TwoOpt},
     stroke_types::{StrokeKNearestNeighbors, StrokePointData},
 };
-use crate::turtle::Stroke;
+use crate::{
+    geom::{curves::LineSegment, primitives::Point},
+    turtle::Stroke,
+};
 
 /// Representation of a stroke in the tour encoding its direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,16 +51,16 @@ impl Node {
 
     pub fn normalized_start_point(
         self,
-        stroke_points: &IndexedVec<StrokeIndex, (Point<f64>, Point<f64>)>,
-    ) -> Point<f64> {
+        stroke_points: &IndexedVec<StrokeIndex, (Point, Point)>,
+    ) -> Point {
         let (start, end) = stroke_points[self.stroke_index];
         if self.reversed { end } else { start }
     }
 
     pub fn normalized_end_point(
         self,
-        stroke_points: &IndexedVec<StrokeIndex, (Point<f64>, Point<f64>)>,
-    ) -> Point<f64> {
+        stroke_points: &IndexedVec<StrokeIndex, (Point, Point)>,
+    ) -> Point {
         let (start, end) = stroke_points[self.stroke_index];
         if self.reversed { start } else { end }
     }
@@ -67,13 +69,13 @@ impl Node {
 /// A rapid move between two strokes.
 #[derive(Debug, Clone, Copy)]
 pub struct Edge {
-    pub from: Point<f64>,
-    pub to: Point<f64>,
+    pub from: Point,
+    pub to: Point,
     pub len: f64,
 }
 
 impl Edge {
-    pub fn line_segment(&self) -> LineSegment<f64> {
+    pub fn line_segment(&self) -> LineSegment {
         LineSegment {
             from: self.from,
             to: self.to,
@@ -99,7 +101,7 @@ pub struct Tour<'a> {
 
     /// Forward mapping to avoid modifying any pre-computed data structures.
     stroke_positions: IndexedVec<StrokeIndex, TourIndex>,
-    stroke_points: &'a IndexedVec<StrokeIndex, (Point<f64>, Point<f64>)>,
+    stroke_points: &'a IndexedVec<StrokeIndex, (Point, Point)>,
 }
 
 impl Index<TourIndex> for Tour<'_> {
@@ -123,9 +125,9 @@ impl<'a> Tour<'a> {
     ///
     /// Flips segments by allowing visits to stroke endpoints.
     pub fn new_greedy_nearest_neighbor(
-        stroke_points: &'a IndexedVec<StrokeIndex, (Point<f64>, Point<f64>)>,
+        stroke_points: &'a IndexedVec<StrokeIndex, (Point, Point)>,
         point_tree: &RTree<GeomWithData<[f64; 2], StrokePointData>>,
-        starting_point: Point<f64>,
+        starting_point: Point,
     ) -> Self {
         let mut visited = stroke_points.filled_like(false);
         let mut inner = Vec::with_capacity(stroke_points.len());
@@ -155,7 +157,7 @@ impl<'a> Tour<'a> {
 
     fn from_vertices(
         vertices: IndexedVec<TourIndex, Node>,
-        stroke_points: &'a IndexedVec<StrokeIndex, (Point<f64>, Point<f64>)>,
+        stroke_points: &'a IndexedVec<StrokeIndex, (Point, Point)>,
     ) -> Self {
         let lengths: IndexedVec<EdgeIndex, f64> = vertices
             .as_slice()
@@ -225,11 +227,11 @@ impl<'a> Tour<'a> {
             .and_then(|i| self.lengths.index_at(i))
     }
 
-    pub fn start_point(&self, tour_index: TourIndex) -> Point<f64> {
+    pub fn start_point(&self, tour_index: TourIndex) -> Point {
         self.inner[tour_index].normalized_start_point(self.stroke_points)
     }
 
-    pub fn end_point(&self, tour_index: TourIndex) -> Point<f64> {
+    pub fn end_point(&self, tour_index: TourIndex) -> Point {
         self.inner[tour_index].normalized_end_point(self.stroke_points)
     }
 
@@ -241,7 +243,7 @@ impl<'a> Tour<'a> {
         }
     }
 
-    pub fn total_length(&self, start_point: Point<f64>) -> f64 {
+    pub fn total_length(&self, start_point: Point) -> f64 {
         let from_start_point = if self.inner.is_empty() {
             0.0
         } else {
@@ -387,21 +389,23 @@ impl<'a> Tour<'a> {
 #[cfg(test)]
 mod tests {
     use hegel::{TestCase, generators as gs};
-    use lyon_geom::{Box2D, Point};
 
     use super::{EdgeIndex, LinkSwap, LinkSwapKind, Node, Relocate, Tour, TourIndex, TwoOpt};
-    use crate::turtle::elements::{
-        test_generators::point_in,
-        tsp::index::{IndexedVec, StrokeIndex},
+    use crate::{
+        geom::primitives::{Box2D, Point},
+        turtle::elements::{
+            test_generators::point_in,
+            tsp::index::{IndexedVec, StrokeIndex},
+        },
     };
 
-    const BOUNDS: Box2D<f64> = Box2D::new(Point::new(-100.0, -100.0), Point::new(100.0, 100.0));
+    const BOUNDS: Box2D = Box2D::new(Point::new(-100.0, -100.0), Point::new(100.0, 100.0));
 
     #[derive(Debug)]
     struct TourFixture {
-        stroke_points: IndexedVec<StrokeIndex, (Point<f64>, Point<f64>)>,
+        stroke_points: IndexedVec<StrokeIndex, (Point, Point)>,
         vertices: IndexedVec<TourIndex, Node>,
-        origin: Point<f64>,
+        origin: Point,
     }
 
     #[hegel::composite]
@@ -433,7 +437,7 @@ mod tests {
         }
     }
 
-    fn assert_tour_invariants(tour: &Tour<'_>, origin: Point<f64>) {
+    fn assert_tour_invariants(tour: &Tour<'_>, origin: Point) {
         assert_eq!(tour.edge_count(), tour.len().saturating_sub(1));
 
         for (tour_idx, node) in tour.inner.enumerate() {

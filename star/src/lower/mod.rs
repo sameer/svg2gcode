@@ -1,6 +1,5 @@
 use std::{borrow::Cow, fmt::Debug};
 
-use lyon_geom::{Box2D, Point, euclid::default::Transform2D};
 use roxmltree::{Document, Node};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -11,6 +10,7 @@ use uom::si::{
 };
 
 use crate::{
+    geom::primitives::{Box2D, Point, Transform},
     lower::{
         elements::{ClipPathState, UseState, ViewportState},
         selector::SelectorList,
@@ -129,7 +129,7 @@ impl<T: Turtle> ConversionVisitor<'_, '_, T> {
     fn begin(&mut self) {
         if self.coordinate_system == CoordinateSystem::YUp {
             // Part 1 of converting from SVG (Y-down) to output (Y-up) coordinates
-            self.terrarium.push_transform(Transform2D::scale(1., -1.));
+            self.terrarium.push_transform(Transform::scale(1., -1.));
         }
     }
 
@@ -206,20 +206,20 @@ pub fn svg_to_turtle<T: Turtle>(
     let origin_transform = match config.origin {
         [None, Some(origin_y)] => {
             let bb = bounding_box_generator();
-            Transform2D::translation(0., mm_to_user_units(origin_y - bb.min.y))
+            Transform::translation(0., mm_to_user_units(origin_y - bb.min.y))
         }
         [Some(origin_x), None] => {
             let bb = bounding_box_generator();
-            Transform2D::translation(mm_to_user_units(origin_x - bb.min.x), 0.)
+            Transform::translation(mm_to_user_units(origin_x - bb.min.x), 0.)
         }
         [Some(origin_x), Some(origin_y)] => {
             let bb = bounding_box_generator();
-            Transform2D::translation(
+            Transform::translation(
                 mm_to_user_units(origin_x - bb.min.x),
                 mm_to_user_units(origin_y - bb.min.y),
             )
         }
-        [None, None] => Transform2D::identity(),
+        [None, None] => Transform::identity(),
     };
 
     let mut conversion_visitor = ConversionVisitor {
@@ -269,7 +269,7 @@ fn svg_to_optimized_strokes<'a, 'input>(
     doc: &Document<'input>,
     config: &'a ConversionConfig,
     options: ConversionOptions,
-    origin_transform: Transform2D<f64>,
+    origin_transform: Transform,
     selector_filter: Option<SelectorList>,
     css_rules: &'a style::CssRules<'input>,
     coordinate_system: CoordinateSystem,

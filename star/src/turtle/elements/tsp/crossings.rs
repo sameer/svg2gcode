@@ -3,6 +3,7 @@ use std::convert::identity;
 use rstar::{RTree, RTreeObject, primitives::GeomWithData};
 
 use super::{moves::TwoOpt, tour::Tour};
+use crate::geom::intersect::Intersections;
 
 impl Tour<'_> {
     /// Removes all non-Stroke (rapid movement) crossings with 2-Opt.

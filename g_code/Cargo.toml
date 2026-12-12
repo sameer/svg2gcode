@@ -19,7 +19,6 @@ image = ["svg2star/image"]
 svg2star = { path = "../star", version = "0.4.0" }
 g-code.workspace = true
 rust_decimal = { version = "1", default-features = false }
-lyon_geom.workspace = true
 roxmltree.workspace = true
 paste.workspace = true
 

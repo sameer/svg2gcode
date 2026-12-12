@@ -1,0 +1,228 @@
+use std::ops::Range;
+
+use smallvec::SmallVec;
+
+use super::{LineSegment, roots::solve_quadratic};
+use crate::geom::{
+    primitives::{Box2D, Point, Transform, Vector, point},
+    traits::{BoundingBox, ParamCurve, Transformable},
+};
+
+/// A 2D cubic Bézier curve segment.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CubicBezierSegment {
+    pub from: Point,
+    pub ctrl1: Point,
+    pub ctrl2: Point,
+    pub to: Point,
+}
+
+impl CubicBezierSegment {
+    fn x(&self, t: f64) -> f64 {
+        let inv = 1.0 - t;
+        let inv2 = inv * inv;
+        let t2 = t * t;
+        inv2 * inv * self.from.x
+            + 3.0 * inv2 * t * self.ctrl1.x
+            + 3.0 * inv * t2 * self.ctrl2.x
+            + t2 * t * self.to.x
+    }
+
+    fn y(&self, t: f64) -> f64 {
+        let inv = 1.0 - t;
+        let inv2 = inv * inv;
+        let t2 = t * t;
+        inv2 * inv * self.from.y
+            + 3.0 * inv2 * t * self.ctrl1.y
+            + 3.0 * inv * t2 * self.ctrl2.y
+            + t2 * t * self.to.y
+    }
+
+    #[must_use]
+    pub const fn baseline(&self) -> LineSegment {
+        LineSegment {
+            from: self.from,
+            to: self.to,
+        }
+    }
+
+    /// Conservative axis-aligned bounding box of the control polygon.
+    pub const fn fast_bounding_box(&self) -> Box2D {
+        let min_x = self
+            .from
+            .x
+            .min(self.ctrl1.x)
+            .min(self.ctrl2.x)
+            .min(self.to.x);
+        let max_x = self
+            .from
+            .x
+            .max(self.ctrl1.x)
+            .max(self.ctrl2.x)
+            .max(self.to.x);
+        let min_y = self
+            .from
+            .y
+            .min(self.ctrl1.y)
+            .min(self.ctrl2.y)
+            .min(self.to.y);
+        let max_y = self
+            .from
+            .y
+            .max(self.ctrl1.y)
+            .max(self.ctrl2.y)
+            .max(self.to.y);
+        Box2D::new(point(min_x, min_y), point(max_x, max_y))
+    }
+
+    /// Returns all inflection parameters `t` in `(0, 1)` in ascending order.
+    #[must_use]
+    pub fn inflections(&self) -> SmallVec<[f64; 2]> {
+        // B'(t) × B''(t) = 0 reduces to a quadratic in t.
+        // Express curve in power basis relative to `from`:
+        //   a = ctrl1 - from
+        //   b = ctrl2 - 2*ctrl1 + from
+        //   c = to - 3*ctrl2 + 3*ctrl1 - from
+        // Then B'(t) × B''(t) ∝ (b × c) t² + (a × c) t + (a × b) = 0.
+        let a = self.ctrl1 - self.from;
+        let b = (self.ctrl2 - self.ctrl1) - a;
+        let c = (self.to - self.ctrl2) - (self.ctrl2 - self.ctrl1) - b;
+
+        let qa = b.cross(c);
+        let qb = a.cross(c);
+        let qc = a.cross(b);
+
+        let mut roots: SmallVec<[f64; 2]> = solve_quadratic(qa, qb, qc)
+            .into_iter()
+            .filter(|&t| t > 0.0 && t < 1.0)
+            .collect();
+        if let [t0, t1] = roots.as_mut_slice()
+            && *t0 > *t1
+        {
+            core::mem::swap(t0, t1);
+        }
+        roots
+    }
+}
+
+impl ParamCurve for CubicBezierSegment {
+    fn sample(&self, t: f64) -> Point {
+        let inv = 1.0 - t;
+        let inv2 = inv * inv;
+        let t2 = t * t;
+        let w0 = inv2 * inv;
+        let w1 = 3.0 * inv2 * t;
+        let w2 = 3.0 * inv * t2;
+        let w3 = t2 * t;
+        point(
+            w0 * self.from.x + w1 * self.ctrl1.x + w2 * self.ctrl2.x + w3 * self.to.x,
+            w0 * self.from.y + w1 * self.ctrl1.y + w2 * self.ctrl2.y + w3 * self.to.y,
+        )
+    }
+
+    fn derivative(&self, t: f64) -> Vector {
+        let inv = 1.0 - t;
+        let d0 = self.ctrl1 - self.from;
+        let d1 = self.ctrl2 - self.ctrl1;
+        let d2 = self.to - self.ctrl2;
+        d0 * (3.0 * inv * inv) + d1 * (6.0 * inv * t) + d2 * (3.0 * t * t)
+    }
+
+    /// Splits the curve at parameter `t` using de Casteljau's algorithm.
+    fn split(&self, t: f64) -> (Self, Self) {
+        let ctrl1a = self.from.lerp(self.ctrl1, t);
+        let ctrl2a = self.ctrl1.lerp(self.ctrl2, t);
+        let ctrl1aa = ctrl1a.lerp(ctrl2a, t);
+        let ctrl3a = self.ctrl2.lerp(self.to, t);
+        let ctrl2aa = ctrl2a.lerp(ctrl3a, t);
+        let mid = ctrl1aa.lerp(ctrl2aa, t);
+
+        (
+            Self {
+                from: self.from,
+                ctrl1: ctrl1a,
+                ctrl2: ctrl1aa,
+                to: mid,
+            },
+            Self {
+                from: mid,
+                ctrl1: ctrl2aa,
+                ctrl2: ctrl3a,
+                to: self.to,
+            },
+        )
+    }
+
+    fn split_range(&self, t_range: Range<f64>) -> Self {
+        let t0 = t_range.start;
+        let t1 = t_range.end;
+        let from = self.sample(t0);
+        let to = self.sample(t1);
+        let dt = (t1 - t0) / 3.0;
+        let ctrl1 = from + self.derivative(t0) * dt;
+        let ctrl2 = to - self.derivative(t1) * dt;
+        Self {
+            from,
+            ctrl1,
+            ctrl2,
+            to,
+        }
+    }
+
+    #[inline]
+    fn reversed(&self) -> Self {
+        Self {
+            from: self.to,
+            ctrl1: self.ctrl2,
+            ctrl2: self.ctrl1,
+            to: self.from,
+        }
+    }
+}
+
+impl BoundingBox for CubicBezierSegment {
+    /// Exact axis-aligned bounding box of the cubic Bézier curve.
+    fn bounding_box(&self) -> Box2D {
+        let mut min_x = self.from.x.min(self.to.x);
+        let mut max_x = self.from.x.max(self.to.x);
+        let mut min_y = self.from.y.min(self.to.y);
+        let mut max_y = self.from.y.max(self.to.y);
+
+        // Derivative in one coordinate (divided by 3):
+        //   (−p0 + 3p1 − 3p2 + p3)·t² + 2(p0 − 2p1 + p2)·t + (p1 − p0) = 0
+        let ax = -self.from.x + 3.0 * self.ctrl1.x - 3.0 * self.ctrl2.x + self.to.x;
+        let bx = 2.0 * (self.from.x - 2.0 * self.ctrl1.x + self.ctrl2.x);
+        let cx = self.ctrl1.x - self.from.x;
+        for t in solve_quadratic(ax, bx, cx) {
+            if t > 0.0 && t < 1.0 {
+                let x = self.x(t);
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+            }
+        }
+
+        let ay = -self.from.y + 3.0 * self.ctrl1.y - 3.0 * self.ctrl2.y + self.to.y;
+        let by = 2.0 * (self.from.y - 2.0 * self.ctrl1.y + self.ctrl2.y);
+        let cy = self.ctrl1.y - self.from.y;
+        for t in solve_quadratic(ay, by, cy) {
+            if t > 0.0 && t < 1.0 {
+                let y = self.y(t);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+
+        Box2D::new(point(min_x, min_y), point(max_x, max_y))
+    }
+}
+
+impl Transformable for CubicBezierSegment {
+    fn transformed(&self, transform: &Transform) -> Self {
+        Self {
+            from: transform.transform_point(self.from),
+            ctrl1: transform.transform_point(self.ctrl1),
+            ctrl2: transform.transform_point(self.ctrl2),
+            to: transform.transform_point(self.to),
+        }
+    }
+}

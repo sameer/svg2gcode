@@ -1,6 +1,5 @@
 use std::{f64::consts, iter, ops::AddAssign};
 
-use lyon_geom::{Box2D, LineSegment, Point, Vector};
 use rstar::{
     RTree, RTreeObject,
     primitives::{GeomWithData, ObjectRef},
@@ -8,8 +7,14 @@ use rstar::{
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 
-use super::intersect::{Intersections, PARAM_EPSILON};
-use crate::turtle::elements::{DrawCommand, ExactArc, FillRule, PointLocation, Shape, Stroke};
+use crate::{
+    geom::{
+        curves::{LineSegment, SignedArea},
+        intersect::{Intersections, PARAM_EPSILON},
+        primitives::{Point, Vector},
+    },
+    turtle::elements::{DrawCommand, FillRule, PointLocation, Shape, Stroke},
+};
 
 /// Minimum padding beyond bounding box `max.x` for ray casting.
 const RAY_PADDING: f64 = 10.0;
@@ -80,14 +85,14 @@ impl Stroke {
     ///
     /// <https://en.wikipedia.org/wiki/Green%27s_theorem>
     fn signed_area(&self) -> f64 {
-        self.commands().iter().map(DrawCommand::area).sum::<f64>()
+        self.commands().iter().map(SignedArea::signed_area).sum::<f64>()
     }
 
     /// Casts a ray from `point` along `ray_dir` and returns crossings/winding.
     ///
     /// The ray starts [`VERTEX_SNAP_EPSILON`] behind `point` so points lying on any command
     /// intersect strictly inside the ray.
-    fn ray_relationship(&self, point: Point<f64>, ray_dir: Vector<f64>) -> PointRelation {
+    fn ray_relationship(&self, point: Point, ray_dir: Vector) -> PointRelation {
         let bbox = self.bounding_box();
         let max_corner_dist = [
             Point::new(bbox.min.x, bbox.min.y),
@@ -129,7 +134,7 @@ impl Stroke {
     /// Calculates the relationship with `point`, i.e. if point lies within stroke.
     ///
     /// <https://en.wikipedia.org/wiki/Point_in_polygon#Ray_casting_algorithm>
-    fn point_relationship(&self, point: Point<f64>) -> PointRelation {
+    fn point_relationship(&self, point: Point) -> PointRelation {
         let bbox = self
             .bounding_box()
             .inflate(VERTEX_SNAP_EPSILON, VERTEX_SNAP_EPSILON);
@@ -141,102 +146,24 @@ impl Stroke {
     }
 
     /// Checks if this stroke contains `point` under the given [`FillRule`].
-    fn contains_point(&self, point: Point<f64>, rule: FillRule) -> PointLocation {
+    fn contains_point(&self, point: Point, rule: FillRule) -> PointLocation {
         self.point_relationship(point).location(rule)
     }
 }
 
-impl DrawCommand {
-    /// Signed area under this command.
-    ///
-    /// The formula for lines and beziers is derived from kurbo's [`ParamCurveArea`]
-    /// implementations. Elliptical arc is derived from Green's theorem on the rotated ellipse.
-    ///
-    /// [`ParamCurveArea`]: https://docs.rs/kurbo/latest/kurbo/trait.ParamCurveArea.html
-    ///
-    /// <https://nils-olovsson.se/articles/area_of_the_polygon_and_greens_theorem/>
-    fn area(&self) -> f64 {
-        // Helpful math:
-        //
-        // Using Green's theorem, we claim that
-        // for some parametric function f(t)
-        // the signed area of that segment is:
-        // f(t) x f't() dt
-        //
-        // Line segment from A to B:
-        // f(t) = A + (B - A)t
-        // f'(t) = B - A
-        // f(t) x f'(t) = (A + (B - A)t) x (B - A)
-        // = (A - At + Bt) x (B - A)
-        // = A x B - A x A - At x B + A x At + Bt x B - Bt x A
-        // = A x B - At x B + A x At + Bt x B - Bt x A
-        // = A x B - t(A x B) + t(A x A) + t(B x B) - t(B x A)
-        // = A x B - t(A x B) - t(B x A)
-        // = A x B - t(A x B) + t(A x B)
-        // = A x B
-        //
-        // Quadratic Bezier from A to B with C as the control point:
-        // f(t) = (1 - t)^2 * A + 2t(1 - t) * C + t^2 * B
-        // f'(t) = -2(1 - t) * A + 2(1 - 2t) C + 2t * B
-        //       = 2tA - 2A + 2C - 4tC + 2tB
-        //       = 2tA - 2tC - 2A + 2C - 2tC + 2tB
-        //       = 2t(A - C) + 2(C - A) + 2t(B - C)
-        //       = 2(1 - t)(C - A) + 2t(B - C)
-        // Now let u = 1 - t.
-        // f(t) = u^2 * A + 2t(u) * C + t^2 * B
-        // f'(t) = 2u(C - A) + 2t(B - C)
-        // f(t) x f'(t) = (u^2 * A + 2tu * C + t^2 * B) x 2u(C - A) + 2t(B - C)
-        // = (Au^2 + 2Ctu + Bt^2) x (2u(C - A) + 2t(B - C))
-        //
-        // Distribute Au^2:
-        // u^2*2u * (A x (C - A)) + u^2*2t * (A x (B - C)) = 2u^3 * (A x C - A x A) + 2tu^2 * (A x B - A x C))
-        //                                                 = 2u^3 (A x C) + 2tu^2 * (A x B - A x C)
-        //
-        // Distribute 2Ctu:
-        // 2Ctu x (2u(C - A) + 2t(B - C)) = 4tu^2 * (C x (C - A)) + 4ut^2 * (C x (B - C))
-        //                                = 4tu^2 * (C x -A) + 4ut^2 * (C x B)
-        //                                = 4tu^2 * (A x C) + 4ut^2 * (C x B)
-        //
-        // Distribute Bt^2:
-        // Bt^2 x (2u(C - A) + 2t(B - C)) = 2ut^2 * (B x (C - A)) + 2t^3 (B x (B - C))
-        //                                = 2ut^2 * (B x C - B x A) + 2t^3 (B x B - B x C)
-        //                                = 2ut^2 * (B x C - B x A) + 2t^3 (-B x C)
-        //                                = 2ut^2 * (B x C - B x A) - 2t^3 (C x B)
-        //
-        // Adding the results together we get:
-        // 2u^3 (A x C) + 2tu^2 * (A x B - A x C)
-        //      + 4tu^2 * (A x C) + 4ut^2 * (C x B)
-        //      + 2ut^2 * (B x C - B x A) - 2t^3 (C x B)
-        // = (2u^3 + 4tu^2) * (A x C) + (4ut^2 - 2t^3) * (C x B) + 2ut^2 * (B x C) - 2ut^2 (B x A)
-        // = (2u^3 + 4tu^2) * (A x C) + (4ut^2 - 2t^3) * (C x B) - 2ut^2 * (C x B) - 2ut^2 (B x A)
-        // = (2u^3 + 4tu^2) * (A x C) + (4ut^2 - 2t^3 - 2ut^2) * (C x B) - 2ut^2 (B x A)
-        // to be continued...
-
-        let cross = |a: Point<f64>, b: Point<f64>| -> f64 { a.to_vector().cross(b.to_vector()) };
-
-        0.5 * match *self {
-            DrawCommand::LineTo(LineSegment { from, to }) => cross(from, to),
-            DrawCommand::Arc(svg_arc) => {
-                let arc = svg_arc.to_exact_arc();
-                arc.radii.x * arc.radii.y * arc.sweep_angle.radians
-                    + arc.center.to_vector().cross(svg_arc.to - svg_arc.from)
-            }
-            DrawCommand::QuadraticBezier(qbs) => {
-                (2.0 / 3.0) * cross(qbs.from, qbs.ctrl)
-                    + (1.0 / 3.0) * cross(qbs.from, qbs.to)
-                    + (2.0 / 3.0) * cross(qbs.ctrl, qbs.to)
-            }
-            DrawCommand::CubicBezier(cbs) => {
-                (6.0 * cross(cbs.from, cbs.ctrl1)
-                    + 3.0 * cross(cbs.from, cbs.ctrl2)
-                    + cross(cbs.from, cbs.to)
-                    + 3.0 * cross(cbs.ctrl1, cbs.ctrl2)
-                    + 3.0 * cross(cbs.ctrl1, cbs.to)
-                    + 6.0 * cross(cbs.ctrl2, cbs.to))
-                    / 10.0
-            }
+impl SignedArea for DrawCommand {
+    /// Signed area under this command using Green's theorem.
+    fn signed_area(&self) -> f64 {
+        match self {
+            DrawCommand::LineTo(line) => line.signed_area(),
+            DrawCommand::Arc(svg_arc) => svg_arc.signed_area(),
+            DrawCommand::QuadraticBezier(qbs) => qbs.signed_area(),
+            DrawCommand::CubicBezier(cbs) => cbs.signed_area(),
         }
     }
+}
+
+impl DrawCommand {
 
     /// Checks whether two commands are approximately equal within [`VERTEX_SNAP_EPSILON`].
     fn approx_eq(&self, other: &Self) -> bool {
@@ -270,7 +197,7 @@ impl DrawCommand {
 
 impl Shape {
     /// Classifies `point` relative to this filled shape under the given [`FillRule`].
-    pub fn contains_point(&self, point: Point<f64>, rule: FillRule) -> PointLocation {
+    pub fn contains_point(&self, point: Point, rule: FillRule) -> PointLocation {
         match self.outer.contains_point(point, rule) {
             loc @ (PointLocation::Exterior | PointLocation::Boundary) => loc,
             PointLocation::Interior => {
@@ -344,8 +271,8 @@ struct DirectedEdge {
     from: usize,
     to: usize,
     command: DrawCommand,
-    tan_from: Vector<f64>,
-    tan_to: Vector<f64>,
+    tan_from: Vector,
+    tan_to: Vector,
 }
 
 /// Raw input to [`strokes_to_shapes`].
@@ -714,12 +641,10 @@ impl SubdividedSegments {
             .iter()
             .skip(1)
             .map(DrawCommand::bounding_box)
-            .fold(first_seg.bounding_box(), |acc, b| {
-                Box2D::from_points([acc.min, acc.max, b.min, b.max])
-            });
-        let ray_len = all_bbox.size().to_vector().length() + RAY_PADDING;
+            .fold(first_seg.bounding_box(), |acc, b| acc.union(&b));
+        let ray_len = all_bbox.size().length() + RAY_PADDING;
 
-        let mut snap_vertex = |point: Point<f64>| {
+        let mut snap_vertex = |point: Point| {
             let pt = [point.x, point.y];
             if let Some(entry) = vertex_tree
                 .locate_within_distance(pt, VERTEX_SNAP_EPSILON_SQ)
@@ -752,7 +677,7 @@ impl SubdividedSegments {
             // Cast rays from `midpoint` into the left/right half-planes against the
             // subdivided segments, skipping `orig_segment` itself and any coincident
             // duplicate rather than using a spatial dead-zone around `midpoint`.
-            let ray_is_filled = |ray_dir: Vector<f64>| {
+            let ray_is_filled = |ray_dir: Vector| {
                 let ray = LineSegment {
                     from: midpoint,
                     to: midpoint + ray_dir * ray_len,
@@ -1027,22 +952,24 @@ pub fn strokes_to_shapes(closed_paths: &[Stroke], fill_rule: FillRule) -> Vec<Sh
 #[cfg(test)]
 mod tests {
     use hegel::{TestCase, generators as gs};
-    use lyon_geom::{Box2D, Point, Transform, point, vector};
 
     use super::*;
-    use crate::turtle::elements::{
-        FillRule, Stroke,
-        test_generators::{
-            circle_stroke_at, coord, fill_rule, point_in, poly_stroke, rect_in, rect_stroke,
-            simple_polygon_stroke,
+    use crate::{
+        geom::primitives::{Box2D, Point, Transform, point, vector},
+        turtle::elements::{
+            FillRule, Stroke,
+            test_generators::{
+                circle_stroke_at, coord, fill_rule, point_in, poly_stroke, rect_in, rect_stroke,
+                simple_polygon_stroke,
+            },
         },
     };
 
-    const POLY_BOUNDS: Box2D<f64> = Box2D::new(Point::new(-20.0, -20.0), Point::new(20.0, 20.0));
+    const POLY_BOUNDS: Box2D = Box2D::new(Point::new(-20.0, -20.0), Point::new(20.0, 20.0));
 
     /// Reference point-in-fill membership evaluated directly from raw input strokes.
     /// Returns `None` if `probe` lies on the boundary of any stroke.
-    fn raw_strokes_filled(strokes: &[Stroke], probe: Point<f64>, rule: FillRule) -> Option<bool> {
+    fn raw_strokes_filled(strokes: &[Stroke], probe: Point, rule: FillRule) -> Option<bool> {
         let mut winding = 0_i32;
         let mut crossings = 0_usize;
         for stroke in strokes {
@@ -1061,7 +988,7 @@ mod tests {
 
     /// Point-in-shapes membership for simplified `Shape`s.
     /// Returns `None` if `probe` lies on any outer or hole boundary.
-    fn shapes_filled(shapes: &[Shape], probe: Point<f64>) -> Option<bool> {
+    fn shapes_filled(shapes: &[Shape], probe: Point) -> Option<bool> {
         let mut inside = false;
         for shape in shapes {
             match shape.contains_point(probe, FillRule::EvenOdd) {
@@ -1082,7 +1009,7 @@ mod tests {
             .sum()
     }
 
-    fn near_any_boundary(strokes: &[Stroke], probe: Point<f64>, margin: f64) -> bool {
+    fn near_any_boundary(strokes: &[Stroke], probe: Point, margin: f64) -> bool {
         strokes.iter().any(|stroke| {
             stroke.commands().iter().any(|cmd| match cmd {
                 DrawCommand::LineTo(line) => (line.closest_point(probe) - probe).length() < margin,
@@ -1093,7 +1020,7 @@ mod tests {
 
     #[hegel::test]
     fn stroke_contains_point_geometric_invariants(tc: TestCase) {
-        const PROBE_BOUNDS: Box2D<f64> =
+        const PROBE_BOUNDS: Box2D =
             Box2D::new(Point::new(-25.0, -25.0), Point::new(25.0, 25.0));
 
         let stroke = tc.draw(simple_polygon_stroke(POLY_BOUNDS));
@@ -1147,7 +1074,7 @@ mod tests {
 
     #[hegel::test]
     fn strokes_to_shapes_preserves_membership_and_winding(tc: TestCase) {
-        const PROBE_BOUNDS: Box2D<f64> =
+        const PROBE_BOUNDS: Box2D =
             Box2D::new(Point::new(-22.0, -22.0), Point::new(22.0, 22.0));
 
         let count = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
@@ -1169,7 +1096,7 @@ mod tests {
                 // Quantize polygon vertices to the same 0.1 grid as rectangles to avoid
                 // sub-VERTEX_SNAP_EPSILON collinear near-duplicates.
                 let stroke = tc.draw(simple_polygon_stroke(POLY_BOUNDS));
-                let pts: Vec<Point<f64>> = stroke
+                let pts: Vec<Point> = stroke
                     .commands()
                     .iter()
                     .map(|c| {
