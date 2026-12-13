@@ -25,6 +25,7 @@ pub struct FormState {
     pub line_numbers: bool,
     pub newline_before_comment: bool,
     pub starting_point: [Option<Result<f64, ParseFloatError>>; 2],
+    pub selector_filter: Option<Result<String, String>>,
 }
 
 impl Default for FormState {
@@ -40,6 +41,8 @@ pub enum FormStateConversionError {
     Float(#[from] ParseFloatError),
     #[error("could not parse gcode: {0}")]
     GCode(String),
+    #[error("{0}")]
+    Selector(String),
 }
 
 impl TryInto<Settings> for &FormState {
@@ -56,7 +59,11 @@ impl TryInto<Settings> for &FormState {
                     ],
                     extra_attribute_name: None,
                     optimize_path_order: self.optimize_path_order,
-                    selector_filter: None,
+                    selector_filter: self
+                        .selector_filter
+                        .clone()
+                        .transpose()
+                        .map_err(FormStateConversionError::Selector)?,
                     starting_point: [
                         self.starting_point[0].clone().transpose()?,
                         self.starting_point[1].clone().transpose()?,
@@ -126,6 +133,7 @@ impl From<&Settings> for FormState {
                 settings.conversion.inner.starting_point[0].map(Ok),
                 settings.conversion.inner.starting_point[1].map(Ok),
             ],
+            selector_filter: settings.conversion.inner.selector_filter.clone().map(Ok),
         }
     }
 }
