@@ -22,9 +22,11 @@ use crate::{
 };
 
 mod editors;
+mod help;
 mod inputs;
 
 use editors::{BeginSequenceInput, EndSequenceInput, ToolOffSequenceInput, ToolOnSequenceInput};
+use help::SelectorFilterHelp;
 use inputs::{
     DpiInput, FeedrateInput, OriginXInput, OriginYInput, SelectorFilterInput, ToleranceInput,
 };
@@ -161,6 +163,7 @@ pub fn settings_form() -> Html {
                     </div>
                     <div class="column col-12">
                         <SelectorFilterInput/>
+                        <SelectorFilterHelp/>
                     </div>
                     <div class="column col-12">
                         <ToolOnSequenceInput/>
