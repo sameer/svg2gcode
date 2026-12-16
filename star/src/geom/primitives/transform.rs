@@ -146,10 +146,7 @@ impl Transform {
         let p1 = self.transform_point(Point::new(bbox.max.x, bbox.min.y));
         let p2 = self.transform_point(Point::new(bbox.min.x, bbox.max.y));
         let p3 = self.transform_point(bbox.max);
-        Box2D::new(
-            p0.min(p1).min(p2).min(p3),
-            p0.max(p1).max(p2).max(p3),
-        )
+        Box2D::new(p0.min(p1).min(p2).min(p3), p0.max(p1).max(p2).max(p3))
     }
 
     #[inline]

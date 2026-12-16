@@ -22,23 +22,31 @@ impl Flatten for LineSegment {
     }
 }
 
+/// Upper bound on uniform subdivision steps to guard against OOM on degenerate tolerances/coordinates.
+const MAX_FLATTEN_STEPS: usize = 1 << 20;
+
+fn finite_step_count(raw: f64) -> usize {
+    if raw.is_finite() && raw >= 1.0 {
+        (raw.ceil() as usize).min(MAX_FLATTEN_STEPS)
+    } else {
+        1
+    }
+}
+
 impl Flatten for QuadraticBezierSegment {
     /// Uses Wang's formula for uniform `t`-stepping within `tolerance`.
     fn flattened(&self, tolerance: f64) -> Vec<Point> {
         let second_deriv = (self.from - self.ctrl) + (self.to - self.ctrl);
         let err = second_deriv.length();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let steps = if tolerance > 0.0 && err.is_finite() {
-            ((err / (4.0 * tolerance)).sqrt().ceil() as usize).max(1)
+            finite_step_count((err / (4.0 * tolerance)).sqrt())
         } else {
             1
         };
 
         let mut points = Vec::with_capacity(steps);
-        #[allow(clippy::cast_precision_loss)]
         let inv_steps = 1.0 / (steps as f64);
         for i in 1..steps {
-            #[allow(clippy::cast_precision_loss)]
             let t = (i as f64) * inv_steps;
             points.push(self.sample(t));
         }
@@ -53,18 +61,15 @@ impl Flatten for CubicBezierSegment {
         let d1 = (self.from - self.ctrl1) + (self.ctrl2 - self.ctrl1);
         let d2 = (self.ctrl1 - self.ctrl2) + (self.to - self.ctrl2);
         let max_err = d1.length().max(d2.length());
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let steps = if tolerance > 0.0 && max_err.is_finite() {
-            ((0.75 * max_err / tolerance).sqrt().ceil() as usize).max(1)
+            finite_step_count((0.75 * max_err / tolerance).sqrt())
         } else {
             1
         };
 
         let mut points = Vec::with_capacity(steps);
-        #[allow(clippy::cast_precision_loss)]
         let inv_steps = 1.0 / (steps as f64);
         for i in 1..steps {
-            #[allow(clippy::cast_precision_loss)]
             let t = (i as f64) * inv_steps;
             points.push(self.sample(t));
         }
@@ -77,17 +82,16 @@ impl Flatten for Arc {
     /// Flattens the elliptical arc into uniform angular steps within `tolerance`.
     fn flattened(&self, tolerance: f64) -> Vec<Point> {
         let sweep = self.sweep_angle.radians;
-        if sweep == 0.0 {
+        if sweep == 0.0 || !sweep.is_finite() {
             return vec![self.to()];
         }
         let max_radius = self.radii.x.abs().max(self.radii.y.abs());
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let steps = if tolerance > 0.0 && 2.0 * max_radius > tolerance && max_radius.is_finite() {
             // Chord error of a circle of radius R with step angle dθ is R * (1 - cos(dθ/2)).
             // Require R * (1 - cos(dθ/2)) <= tolerance  =>  dθ <= 2 * acos(1 - tolerance / R).
             let max_step = 2.0 * (1.0 - tolerance / max_radius).clamp(-1.0, 1.0).acos();
             if max_step > 0.0 {
-                ((sweep.abs() / max_step).ceil() as usize).max(1)
+                finite_step_count(sweep.abs() / max_step)
             } else {
                 1
             }
@@ -96,10 +100,8 @@ impl Flatten for Arc {
         };
 
         let mut points = Vec::with_capacity(steps);
-        #[allow(clippy::cast_precision_loss)]
         let inv_steps = 1.0 / (steps as f64);
         for i in 1..steps {
-            #[allow(clippy::cast_precision_loss)]
             let t = (i as f64) * inv_steps;
             points.push(self.sample(t));
         }

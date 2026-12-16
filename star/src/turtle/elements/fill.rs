@@ -85,7 +85,10 @@ impl Stroke {
     ///
     /// <https://en.wikipedia.org/wiki/Green%27s_theorem>
     fn signed_area(&self) -> f64 {
-        self.commands().iter().map(SignedArea::signed_area).sum::<f64>()
+        self.commands()
+            .iter()
+            .map(SignedArea::signed_area)
+            .sum::<f64>()
     }
 
     /// Casts a ray from `point` along `ray_dir` and returns crossings/winding.
@@ -164,7 +167,6 @@ impl SignedArea for DrawCommand {
 }
 
 impl DrawCommand {
-
     /// Checks whether two commands are approximately equal within [`VERTEX_SNAP_EPSILON`].
     fn approx_eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -1020,8 +1022,7 @@ mod tests {
 
     #[hegel::test]
     fn stroke_contains_point_geometric_invariants(tc: TestCase) {
-        const PROBE_BOUNDS: Box2D =
-            Box2D::new(Point::new(-25.0, -25.0), Point::new(25.0, 25.0));
+        const PROBE_BOUNDS: Box2D = Box2D::new(Point::new(-25.0, -25.0), Point::new(25.0, 25.0));
 
         let stroke = tc.draw(simple_polygon_stroke(POLY_BOUNDS));
         let rule = tc.draw(fill_rule());
@@ -1074,8 +1075,7 @@ mod tests {
 
     #[hegel::test]
     fn strokes_to_shapes_preserves_membership_and_winding(tc: TestCase) {
-        const PROBE_BOUNDS: Box2D =
-            Box2D::new(Point::new(-22.0, -22.0), Point::new(22.0, 22.0));
+        const PROBE_BOUNDS: Box2D = Box2D::new(Point::new(-22.0, -22.0), Point::new(22.0, 22.0));
 
         let count = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
         let mut strokes = Vec::with_capacity(count);

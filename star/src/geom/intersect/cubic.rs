@@ -56,38 +56,36 @@ impl Intersections<CubicBezierSegment> for CubicBezierSegment {
     }
 }
 
+struct CubicClipper<'a> {
+    orig1: &'a CubicBezierSegment,
+    orig2: &'a CubicBezierSegment,
+    scale: f64,
+    call_count: u32,
+    results: SmallVec<[(f64, f64); MAX_INTERSECTIONS]>,
+}
+
 /// Computes all intersection parameter pairs `(t1, t2)` in `[0, 1]²` between two cubic Bézier
 /// segments using Sederberg's fat-line Bézier clipping and 2D Newton-Raphson refinement.
 fn cubic_bezier_intersections(
     curve1: &CubicBezierSegment,
     curve2: &CubicBezierSegment,
 ) -> SmallVec<[(f64, f64); MAX_INTERSECTIONS]> {
-    let mut results = SmallVec::new();
-
     if !curve1
         .fast_bounding_box()
         .intersects(&curve2.fast_bounding_box())
     {
-        return results;
+        return SmallVec::new();
     }
 
-    let scale = curve_scale(curve1).max(curve_scale(curve2)).max(1.0);
-    let mut call_count = 0;
-
-    clip_intersections(
-        curve1,
-        curve2,
-        *curve1,
-        *curve2,
-        0.0..1.0,
-        0.0..1.0,
-        false,
-        scale,
-        &mut call_count,
-        &mut results,
-    );
-
-    results
+    let mut clipper = CubicClipper {
+        orig1: curve1,
+        orig2: curve2,
+        scale: curve_scale(curve1).max(curve_scale(curve2)).max(1.0),
+        call_count: 0,
+        results: SmallVec::new(),
+    };
+    clipper.clip(*curve1, *curve2, 0.0..1.0, 0.0..1.0, false);
+    clipper.results
 }
 
 fn curve_scale(curve: &CubicBezierSegment) -> f64 {
@@ -97,204 +95,132 @@ fn curve_scale(curve: &CubicBezierSegment) -> f64 {
     dx.hypot(dy)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn clip_intersections(
-    orig1: &CubicBezierSegment,
-    orig2: &CubicBezierSegment,
-    curve1: CubicBezierSegment,
-    curve2: CubicBezierSegment,
-    domain1: Range<f64>,
-    domain2: Range<f64>,
-    flip: bool,
-    scale: f64,
-    call_count: &mut u32,
-    results: &mut SmallVec<[(f64, f64); MAX_INTERSECTIONS]>,
-) {
-    if results.len() >= MAX_INTERSECTIONS || *call_count >= MAX_RECURSION_CALLS {
-        return;
-    }
-    *call_count += 1;
-
-    let bbox_pad = 16.0 * f64::EPSILON * scale;
-    if !curve1
-        .fast_bounding_box()
-        .inflate(bbox_pad, bbox_pad)
-        .intersects(&curve2.fast_bounding_box())
-    {
-        return;
-    }
-
-    let domain1_len = domain1.end - domain1.start;
-    let domain2_len = domain2.end - domain2.start;
-    if domain1_len < CLIP_PARAM_EPSILON && domain2_len < CLIP_PARAM_EPSILON {
-        record_intersection(
-            orig1,
-            orig2,
-            f64::midpoint(domain1.start, domain1.end),
-            f64::midpoint(domain2.start, domain2.end),
-            flip,
-            scale,
-            results,
-        );
-        return;
-    }
-
-    // If curve2's baseline has zero length, its fat line is undefined — bisect whichever
-    // curve still has a non-tiny domain.
-    if curve2.from == curve2.to {
-        if domain2_len >= CLIP_PARAM_EPSILON {
-            let mid2 = f64::midpoint(domain2.start, domain2.end);
-            let (c2_left, c2_right) = curve2.split(0.5);
-            clip_intersections(
-                orig1,
-                orig2,
-                curve1,
-                c2_left,
-                domain1.clone(),
-                domain2.start..mid2,
-                flip,
-                scale,
-                call_count,
-                results,
-            );
-            clip_intersections(
-                orig1,
-                orig2,
-                curve1,
-                c2_right,
-                domain1,
-                mid2..domain2.end,
-                flip,
-                scale,
-                call_count,
-                results,
-            );
-        } else {
-            let mid1 = f64::midpoint(domain1.start, domain1.end);
-            let (c1_left, c1_right) = curve1.split(0.5);
-            clip_intersections(
-                orig1,
-                orig2,
-                c1_left,
-                curve2,
-                domain1.start..mid1,
-                domain2.clone(),
-                flip,
-                scale,
-                call_count,
-                results,
-            );
-            clip_intersections(
-                orig1,
-                orig2,
-                c1_right,
-                curve2,
-                mid1..domain1.end,
-                domain2,
-                flip,
-                scale,
-                call_count,
-                results,
-            );
+impl CubicClipper<'_> {
+    fn clip(
+        &mut self,
+        curve1: CubicBezierSegment,
+        curve2: CubicBezierSegment,
+        domain1: Range<f64>,
+        domain2: Range<f64>,
+        flip: bool,
+    ) {
+        if self.results.len() >= MAX_INTERSECTIONS || self.call_count >= MAX_RECURSION_CALLS {
+            return;
         }
-        return;
-    }
+        self.call_count += 1;
 
-    // Clip curve1 against curve2's fat line.
-    let Some((t_min, t_max)) = clip_curve_to_fat_line(&curve1, &curve2, scale) else {
-        return;
-    };
-
-    let new_d1_start = domain1.start + t_min * domain1_len;
-    let new_d1_end = domain1.start + t_max * domain1_len;
-    let new_d1_len = new_d1_end - new_d1_start;
-
-    if new_d1_len < CLIP_PARAM_EPSILON && domain2_len < CLIP_PARAM_EPSILON {
-        record_intersection(
-            orig1,
-            orig2,
-            f64::midpoint(new_d1_start, new_d1_end),
-            f64::midpoint(domain2.start, domain2.end),
-            flip,
-            scale,
-            results,
-        );
-        return;
-    }
-
-    let clipped1 = curve1.split_range(t_min..t_max);
-
-    // If clipping shrunk curve1's domain by less than 20%, bisect the longer domain.
-    if t_max - t_min > 0.8 {
-        if new_d1_len >= domain2_len {
-            let mid1 = f64::midpoint(new_d1_start, new_d1_end);
-            let (c1_left, c1_right) = clipped1.split(0.5);
-            clip_intersections(
-                orig1,
-                orig2,
-                curve2,
-                c1_left,
-                domain2.clone(),
-                new_d1_start..mid1,
-                !flip,
-                scale,
-                call_count,
-                results,
-            );
-            clip_intersections(
-                orig1,
-                orig2,
-                curve2,
-                c1_right,
-                domain2,
-                mid1..new_d1_end,
-                !flip,
-                scale,
-                call_count,
-                results,
-            );
-        } else {
-            let mid2 = f64::midpoint(domain2.start, domain2.end);
-            let (c2_left, c2_right) = curve2.split(0.5);
-            clip_intersections(
-                orig1,
-                orig2,
-                c2_left,
-                clipped1,
-                domain2.start..mid2,
-                new_d1_start..new_d1_end,
-                !flip,
-                scale,
-                call_count,
-                results,
-            );
-            clip_intersections(
-                orig1,
-                orig2,
-                c2_right,
-                clipped1,
-                mid2..domain2.end,
-                new_d1_start..new_d1_end,
-                !flip,
-                scale,
-                call_count,
-                results,
-            );
+        let bbox_pad = 16.0 * f64::EPSILON * self.scale;
+        if !curve1
+            .fast_bounding_box()
+            .intersects_with_margin(&curve2.fast_bounding_box(), bbox_pad)
+        {
+            return;
         }
-    } else {
-        // Good progress: swap roles and clip curve2 against clipped1's fat line.
-        clip_intersections(
-            orig1,
-            orig2,
-            curve2,
-            clipped1,
-            domain2,
-            new_d1_start..new_d1_end,
-            !flip,
-            scale,
-            call_count,
-            results,
-        );
+
+        let domain1_len = domain1.end - domain1.start;
+        let domain2_len = domain2.end - domain2.start;
+        if domain1_len < CLIP_PARAM_EPSILON && domain2_len < CLIP_PARAM_EPSILON {
+            self.record(
+                f64::midpoint(domain1.start, domain1.end),
+                f64::midpoint(domain2.start, domain2.end),
+                flip,
+            );
+            return;
+        }
+
+        // If curve2's baseline has zero length, its fat line is undefined — bisect whichever
+        // curve still has a non-tiny domain.
+        if curve2.from == curve2.to {
+            if domain2_len >= CLIP_PARAM_EPSILON {
+                let mid2 = f64::midpoint(domain2.start, domain2.end);
+                let (c2_left, c2_right) = curve2.split(0.5);
+                self.clip(curve1, c2_left, domain1.clone(), domain2.start..mid2, flip);
+                self.clip(curve1, c2_right, domain1, mid2..domain2.end, flip);
+            } else {
+                let mid1 = f64::midpoint(domain1.start, domain1.end);
+                let (c1_left, c1_right) = curve1.split(0.5);
+                self.clip(c1_left, curve2, domain1.start..mid1, domain2.clone(), flip);
+                self.clip(c1_right, curve2, mid1..domain1.end, domain2, flip);
+            }
+            return;
+        }
+
+        // Clip curve1 against curve2's fat line.
+        let Some((t_min, t_max)) = clip_curve_to_fat_line(&curve1, &curve2, self.scale) else {
+            return;
+        };
+
+        let new_d1_start = domain1.start + t_min * domain1_len;
+        let new_d1_end = domain1.start + t_max * domain1_len;
+        let new_d1_len = new_d1_end - new_d1_start;
+
+        if new_d1_len < CLIP_PARAM_EPSILON && domain2_len < CLIP_PARAM_EPSILON {
+            self.record(
+                f64::midpoint(new_d1_start, new_d1_end),
+                f64::midpoint(domain2.start, domain2.end),
+                flip,
+            );
+            return;
+        }
+
+        let clipped1 = curve1.split_range(t_min..t_max);
+
+        // If clipping shrunk curve1's domain by less than 20%, bisect the longer domain.
+        if t_max - t_min > 0.8 {
+            if new_d1_len >= domain2_len {
+                let mid1 = f64::midpoint(new_d1_start, new_d1_end);
+                let (c1_left, c1_right) = clipped1.split(0.5);
+                self.clip(curve2, c1_left, domain2.clone(), new_d1_start..mid1, !flip);
+                self.clip(curve2, c1_right, domain2, mid1..new_d1_end, !flip);
+            } else {
+                let mid2 = f64::midpoint(domain2.start, domain2.end);
+                let (c2_left, c2_right) = curve2.split(0.5);
+                self.clip(
+                    c2_left,
+                    clipped1,
+                    domain2.start..mid2,
+                    new_d1_start..new_d1_end,
+                    !flip,
+                );
+                self.clip(
+                    c2_right,
+                    clipped1,
+                    mid2..domain2.end,
+                    new_d1_start..new_d1_end,
+                    !flip,
+                );
+            }
+        } else {
+            // Good progress: swap roles and clip curve2 against clipped1's fat line.
+            self.clip(curve2, clipped1, domain2, new_d1_start..new_d1_end, !flip);
+        }
+    }
+
+    /// Canonicalizes `(t1, t2)` against `(orig1, orig2)`, refines with 2D Newton-Raphson,
+    /// verifies the residual, and deduplicates into `results`.
+    fn record(&mut self, t1_raw: f64, t2_raw: f64, flip: bool) {
+        let (t1, t2) = if flip {
+            (t2_raw, t1_raw)
+        } else {
+            (t1_raw, t2_raw)
+        };
+
+        let (t1, t2) = refine_cubic_cubic(self.orig1, self.orig2, t1, t2);
+        let residual = (self.orig1.sample(t1) - self.orig2.sample(t2)).length();
+        if residual > RESIDUAL_REL_TOL * self.scale {
+            return;
+        }
+
+        if self.results.iter().any(|&(existing_t1, existing_t2)| {
+            (existing_t1 - t1).abs() < DEDUP_PARAM_EPSILON
+                && (existing_t2 - t2).abs() < DEDUP_PARAM_EPSILON
+        }) {
+            return;
+        }
+
+        if self.results.len() < MAX_INTERSECTIONS {
+            self.results.push((t1, t2));
+        }
     }
 }
 
@@ -382,44 +308,6 @@ fn clip_curve_to_fat_line(
         None
     } else {
         Some((t_min, t_max))
-    }
-}
-
-/// Canonicalizes `(t1, t2)` against `(orig1, orig2)`, refines with 2D Newton-Raphson,
-/// verifies the residual, and deduplicates into `results`.
-fn record_intersection(
-    orig1: &CubicBezierSegment,
-    orig2: &CubicBezierSegment,
-    t1_raw: f64,
-    t2_raw: f64,
-    flip: bool,
-    scale: f64,
-    results: &mut SmallVec<[(f64, f64); MAX_INTERSECTIONS]>,
-) {
-    let (t1, t2) = if flip {
-        (t2_raw, t1_raw)
-    } else {
-        (t1_raw, t2_raw)
-    };
-
-    let (t1, t2) = refine_cubic_cubic(orig1, orig2, t1, t2);
-    let p1 = orig1.sample(t1);
-    let p2 = orig2.sample(t2);
-    let residual = (p1 - p2).length();
-    if residual > RESIDUAL_REL_TOL * scale {
-        return;
-    }
-
-    for &(existing_t1, existing_t2) in results.iter() {
-        if (existing_t1 - t1).abs() < DEDUP_PARAM_EPSILON
-            && (existing_t2 - t2).abs() < DEDUP_PARAM_EPSILON
-        {
-            return;
-        }
-    }
-
-    if results.len() < MAX_INTERSECTIONS {
-        results.push((t1, t2));
     }
 }
 

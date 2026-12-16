@@ -143,7 +143,10 @@ pub(crate) fn solve_cubic(cubic: f64, quad: f64, linear: f64, constant: f64) -> 
                 break;
             }
         }
-        if !roots.iter().any(|&existing: &f64| (existing - root).abs() <= 1e-11) {
+        if !roots
+            .iter()
+            .any(|&existing: &f64| (existing - root).abs() <= 1e-11)
+        {
             roots.push(root);
         }
     }

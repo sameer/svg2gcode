@@ -111,8 +111,8 @@ impl<'a, 'input> PatternElement<'a, 'input> {
 
         let pattern_origin_transform = Transform::translation(x.unwrap_or(0.), y.unwrap_or(0.));
 
-        let pattern_transform = pattern_attr("patternTransform")
-            .map_or_else(Transform::identity, parse_transform_list);
+        let pattern_transform =
+            pattern_attr("patternTransform").map_or_else(Transform::identity, parse_transform_list);
 
         let view_box =
             parse_view_box(pattern_node).or_else(|| href_pattern_node.and_then(parse_view_box));

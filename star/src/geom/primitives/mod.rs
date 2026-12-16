@@ -4,9 +4,9 @@ mod box2d;
 mod transform;
 mod vec;
 
+pub(crate) use self::vec::diff_of_products;
 pub use self::{
     box2d::Box2D,
     transform::Transform,
     vec::{Angle, Point, Vector, point, vector},
 };
-pub(crate) use self::vec::diff_of_products;

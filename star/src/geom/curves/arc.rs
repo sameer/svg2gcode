@@ -91,12 +91,10 @@ impl Arc {
     pub fn to_cubic_beziers(&self) -> SmallVec<[CubicBezierSegment; 4]> {
         let mut segments = SmallVec::new();
         let sweep = self.sweep_angle.radians;
-        if sweep == 0.0 {
+        if sweep == 0.0 || !sweep.is_finite() {
             return segments;
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let num_segs = ((sweep.abs() / FRAC_PI_2).ceil() as usize).max(1);
-        #[allow(clippy::cast_precision_loss)]
+        let num_segs = ((sweep.abs() / FRAC_PI_2).ceil() as usize).clamp(1, 1024);
         let delta = sweep / (num_segs as f64);
         // Standard cubic Bézier approximation of a circular arc of angle `delta`:
         // alpha = (4/3) * tan(delta / 4)
@@ -124,7 +122,6 @@ impl Arc {
         let mut theta0 = self.start_angle.radians;
         let (mut p0, mut d0) = eval_pt_and_deriv(theta0);
         for i in 1..=num_segs {
-            #[allow(clippy::cast_precision_loss)]
             let theta1 = if i == num_segs {
                 self.start_angle.radians + sweep
             } else {

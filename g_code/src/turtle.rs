@@ -204,10 +204,9 @@ impl Turtle for GCodeTurtle<'_> {
                             }
                         }
                     } else {
-                        for point in Flatten::flattened(
-                            &svg_arc.to_arc(),
-                            self.flattening_tolerance(),
-                        ) {
+                        for point in
+                            Flatten::flattened(&svg_arc.to_arc(), self.flattening_tolerance())
+                        {
                             self.program.extend(self.line_to(point));
                         }
                     }

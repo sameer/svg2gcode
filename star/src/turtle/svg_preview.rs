@@ -26,10 +26,7 @@ pub struct SvgPreviewTurtle {
 
 impl SvgPreviewTurtle {
     fn add_box(&mut self, bb: Box2D) {
-        self.bounding_box = Some(
-            self.bounding_box
-                .map_or(bb, |existing| existing.union(&bb)),
-        );
+        self.bounding_box = Some(self.bounding_box.map_or(bb, |existing| existing.union(&bb)));
     }
 
     fn add_point(&mut self, p: Point) {

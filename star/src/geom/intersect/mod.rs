@@ -109,6 +109,32 @@ impl Intersections<LineSegment> for LineSegment {
     }
 }
 
+/// Projects candidate curve-line roots `t ∈ [0, 1]` onto `line_seg`, verifying segment bounds and residual.
+fn filter_line_segment_roots(
+    curve: &impl ParamCurve,
+    line_seg: &LineSegment,
+    roots: impl IntoIterator<Item = f64>,
+) -> SmallVec<[(f64, f64); 3]> {
+    let line_vec = line_seg.to_vector();
+    let line_len_sq = line_vec.square_length();
+    clean_intersections(
+        roots
+            .into_iter()
+            .filter(|t| (0.0..=1.0).contains(t))
+            .filter_map(|t| {
+                let u = (curve.sample(t) - line_seg.from).dot(line_vec) / line_len_sq;
+                if (-PARAM_EPSILON..=1.0 + PARAM_EPSILON).contains(&u)
+                    && (curve.sample(t) - line_seg.sample(u.clamp(0.0, 1.0))).square_length()
+                        <= PARAM_EPSILON * PARAM_EPSILON
+                {
+                    Some((t, u))
+                } else {
+                    None
+                }
+            }),
+    )
+}
+
 impl Intersections<LineSegment> for CubicBezierSegment {
     fn intersections(&self, line_seg: &LineSegment) -> SmallVec<[(f64, f64); 3]> {
         if !self
@@ -118,8 +144,7 @@ impl Intersections<LineSegment> for CubicBezierSegment {
             return smallvec![];
         }
         let line_vec = line_seg.to_vector();
-        let line_len_sq = line_vec.square_length();
-        if line_len_sq == 0.0 {
+        if line_vec.square_length() == 0.0 {
             return smallvec![];
         }
         let normal = line_vec.perp();
@@ -131,22 +156,7 @@ impl Intersections<LineSegment> for CubicBezierSegment {
         let b = 3.0 * (d0 - 2.0 * d1 + d2);
         let c = 3.0 * (d1 - d0);
 
-        clean_intersections(
-            solve_cubic(a, b, c, d0)
-                .into_iter()
-                .filter(|t| (0.0..=1.0).contains(t))
-                .filter_map(|t| {
-                    let u = (self.sample(t) - line_seg.from).dot(line_vec) / line_len_sq;
-                    if (-PARAM_EPSILON..=1.0 + PARAM_EPSILON).contains(&u)
-                        && (self.sample(t) - line_seg.sample(u.clamp(0.0, 1.0))).square_length()
-                            <= PARAM_EPSILON * PARAM_EPSILON
-                    {
-                        Some((t, u))
-                    } else {
-                        None
-                    }
-                }),
-        )
+        filter_line_segment_roots(self, line_seg, solve_cubic(a, b, c, d0))
     }
 }
 
@@ -159,8 +169,7 @@ impl Intersections<LineSegment> for QuadraticBezierSegment {
             return smallvec![];
         }
         let line_vec = line_seg.to_vector();
-        let line_len_sq = line_vec.square_length();
-        if line_len_sq == 0.0 {
+        if line_vec.square_length() == 0.0 {
             return smallvec![];
         }
         let normal = line_vec.perp();
@@ -171,22 +180,7 @@ impl Intersections<LineSegment> for QuadraticBezierSegment {
         let a = d0 - 2.0 * d1 + d2;
         let b = 2.0 * (d1 - d0);
 
-        clean_intersections(
-            solve_quadratic(a, b, d0)
-                .into_iter()
-                .filter(|t| (0.0..=1.0).contains(t))
-                .filter_map(|t| {
-                    let u = (self.sample(t) - line_seg.from).dot(line_vec) / line_len_sq;
-                    if (-PARAM_EPSILON..=1.0 + PARAM_EPSILON).contains(&u)
-                        && (self.sample(t) - line_seg.sample(u.clamp(0.0, 1.0))).square_length()
-                            <= PARAM_EPSILON * PARAM_EPSILON
-                    {
-                        Some((t, u))
-                    } else {
-                        None
-                    }
-                }),
-        )
+        filter_line_segment_roots(self, line_seg, solve_quadratic(a, b, d0))
     }
 }
 

@@ -259,12 +259,7 @@ impl<T: Turtle + std::fmt::Debug> Terrarium<T> {
 
     /// Draw a shorthand/smooth cubic bezier segment, where the first control point was already given
     /// <https://www.w3.org/TR/SVG/paths.html#PathDataCubicBezierCommands>
-    fn smooth_cubic_bezier(
-        &mut self,
-        abs: bool,
-        mut ctrl2: Point,
-        mut to: Point,
-    ) -> DrawCommand {
+    fn smooth_cubic_bezier(&mut self, abs: bool, mut ctrl2: Point, mut to: Point) -> DrawCommand {
         let from = self.current_position;
         let ctrl1 = self.previous_cubic_control.unwrap_or(self.current_position);
         if !abs {
@@ -329,12 +324,7 @@ impl<T: Turtle + std::fmt::Debug> Terrarium<T> {
 
     /// Draw a quadratic bezier segment
     /// <https://www.w3.org/TR/SVG/paths.html#PathDataQuadraticBezierCommands>
-    fn quadratic_bezier(
-        &mut self,
-        abs: bool,
-        mut ctrl: Point,
-        mut to: Point,
-    ) -> DrawCommand {
+    fn quadratic_bezier(&mut self, abs: bool, mut ctrl: Point, mut to: Point) -> DrawCommand {
         let from = self.current_position;
         if !abs {
             let inverse_transform = self
