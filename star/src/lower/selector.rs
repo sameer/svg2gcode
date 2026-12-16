@@ -197,6 +197,20 @@ peg::parser!(grammar selector_parser() for str {
         { RelativeSelectorList(selectors) }
 });
 
+/// Checks that `input` is a selector [`crate::lower::ConversionConfig::selector_filter`] accepts.
+///
+/// Returns a short, human readable error otherwise.
+pub fn validate(input: &str) -> Result<(), String> {
+    selector_parser::selector_list(input)
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "Invalid selector at character {}: expected {}",
+                e.location.column, e.expected
+            )
+        })
+}
+
 impl SelectorList {
     pub fn parse(input: &str) -> Result<Self, String> {
         selector_parser::selector_list(input)
@@ -395,6 +409,74 @@ mod tests {
                     ":has({prefix}{})",
                     tc.draw(complex_selector(depth - 1, false))
                 )
+            }
+        }
+    }
+
+    #[test]
+    fn test_validate() {
+        assert!(validate(r#":not([d^=" M 0.00 0.00 L 683.00 0.00"])"#).is_ok());
+        assert!(validate(r"g > path:not(#\#fafafcff)").is_ok());
+        let err = validate("g >").unwrap_err();
+        assert!(err.starts_with("Invalid selector at character"), "{err}");
+    }
+
+    #[test]
+    fn test_parse() {
+        // (selector, whether expected to parse successfully)
+        let cases: &[(&str, bool)] = &[
+            // types
+            ("path", true),
+            ("g", true),
+            ("svg", true),
+            // id & class
+            ("#layer1", true),
+            ("g#layer1", true),
+            (".cut", true),
+            ("path.cut", true),
+            // attributes
+            ("[id]", true),
+            ("[id=foo]", true),
+            ("[id=\"foo bar\"]", true),
+            ("[style*=\"display:none\"]", true),
+            ("[inkscape\\:label=\"Layer 1\"]", true),
+            ("[inkscape:label=\"Layer 1\"]", false),
+            ("g\\#layer1", true),
+            // combinators
+            ("g path", true),
+            ("g > path", true),
+            ("g.layer1 > path.cut", true),
+            // selector list
+            ("path, rect", true),
+            ("path,rect", true),
+            (".cut, .engrave, #border", true),
+            // pseudo-classes
+            (":not(.draft)", true),
+            ("path:not(.draft)", true),
+            (":is(path, rect)", true),
+            (":is(path, rect):not(.draft)", true),
+            (":not(path, rect)", true),
+            (":has(path)", true),
+            (":has(path.cut)", true),
+            (":has(> path)", true),
+            (":has(:not(.draft))", true),
+            (":has(:is(path, rect))", true),
+            // :has() inside :has() is forbidden
+            (":has(:has(path))", false),
+            (":has(:is(:has(path)))", false),
+            (":has(:not(:has(path)))", false),
+            // errors
+            ("", false),
+            (",", false),
+            ("path >", false),
+        ];
+
+        for &(input, ok) in cases {
+            let result = SelectorList::parse(input);
+            if ok {
+                result.unwrap_or_else(|e| panic!("expected parse ok for {input:?}: {e}"));
+            } else {
+                assert!(result.is_err(), "expected parse error for {input:?}");
             }
         }
     }
