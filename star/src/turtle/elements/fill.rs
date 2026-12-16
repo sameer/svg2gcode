@@ -1026,400 +1026,312 @@ pub fn strokes_to_shapes(closed_paths: &[Stroke], fill_rule: FillRule) -> Vec<Sh
 
 #[cfg(test)]
 mod tests {
-    use std::slice;
-
-    use lyon_geom::{
-        Angle, ArcFlags, CubicBezierSegment, LineSegment, Point, QuadraticBezierSegment, SvgArc,
-        Vector,
-    };
+    use hegel::{TestCase, generators as gs};
+    use lyon_geom::{Box2D, Point, Transform, point, vector};
 
     use super::*;
-    use crate::turtle::elements::{DrawCommand, FillRule, Stroke};
+    use crate::turtle::elements::{
+        FillRule, Stroke,
+        test_generators::{
+            circle_stroke_at, coord, fill_rule, point_in, poly_stroke, rect_in, rect_stroke,
+            simple_polygon_stroke,
+        },
+    };
 
-    /// Helper to construct a closed polygonal stroke from 2D points.
-    fn poly_stroke(pts: &[(f64, f64)]) -> Stroke {
-        let first = pts
-            .first()
-            .copied()
-            .map_or_default(|(x, y)| Point::new(x, y));
+    const POLY_BOUNDS: Box2D<f64> = Box2D::new(Point::new(-20.0, -20.0), Point::new(20.0, 20.0));
 
-        let commands = pts
+    /// Reference point-in-fill membership evaluated directly from raw input strokes.
+    /// Returns `None` if `probe` lies on the boundary of any stroke.
+    fn raw_strokes_filled(strokes: &[Stroke], probe: Point<f64>, rule: FillRule) -> Option<bool> {
+        let mut winding = 0_i32;
+        let mut crossings = 0_usize;
+        for stroke in strokes {
+            let relationship = stroke.point_relationship(probe);
+            if relationship.on_boundary {
+                return None;
+            }
+            winding += relationship.winding;
+            crossings += relationship.crossings;
+        }
+        Some(match rule {
+            FillRule::NonZero => winding != 0,
+            FillRule::EvenOdd => crossings % 2 == 1,
+        })
+    }
+
+    /// Point-in-shapes membership for simplified `Shape`s.
+    /// Returns `None` if `probe` lies on any outer or hole boundary.
+    fn shapes_filled(shapes: &[Shape], probe: Point<f64>) -> Option<bool> {
+        let mut inside = false;
+        for shape in shapes {
+            match shape.contains_point(probe, FillRule::EvenOdd) {
+                PointLocation::Boundary => return None,
+                PointLocation::Interior => inside = true,
+                PointLocation::Exterior => {}
+            }
+        }
+        Some(inside)
+    }
+
+    fn total_filled_area(shapes: &[Shape]) -> f64 {
+        shapes
             .iter()
-            .zip(pts.iter().cycle().skip(1))
-            .take(pts.len())
-            .map(|(&(x1, y1), &(x2, y2))| {
-                DrawCommand::LineTo(LineSegment {
-                    from: Point::new(x1, y1),
-                    to: Point::new(x2, y2),
-                })
+            .map(|shape| {
+                shape.outer.signed_area() + shape.holes.iter().map(Stroke::signed_area).sum::<f64>()
             })
-            .collect();
-        Stroke::new(first, commands, None)
+            .sum()
     }
 
-    /// Helper for a CCW axis-aligned rectangle.
-    fn rect(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Stroke {
-        poly_stroke(&[
-            (min_x, min_y),
-            (max_x, min_y),
-            (max_x, max_y),
-            (min_x, max_y),
-        ])
+    fn near_any_boundary(strokes: &[Stroke], probe: Point<f64>, margin: f64) -> bool {
+        strokes.iter().any(|stroke| {
+            stroke.commands().iter().any(|cmd| match cmd {
+                DrawCommand::LineTo(line) => (line.closest_point(probe) - probe).length() < margin,
+                _ => (0..=16).any(|i| (cmd.sample(f64::from(i) / 16.0) - probe).length() < margin),
+            })
+        })
     }
 
-    /// Helper for a CCW axis-aligned square.
-    fn square(min: f64, max: f64) -> Stroke {
-        rect(min, min, max, max)
+    #[hegel::test]
+    fn stroke_contains_point_geometric_invariants(tc: TestCase) {
+        const PROBE_BOUNDS: Box2D<f64> =
+            Box2D::new(Point::new(-25.0, -25.0), Point::new(25.0, 25.0));
+
+        let stroke = tc.draw(simple_polygon_stroke(POLY_BOUNDS));
+        let rule = tc.draw(fill_rule());
+        let bbox = stroke.bounding_box();
+
+        // Points strictly outside the bounding box are always Exterior.
+        assert_eq!(
+            stroke.contains_point(bbox.max + vector(1.0, 1.0), rule),
+            PointLocation::Exterior
+        );
+        assert_eq!(
+            stroke.contains_point(bbox.min - vector(1.0, 1.0), rule),
+            PointLocation::Exterior
+        );
+
+        // Midpoints of line commands lie on the Boundary.
+        for cmd in stroke.commands() {
+            assert_eq!(
+                stroke.contains_point(cmd.sample(0.5), rule),
+                PointLocation::Boundary
+            );
+        }
+
+        // Reversal, translation, and uniform scaling preserve Interior/Exterior classification.
+        let probe = tc.draw(point_in(PROBE_BOUNDS));
+        tc.assume(!near_any_boundary(
+            std::slice::from_ref(&stroke),
+            probe,
+            0.05,
+        ));
+        let base_location = stroke.contains_point(probe, rule);
+        assert_ne!(base_location, PointLocation::Boundary);
+
+        let mut reversed = stroke.clone();
+        reversed.reverse();
+        assert_eq!(reversed.contains_point(probe, rule), base_location);
+
+        let dx = tc.draw(coord(-50.0, 50.0));
+        let dy = tc.draw(coord(-50.0, 50.0));
+        let scale = tc.draw(coord(0.25, 4.0));
+        let transform = Transform::scale(scale, scale).then_translate(vector(dx, dy));
+        let mut transformed = stroke.clone();
+        transformed.transform(&transform);
+        let transformed_probe = transform.transform_point(probe);
+        assert_eq!(
+            transformed.contains_point(transformed_probe, rule),
+            base_location
+        );
     }
 
-    /// Helper for a circular stroke centered at origin.
-    fn circle_stroke(r: f64) -> Stroke {
-        let top_arc = SvgArc {
-            from: Point::new(r, 0.0),
-            to: Point::new(-r, 0.0),
-            radii: Vector::new(r, r),
-            x_rotation: Angle::zero(),
-            flags: ArcFlags {
-                large_arc: false,
-                sweep: true,
-            },
-        };
-        let bottom_arc = SvgArc {
-            from: Point::new(-r, 0.0),
-            to: Point::new(r, 0.0),
-            radii: Vector::new(r, r),
-            x_rotation: Angle::zero(),
-            flags: ArcFlags {
-                large_arc: false,
-                sweep: true,
-            },
-        };
-        Stroke::new(
-            Point::new(r, 0.0),
-            vec![DrawCommand::Arc(top_arc), DrawCommand::Arc(bottom_arc)],
-            None,
-        )
+    #[hegel::test]
+    fn strokes_to_shapes_preserves_membership_and_winding(tc: TestCase) {
+        const PROBE_BOUNDS: Box2D<f64> =
+            Box2D::new(Point::new(-22.0, -22.0), Point::new(22.0, 22.0));
+
+        let count = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+        let mut strokes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut stroke = if tc.draw(gs::booleans()) {
+                // Quantize to 0.1 grid so distinct edges stay well above VERTEX_SNAP_EPSILON (1e-7)
+                // while still exercising collinear overlaps, T-junctions, and thin strips.
+                let x0 =
+                    f64::from(tc.draw(gs::integers::<i32>().min_value(-200).max_value(180))) * 0.1;
+                let y0 =
+                    f64::from(tc.draw(gs::integers::<i32>().min_value(-200).max_value(180))) * 0.1;
+                let width =
+                    f64::from(tc.draw(gs::integers::<i32>().min_value(5).max_value(100))) * 0.1;
+                let height =
+                    f64::from(tc.draw(gs::integers::<i32>().min_value(5).max_value(100))) * 0.1;
+                rect_stroke(Box2D::new(point(x0, y0), point(x0 + width, y0 + height)))
+            } else {
+                // Quantize polygon vertices to the same 0.1 grid as rectangles to avoid
+                // sub-VERTEX_SNAP_EPSILON collinear near-duplicates.
+                let stroke = tc.draw(simple_polygon_stroke(POLY_BOUNDS));
+                let pts: Vec<Point<f64>> = stroke
+                    .commands()
+                    .iter()
+                    .map(|c| {
+                        let p = c.start_point();
+                        point((p.x * 10.0).round() * 0.1, (p.y * 10.0).round() * 0.1)
+                    })
+                    .collect();
+                let quantized = poly_stroke(&pts);
+                tc.assume(
+                    quantized
+                        .commands()
+                        .iter()
+                        .all(|c| (c.end_point() - c.start_point()).length() >= 0.1)
+                        && quantized.signed_area().abs() >= 0.05,
+                );
+                quantized
+            };
+            if tc.draw(gs::booleans()) {
+                stroke.reverse();
+            }
+            strokes.push(stroke);
+        }
+        let rule = tc.draw(fill_rule());
+
+        let shapes = strokes_to_shapes(&strokes, rule);
+
+        // Winding orientation invariants: outers CCW (> 0), holes CW (< 0).
+        for shape in &shapes {
+            assert!(
+                shape.outer.signed_area() > 0.0,
+                "outer contour must be CCW (positive area), got {}",
+                shape.outer.signed_area()
+            );
+            for hole in &shape.holes {
+                assert!(
+                    hole.signed_area() < 0.0,
+                    "hole contour must be CW (negative area), got {}",
+                    hole.signed_area()
+                );
+            }
+        }
+
+        // Point-membership equivalence against raw input strokes.
+        for _ in 0..16 {
+            let probe = tc.draw(point_in(PROBE_BOUNDS));
+            if near_any_boundary(&strokes, probe, 0.05) {
+                continue;
+            }
+            if let (Some(expected), Some(actual)) = (
+                raw_strokes_filled(&strokes, probe, rule),
+                shapes_filled(&shapes, probe),
+            ) {
+                assert_eq!(
+                    actual, expected,
+                    "fill mismatch at {probe:?} under {rule:?}: expected {expected}, got {actual}"
+                );
+            }
+        }
     }
 
+    #[hegel::test]
+    fn fast_path_matches_general_planarization(tc: TestCase) {
+        // Generate nested or disjoint axis-aligned rectangles so the non-crossing fast path triggers.
+        let mut strokes = Vec::new();
+        let outer_rect = tc.draw(rect_in(POLY_BOUNDS, 6.0));
+        let mut outer = rect_stroke(outer_rect);
+        if tc.draw(gs::booleans()) {
+            outer.reverse();
+        }
+        strokes.push(outer);
+
+        if tc.draw(gs::booleans()) {
+            let mut inner = rect_stroke(outer_rect.inflate(-1.0, -1.0));
+            if tc.draw(gs::booleans()) {
+                inner.reverse();
+            }
+            strokes.push(inner);
+
+            if tc.draw(gs::booleans()) {
+                let mut island = rect_stroke(outer_rect.inflate(-2.0, -2.0));
+                if tc.draw(gs::booleans()) {
+                    island.reverse();
+                }
+                strokes.push(island);
+            }
+        }
+
+        if tc.draw(gs::booleans()) {
+            let sibling_rect = Box2D::new(
+                point(outer_rect.max.x + 2.0, outer_rect.min.y),
+                point(outer_rect.max.x + 6.0, outer_rect.min.y + 4.0),
+            );
+            let mut sibling = rect_stroke(sibling_rect);
+            if tc.draw(gs::booleans()) {
+                sibling.reverse();
+            }
+            strokes.push(sibling);
+        }
+
+        let rule = tc.draw(fill_rule());
+        let fast_shapes = InputStrokes::new(&strokes, rule)
+            .unwrap()
+            .try_fast_path()
+            .expect("non-crossing rectangles should take fast path");
+
+        let slow_shapes = InputStrokes::new(&strokes, rule)
+            .unwrap()
+            .subdivide_intersections()
+            .build_boundary_graph()
+            .extract_boundary_loops()
+            .into_shapes();
+
+        assert!(
+            (total_filled_area(&fast_shapes) - total_filled_area(&slow_shapes)).abs() < 1e-4,
+            "fast path area {} != general path area {}",
+            total_filled_area(&fast_shapes),
+            total_filled_area(&slow_shapes)
+        );
+
+        let probe_bounds = Box2D::new(
+            point(outer_rect.min.x - 2.0, outer_rect.min.y - 2.0),
+            point(outer_rect.max.x + 8.0, outer_rect.max.y + 2.0),
+        );
+        for _ in 0..12 {
+            let probe = tc.draw(point_in(probe_bounds));
+            if let (Some(fast_inside), Some(slow_inside)) = (
+                shapes_filled(&fast_shapes, probe),
+                shapes_filled(&slow_shapes, probe),
+            ) {
+                assert_eq!(
+                    fast_inside, slow_inside,
+                    "fast vs general mismatch at {probe:?} under {rule:?}"
+                );
+            }
+        }
+    }
+
+    /// Measure-zero regression seed: horizontal ray along `y == r` touching a circle's top apex
+    /// tangentially must not count as a crossing.
     #[test]
-    fn test_nonzero_nested_ccw() {
-        let s0 = square(0.0, 10.0);
-        let s1 = square(2.0, 8.0);
-        let s2 = square(4.0, 6.0);
-
-        let shapes = strokes_to_shapes(&[s0.clone(), s1, s2], FillRule::NonZero);
-
-        // For NonZero, since all are CCW, the winding numbers are 1, 2, and 3.
-        // All are non-zero, so the whole area should be filled.
-        // In terms of Shape, it should be one outer (s0) with no holes.
-        assert_eq!(shapes.len(), 1);
-        let first = shapes.first().unwrap();
-        assert_eq!(first.outer.start_point(), s0.start_point());
-        assert_eq!(first.holes.len(), 0);
-    }
-
-    #[test]
-    fn test_nonzero_overlapping_not_nested() {
-        let s0 = square(0.0, 10.0);
-        let s1 = square(5.0, 15.0);
-
-        let shapes = strokes_to_shapes(&[s0, s1], FillRule::NonZero);
-
-        // Overlapping strokes under NonZero are unified into 1 outer contour (geometric union)
-        assert_eq!(shapes.len(), 1);
-        let first = shapes.first().unwrap();
-        assert_eq!(first.holes.len(), 0);
-        assert!((first.outer.signed_area() - 175.0).abs() < 1e-4);
-    }
-
-    /// Pentagram (5-pointed star) drawn as a single self-intersecting M…Z stroke
-    ///
-    /// The path visits the five outer tips in "skip-one" order, crossing itself five times
-    /// and enclosing an inner pentagon whose fill depends on the fill rule:
-    ///
-    ///  - `EvenOdd`: hole in the center
-    ///  - `NonZero`: filled
-    #[test]
-    fn test_self_intersecting_pentagram() {
-        let star = poly_stroke(&[
-            (110.0, 45.0),
-            (162.0, 195.0),
-            (24.0, 100.0),
-            (196.0, 100.0),
-            (58.0, 195.0),
-        ]);
-
-        let evenodd = strokes_to_shapes(slice::from_ref(&star), FillRule::EvenOdd);
-        assert_eq!(evenodd.len(), 1, "EvenOdd: expected one outer contour");
+    fn contains_point_circle_apex_tangency() {
+        let circle = circle_stroke_at(Point::zero(), 5.0);
         assert_eq!(
-            evenodd.first().map(|s| s.holes.len()),
-            Some(1),
-            "EvenOdd: expected one hole (the inner pentagon)"
-        );
-
-        let nonzero = strokes_to_shapes(&[star], FillRule::NonZero);
-        assert_eq!(nonzero.len(), 1, "NonZero: expected one outer contour");
-        assert_eq!(
-            nonzero.first().map(|s| s.holes.len()),
-            Some(0),
-            "NonZero: expected no holes (inner pentagon is filled)"
-        );
-    }
-
-    #[test]
-    fn test_contains_point_circle_tangency() {
-        let circle = circle_stroke(5.0);
-
-        assert_eq!(
-            circle.contains_point(Point::new(0.0, 0.0), FillRule::EvenOdd),
-            PointLocation::Interior
-        );
-        assert_eq!(
-            circle.contains_point(Point::new(0.0, 2.0), FillRule::EvenOdd),
-            PointLocation::Interior
-        );
-        assert_eq!(
-            circle.contains_point(Point::new(10.0, 0.0), FillRule::EvenOdd),
+            circle.contains_point(point(-8.0, 5.0), FillRule::EvenOdd),
             PointLocation::Exterior
         );
         assert_eq!(
-            circle.contains_point(Point::new(-10.0, 0.0), FillRule::EvenOdd),
+            circle.contains_point(point(-8.0, 5.0), FillRule::NonZero),
             PointLocation::Exterior
         );
-        // Point at same height as top apex (y = 5.0), but to the left (x = -8.0):
-        // Horizontal ray along y = 5.0 touches the top of the circle tangentially.
-        // It must not count as a crossing, so the point must be classified as OUTSIDE.
-        assert_eq!(
-            circle.contains_point(Point::new(-8.0, 5.0), FillRule::EvenOdd),
-            PointLocation::Exterior
-        );
-    }
-
-    #[test]
-    fn test_stroke_contains_stroke_catches_bulging_curves() {
-        let outer = square(0.0, 10.0);
-        let inner_nested = square(2.0, 8.0);
-        assert!(outer.contains(&inner_nested));
-
-        let inner_bulging = Stroke::new(
-            Point::new(2.0, 5.0),
-            vec![
-                DrawCommand::CubicBezier(CubicBezierSegment {
-                    from: Point::new(2.0, 5.0),
-                    ctrl1: Point::new(3.0, 15.0),
-                    ctrl2: Point::new(7.0, 15.0),
-                    to: Point::new(8.0, 5.0),
-                }),
-                DrawCommand::LineTo(LineSegment {
-                    from: Point::new(8.0, 5.0),
-                    to: Point::new(2.0, 5.0),
-                }),
-            ],
-            None,
-        );
-        assert!(!outer.contains(&inner_bulging));
-    }
-
-    #[test]
-    fn test_contains_point_polygon_and_bezier() {
-        let r = square(0.0, 10.0);
-
-        assert_eq!(
-            r.contains_point(Point::new(5.0, 5.0), FillRule::EvenOdd),
-            PointLocation::Interior
-        );
-        assert_eq!(
-            r.contains_point(Point::new(-5.0, 5.0), FillRule::EvenOdd),
-            PointLocation::Exterior
-        );
-        assert_eq!(
-            r.contains_point(Point::new(15.0, 5.0), FillRule::EvenOdd),
-            PointLocation::Exterior
-        );
-        assert_eq!(
-            r.contains_point(Point::new(5.0, -5.0), FillRule::EvenOdd),
-            PointLocation::Exterior
-        );
-        assert_eq!(
-            r.contains_point(Point::new(5.0, 15.0), FillRule::EvenOdd),
-            PointLocation::Exterior
-        );
-        assert_eq!(
-            r.contains_point(Point::new(-2.0, 0.0), FillRule::EvenOdd),
-            PointLocation::Exterior
-        );
-        assert_eq!(
-            r.contains_point(Point::new(0.0, 5.0), FillRule::EvenOdd),
-            PointLocation::Boundary
-        );
-        assert_eq!(
-            r.contains_point(Point::new(10.0, 5.0), FillRule::EvenOdd),
-            PointLocation::Boundary
-        );
-        assert_eq!(
-            r.contains_point(Point::new(5.0, 0.0), FillRule::EvenOdd),
-            PointLocation::Boundary
-        );
-        assert_eq!(
-            r.contains_point(Point::new(5.0, 10.0), FillRule::EvenOdd),
-            PointLocation::Boundary
-        );
-
-        let arch = Stroke::new(
-            Point::new(0.0, 0.0),
-            vec![
-                DrawCommand::QuadraticBezier(QuadraticBezierSegment {
-                    from: Point::new(0.0, 0.0),
-                    ctrl: Point::new(5.0, 10.0),
-                    to: Point::new(10.0, 0.0),
-                }),
-                DrawCommand::LineTo(LineSegment {
-                    from: Point::new(10.0, 0.0),
-                    to: Point::new(0.0, 0.0),
-                }),
-            ],
-            None,
-        );
-
-        assert_eq!(
-            arch.contains_point(Point::new(5.0, 2.0), FillRule::EvenOdd),
-            PointLocation::Interior
-        );
-        assert_eq!(
-            arch.contains_point(Point::new(5.0, 8.0), FillRule::EvenOdd),
-            PointLocation::Exterior
-        );
-        assert_eq!(
-            arch.contains_point(Point::new(-1.0, 2.0), FillRule::EvenOdd),
-            PointLocation::Exterior
-        );
-        assert_eq!(
-            arch.contains_point(Point::new(5.0, 0.0), FillRule::EvenOdd),
-            PointLocation::Boundary
-        );
-    }
-
-    #[test]
-    fn test_contains_point_with_rule() {
-        // An hourglass / bow-tie stroke: (0,0) -> (10,10) -> (0,10) -> (10,0) -> (0,0)
-        let hourglass = poly_stroke(&[(0.0, 0.0), (10.0, 10.0), (0.0, 10.0), (10.0, 0.0)]);
-
-        let pt_top = Point::new(5.0, 8.0);
-        let hit_top = hourglass.point_relationship(pt_top);
-        assert!(!hit_top.on_boundary);
-        assert_eq!(
-            hourglass.contains_point(pt_top, FillRule::EvenOdd),
-            PointLocation::Interior
-        );
-        assert_eq!(
-            hourglass.contains_point(pt_top, FillRule::NonZero),
-            PointLocation::Interior
-        );
-
-        let pt_out = Point::new(15.0, 5.0);
-        assert_eq!(
-            hourglass.contains_point(pt_out, FillRule::EvenOdd),
-            PointLocation::Exterior
-        );
-        assert_eq!(
-            hourglass.contains_point(pt_out, FillRule::NonZero),
-            PointLocation::Exterior
-        );
-    }
-
-    #[test]
-    fn test_fast_path_donut_evenodd() {
-        let outer = square(0.0, 10.0);
-        let inner = square(2.0, 8.0);
-
-        let strokes = [outer, inner];
-        let input = InputStrokes::new(&strokes, FillRule::EvenOdd).unwrap();
-        assert!(!input.has_intersections());
-
-        let shapes = input.try_fast_path().expect("fast path should succeed");
-        assert_eq!(shapes.len(), 1);
-        let first = shapes.first().unwrap();
-        assert_eq!(first.holes.len(), 1);
-        assert!(first.outer.signed_area() > 0.0);
-        assert!(first.holes.first().unwrap().signed_area() < 0.0);
-    }
-
-    #[test]
-    fn test_fast_path_disjoint_strokes() {
-        let s0 = square(0.0, 10.0);
-        let s1 = square(20.0, 30.0);
-
-        let strokes = [s0, s1];
-        let input = InputStrokes::new(&strokes, FillRule::NonZero).unwrap();
-        assert!(!input.has_intersections());
-
-        let shapes = input.try_fast_path().expect("fast path should succeed");
-        assert_eq!(shapes.len(), 2);
-        assert_eq!(shapes.first().unwrap().holes.len(), 0);
-        assert_eq!(shapes.get(1).unwrap().holes.len(), 0);
-    }
-
-    #[test]
-    fn test_inner_island_does_not_steal_enclosing_hole() {
-        let outer = square(0.0, 100.0);
-        let mut hole = square(10.0, 90.0);
-        hole.reverse();
-        let island = square(40.0, 60.0);
-
-        // Verify BoundaryLoops::into_shapes assigns the hole to the large outer, not the small island
-        let shapes = BoundaryLoops::new(vec![outer, hole, island]).into_shapes();
-
-        assert_eq!(shapes.len(), 2);
-        // Preserves loop extraction order: first is large outer (0..100), second is island (40..60)
-        assert_eq!(shapes.first().map(|s| s.holes.len()), Some(1));
-        assert_eq!(shapes.get(1).map(|s| s.holes.len()), Some(0));
-    }
-
-    #[test]
-    fn test_fast_path_dfs_preorder_traversal() {
-        // Outer A (0..100), Hole A (10..90), Island A (40..60)
-        let outer_a = square(0.0, 100.0);
-        let hole_a = square(10.0, 90.0);
-        let island_a = square(40.0, 60.0);
-        // Separate Outer B (200..300)
-        let outer_b = square(200.0, 300.0);
-
-        // Intentionally provide strokes in interleaved order: Outer A, Outer B, Hole A, Island A
-        let strokes = [outer_a, outer_b, hole_a, island_a];
-        let input = InputStrokes::new(&strokes, FillRule::EvenOdd).unwrap();
-        let shapes = input.try_fast_path().expect("fast path succeeds");
-
-        assert_eq!(shapes.len(), 3);
-        // Top-down Pre-order DFS: Outer A (0..100) -> its child Island A (40..60) -> Outer B (200..300)
-        let first = shapes.first().unwrap();
-        assert_eq!(first.outer.bounding_box().min, Point::new(0.0, 0.0));
-        assert_eq!(first.holes.len(), 1);
-
-        let second = shapes.get(1).unwrap();
-        assert_eq!(second.outer.bounding_box().min, Point::new(40.0, 40.0));
-        assert_eq!(second.holes.len(), 0);
-
-        let third = shapes.get(2).unwrap();
-        assert_eq!(third.outer.bounding_box().min, Point::new(200.0, 200.0));
-        assert_eq!(third.holes.len(), 0);
     }
 
     #[test]
     fn near_coincident_collinear_vertices_preserve_fill() {
         // Two triangles sharing x = 0 whose bottom vertices are ~9.6e-7 apart —
         // larger than VERTEX_SNAP_EPSILON (1e-7) but smaller than edge_len * PARAM_EPSILON (3e-6).
-        let poly = |pts: &[(f64, f64)]| {
-            let pts: Vec<Point<f64>> = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
-            let cmds = pts
-                .iter()
-                .zip(pts.iter().cycle().skip(1))
-                .take(pts.len())
-                .map(|(&from, &to)| DrawCommand::LineTo(LineSegment { from, to }))
-                .collect();
-            Stroke::new(pts[0], cmds, None)
-        };
-        let small = poly(&[(0.0, -1.999_999_038_028_298_4), (1.0, 0.0), (0.0, 0.0)]);
-        let large = poly(&[(0.0, -2.0), (3.0, 0.0), (0.0, 1.0)]);
+        let small = poly_stroke(&[
+            point(0.0, -1.999_999_038_028_298_4),
+            point(1.0, 0.0),
+            point(0.0, 0.0),
+        ]);
+        let large = poly_stroke(&[point(0.0, -2.0), point(3.0, 0.0), point(0.0, 1.0)]);
 
         for rule in [FillRule::EvenOdd, FillRule::NonZero] {
             let shapes = strokes_to_shapes(&[small.clone(), large.clone()], rule);
@@ -1437,18 +1349,12 @@ mod tests {
     fn thin_wedge_side_ray_preserves_boundary_edge() {
         // Two triangles meeting at (0, 0) whose edges pass ~9.6e-8 apart at y = 0.5
         // (closer than VERTEX_SNAP_EPSILON = 1e-7).
-        let poly = |pts: &[(f64, f64)]| {
-            let pts: Vec<Point<f64>> = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
-            let cmds = pts
-                .iter()
-                .zip(pts.iter().cycle().skip(1))
-                .take(pts.len())
-                .map(|(&from, &to)| DrawCommand::LineTo(LineSegment { from, to }))
-                .collect();
-            Stroke::new(pts[0], cmds, None)
-        };
-        let right_tri = poly(&[(0.0, 0.0), (1.0, 0.0), (3.852_765_075_862_408e-6, 20.0)]);
-        let left_tri = poly(&[(0.0, -1.0), (0.0, 1.0), (-2.0, 0.0)]);
+        let right_tri = poly_stroke(&[
+            point(0.0, 0.0),
+            point(1.0, 0.0),
+            point(3.852_765_075_862_408e-6, 20.0),
+        ]);
+        let left_tri = poly_stroke(&[point(0.0, -1.0), point(0.0, 1.0), point(-2.0, 0.0)]);
 
         for rule in [FillRule::EvenOdd, FillRule::NonZero] {
             let shapes = strokes_to_shapes(&[right_tri.clone(), left_tri.clone()], rule);
@@ -1466,19 +1372,7 @@ mod tests {
     fn tall_axis_aligned_rect_planarizes_full_area() {
         // Every edge has zero width or height (`Box2D::is_empty()`), so using `Box2D::union`
         // dropped the vertical edges and produced a ray too short to reach y = 16.
-        let pts = [
-            Point::new(0.0, 0.0),
-            Point::new(6.0, 0.0),
-            Point::new(6.0, 16.0),
-            Point::new(0.0, 16.0),
-        ];
-        let cmds = pts
-            .iter()
-            .zip(pts.iter().cycle().skip(1))
-            .take(pts.len())
-            .map(|(&from, &to)| DrawCommand::LineTo(LineSegment { from, to }))
-            .collect();
-        let rect = Stroke::new(pts[0], cmds, None);
+        let rect = rect_stroke(Box2D::new(point(0.0, 0.0), point(6.0, 16.0)));
         let shapes = InputStrokes::new(&[rect], FillRule::EvenOdd)
             .unwrap()
             .subdivide_intersections()
@@ -1492,24 +1386,21 @@ mod tests {
     #[test]
     fn hole_touching_outer_at_single_vertex_is_preserved() {
         // Inner triangle touches outer triangle at their shared start vertex (0, 0).
-        let poly = |pts: &[(f64, f64)]| {
-            let pts: Vec<Point<f64>> = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
-            let cmds = pts
-                .iter()
-                .zip(pts.iter().cycle().skip(1))
-                .take(pts.len())
-                .map(|(&from, &to)| DrawCommand::LineTo(LineSegment { from, to }))
-                .collect();
-            Stroke::new(pts[0], cmds, None)
-        };
-        let outer = poly(&[(-2.0, 0.0), (0.0, 0.0), (2.0, 0.0), (0.0, 5.0)]);
-        let hole = poly(&[(0.0, 0.0), (1.0, 1.0), (-1.0, 2.0)]);
+        let outer = poly_stroke(&[
+            point(-2.0, 0.0),
+            point(0.0, 0.0),
+            point(2.0, 0.0),
+            point(0.0, 5.0),
+        ]);
+        let hole = poly_stroke(&[point(0.0, 0.0), point(1.0, 1.0), point(-1.0, 2.0)]);
 
         let shapes = strokes_to_shapes(&[outer, hole], FillRule::EvenOdd);
-        assert_eq!(shapes.len(), 1);
-        assert_eq!(shapes[0].holes.len(), 1);
+        let [shape] = shapes.as_slice() else {
+            panic!("expected 1 shape, got {}", shapes.len());
+        };
+        assert_eq!(shape.holes.len(), 1);
         assert_eq!(
-            shapes[0].contains_point(Point::new(0.0, 1.0), FillRule::EvenOdd),
+            shape.contains_point(Point::new(0.0, 1.0), FillRule::EvenOdd),
             PointLocation::Exterior
         );
     }
@@ -1518,18 +1409,18 @@ mod tests {
     fn overlapping_diamonds_sharing_only_vertices_cut_evenodd_hole() {
         // Two diamonds overlapping in the middle while touching only at (-9.375, 0) and (1, 0).
         // `has_intersections` must detect shared endpoints so `try_fast_path` doesn't skip planarization.
-        let poly = |pts: &[(f64, f64)]| {
-            let pts: Vec<Point<f64>> = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
-            let cmds = pts
-                .iter()
-                .zip(pts.iter().cycle().skip(1))
-                .take(pts.len())
-                .map(|(&from, &to)| DrawCommand::LineTo(LineSegment { from, to }))
-                .collect();
-            Stroke::new(pts[0], cmds, None)
-        };
-        let d1 = poly(&[(0.0, -2.0), (1.0, 0.0), (0.0, 1.0), (-9.375, 0.0)]);
-        let d2 = poly(&[(-9.375, 0.0), (0.0, -1.0), (1.0, 0.0), (0.0, 2.0)]);
+        let d1 = poly_stroke(&[
+            point(0.0, -2.0),
+            point(1.0, 0.0),
+            point(0.0, 1.0),
+            point(-9.375, 0.0),
+        ]);
+        let d2 = poly_stroke(&[
+            point(-9.375, 0.0),
+            point(0.0, -1.0),
+            point(1.0, 0.0),
+            point(0.0, 2.0),
+        ]);
 
         let shapes = strokes_to_shapes(&[d1, d2], FillRule::EvenOdd);
         assert!(

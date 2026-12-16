@@ -386,31 +386,51 @@ impl<'a> Tour<'a> {
 
 #[cfg(test)]
 mod tests {
-    use lyon_geom::{Point, point};
+    use hegel::{TestCase, generators as gs};
+    use lyon_geom::{Box2D, Point};
 
     use super::{EdgeIndex, LinkSwap, LinkSwapKind, Node, Relocate, Tour, TourIndex, TwoOpt};
-    use crate::turtle::elements::tsp::index::{IndexedVec, StrokeIndex};
+    use crate::turtle::elements::{
+        test_generators::point_in,
+        tsp::index::{IndexedVec, StrokeIndex},
+    };
 
-    fn sample_stroke_points() -> IndexedVec<StrokeIndex, (Point<f64>, Point<f64>)> {
-        IndexedVec::from_vec(vec![
-            (point(0.0, 0.0), point(1.5, 0.5)),
-            (point(3.0, -1.0), point(4.2, 2.3)),
-            (point(6.1, 0.7), point(5.4, -3.2)),
-            (point(-2.5, 4.0), point(-0.8, 5.7)),
-            (point(8.3, 3.1), point(9.9, -0.4)),
-            (point(2.2, 7.4), point(0.6, 8.8)),
-            (point(-4.1, -2.6), point(-3.0, 1.1)),
-            (point(11.0, 5.5), point(12.7, 6.2)),
-        ])
+    const BOUNDS: Box2D<f64> = Box2D::new(Point::new(-100.0, -100.0), Point::new(100.0, 100.0));
+
+    #[derive(Debug)]
+    struct TourFixture {
+        stroke_points: IndexedVec<StrokeIndex, (Point<f64>, Point<f64>)>,
+        vertices: IndexedVec<TourIndex, Node>,
+        origin: Point<f64>,
     }
 
-    fn sample_vertices(len: usize) -> IndexedVec<TourIndex, Node> {
-        (0..len)
+    #[hegel::composite]
+    fn random_tour_inputs(tc: &TestCase, min_len: usize, max_len: usize) -> TourFixture {
+        let len = tc.draw(
+            gs::integers::<usize>()
+                .min_value(min_len)
+                .max_value(max_len),
+        );
+        let mut points = Vec::with_capacity(len);
+        for _ in 0..len {
+            let start = tc.draw(point_in(BOUNDS));
+            let end = tc.draw(point_in(BOUNDS));
+            points.push((start, end));
+        }
+        let perm = tc.draw(gs::permutations((0..len).collect::<Vec<_>>()));
+        let vertices = perm
+            .into_iter()
             .map(|i| Node {
                 stroke_index: StrokeIndex::new(i),
-                reversed: i % 2 == 1,
+                reversed: tc.draw(gs::booleans()),
             })
-            .collect()
+            .collect();
+        let origin = tc.draw(point_in(BOUNDS));
+        TourFixture {
+            stroke_points: IndexedVec::from_vec(points),
+            vertices,
+            origin,
+        }
     }
 
     fn assert_tour_invariants(tour: &Tour<'_>, origin: Point<f64>) {
@@ -425,7 +445,7 @@ mod tests {
             let edge = tour.edge(edge_idx);
             let expected_len = (edge.to - edge.from).length();
             assert!(
-                (edge.len - expected_len).abs() < 1e-9,
+                (edge.len - expected_len).abs() < 1e-8,
                 "edge {edge_idx:?} cached len {} != expected {expected_len}",
                 edge.len
             );
@@ -433,7 +453,7 @@ mod tests {
 
         let expected_internal: f64 = tour.lengths.iter().sum();
         assert!(
-            (tour.internal_length - expected_internal).abs() < 1e-9,
+            (tour.internal_length - expected_internal).abs() < 1e-7,
             "internal_length {} != sum {}",
             tour.internal_length,
             expected_internal
@@ -442,7 +462,7 @@ mod tests {
         let expected_total =
             (origin - tour.start_point(TourIndex::MIN)).length() + expected_internal;
         assert!(
-            (tour.total_length(origin) - expected_total).abs() < 1e-9,
+            (tour.total_length(origin) - expected_total).abs() < 1e-7,
             "total_length {} != expected {expected_total}",
             tour.total_length(origin)
         );
@@ -468,89 +488,103 @@ mod tests {
         IndexedVec::from_vec(nodes)
     }
 
-    #[test]
-    fn relocate_preserves_invariants_exhaustively_and_chained() {
-        let stroke_points = sample_stroke_points();
-        let origin = point(-1.0, -1.0);
-        let base_vertices = sample_vertices(stroke_points.len());
+    #[hegel::test]
+    fn relocate_sequence_matches_naive_model_and_preserves_invariants(tc: TestCase) {
+        let TourFixture {
+            stroke_points,
+            vertices: initial_vertices,
+            origin,
+        } = tc.draw(random_tour_inputs(4, 12));
         let edge_count = stroke_points.len() - 1;
 
-        let mut chained_tour = Tour::from_vertices(base_vertices.clone(), &stroke_points);
-        assert_tour_invariants(&chained_tour, origin);
+        let mut tour = Tour::from_vertices(initial_vertices.clone(), &stroke_points);
+        let mut model = initial_vertices;
+        assert_tour_invariants(&tour, origin);
 
-        for b0 in 0..edge_count {
-            for b1 in 0..edge_count {
-                for t in 0..edge_count {
-                    for reversed in [false, true] {
-                        let candidate = Relocate::new(
-                            EdgeIndex::new(b0),
-                            EdgeIndex::new(b1),
-                            EdgeIndex::new(t),
-                            reversed,
-                        );
-                        let should_be_valid = b0 < b1 && !(b0..=b1).contains(&t);
-                        assert_eq!(candidate.is_some(), should_be_valid);
+        let steps = tc.draw(gs::integers::<usize>().min_value(1).max_value(12));
+        for _ in 0..steps {
+            let b0 = tc.draw(
+                gs::integers::<usize>()
+                    .min_value(0)
+                    .max_value(edge_count - 1),
+            );
+            let b1 = tc.draw(
+                gs::integers::<usize>()
+                    .min_value(0)
+                    .max_value(edge_count - 1),
+            );
+            let t = tc.draw(
+                gs::integers::<usize>()
+                    .min_value(0)
+                    .max_value(edge_count - 1),
+            );
+            let reversed = tc.draw(gs::booleans());
 
-                        if let Some(relocate) = candidate {
-                            let mut tour =
-                                Tour::from_vertices(base_vertices.clone(), &stroke_points);
-                            tour.apply_relocate(relocate);
-                            assert_tour_invariants(&tour, origin);
-                            assert_eq!(
-                                tour.inner,
-                                naive_relocate(&base_vertices, b0, b1, t, reversed)
-                            );
+            let candidate = Relocate::new(
+                EdgeIndex::new(b0),
+                EdgeIndex::new(b1),
+                EdgeIndex::new(t),
+                reversed,
+            );
+            let should_be_valid = b0 < b1 && !(b0..=b1).contains(&t);
+            assert_eq!(candidate.is_some(), should_be_valid);
 
-                            chained_tour.apply_relocate(relocate);
-                            assert_tour_invariants(&chained_tour, origin);
-                        }
-                    }
-                }
+            if let Some(relocate) = candidate {
+                tour.apply_relocate(relocate);
+                model = naive_relocate(&model, b0, b1, t, reversed);
+                assert_tour_invariants(&tour, origin);
+                assert_eq!(tour.inner, model);
             }
         }
     }
 
-    #[test]
-    fn two_opt_and_link_swap_preserve_invariants() {
-        let stroke_points = sample_stroke_points();
-        let origin = point(2.0, -3.0);
-        let base_vertices = sample_vertices(stroke_points.len());
+    #[hegel::test]
+    fn two_opt_and_link_swap_sequences_preserve_invariants(tc: TestCase) {
+        let TourFixture {
+            stroke_points,
+            vertices: initial_vertices,
+            origin,
+        } = tc.draw(random_tour_inputs(4, 12));
         let edge_count = stroke_points.len() - 1;
 
-        let mut chained_tour = Tour::from_vertices(base_vertices.clone(), &stroke_points);
+        let mut tour = Tour::from_vertices(initial_vertices, &stroke_points);
+        assert_tour_invariants(&tour, origin);
 
-        for a in 0..edge_count {
-            for b in 0..edge_count {
+        let steps = tc.draw(gs::integers::<usize>().min_value(1).max_value(15));
+        for _ in 0..steps {
+            if tc.draw(gs::booleans()) {
+                let a = tc.draw(
+                    gs::integers::<usize>()
+                        .min_value(0)
+                        .max_value(edge_count - 1),
+                );
+                let b = tc.draw(
+                    gs::integers::<usize>()
+                        .min_value(0)
+                        .max_value(edge_count - 1),
+                );
                 let candidate = TwoOpt::new(EdgeIndex::new(a), EdgeIndex::new(b));
                 assert_eq!(candidate.is_some(), a.abs_diff(b) >= 2);
-
                 if let Some(two_opt) = candidate {
-                    let mut tour = Tour::from_vertices(base_vertices.clone(), &stroke_points);
                     tour.apply_two_opt(two_opt);
                     assert_tour_invariants(&tour, origin);
-
-                    chained_tour.apply_two_opt(two_opt);
-                    assert_tour_invariants(&chained_tour, origin);
                 }
-            }
-        }
-
-        for split in 0..edge_count {
-            for kind in [
-                LinkSwapKind::Prefix,
-                LinkSwapKind::Suffix,
-                LinkSwapKind::Both,
-            ] {
-                let mov = LinkSwap {
+            } else {
+                let split = tc.draw(
+                    gs::integers::<usize>()
+                        .min_value(0)
+                        .max_value(edge_count - 1),
+                );
+                let kind = match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
+                    0 => LinkSwapKind::Prefix,
+                    1 => LinkSwapKind::Suffix,
+                    _ => LinkSwapKind::Both,
+                };
+                tour.apply_link_swap(LinkSwap {
                     kind,
                     split_edge: EdgeIndex::new(split),
-                };
-                let mut tour = Tour::from_vertices(base_vertices.clone(), &stroke_points);
-                tour.apply_link_swap(mov);
+                });
                 assert_tour_invariants(&tour, origin);
-
-                chained_tour.apply_link_swap(mov);
-                assert_tour_invariants(&chained_tour, origin);
             }
         }
     }

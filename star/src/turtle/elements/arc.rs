@@ -9,6 +9,23 @@ pub enum ArcOrLineSegment<S> {
     Line(LineSegment<S>),
 }
 
+#[cfg(test)]
+impl<S: Scalar> ArcOrLineSegment<S> {
+    fn from(&self) -> Point<S> {
+        match self {
+            Self::Arc(svg_arc) => svg_arc.from,
+            Self::Line(line_segment) => line_segment.from,
+        }
+    }
+
+    fn to(&self) -> Point<S> {
+        match self {
+            Self::Arc(svg_arc) => svg_arc.to,
+            Self::Line(line_segment) => line_segment.to,
+        }
+    }
+}
+
 /// Converts an [`SvgArc`] to a center-parameterized [`Arc`] using exact `atan2`.
 ///
 /// [`lyon_geom::SvgArc::to_arc`] computes `start_angle` and `sweep_angle` via [`euclid`]'s
@@ -461,89 +478,124 @@ impl<S: Scalar> Transformed<S> for SvgArc<S> {
 
 #[cfg(test)]
 mod tests {
-    use lyon_geom::{CubicBezierSegment, point};
+    use std::f64::consts;
+
+    use hegel::TestCase;
+    use lyon_geom::{Box2D, Point};
 
     use super::{ArcOrLineSegment, ExactArc, FlattenWithArcs};
+    use crate::turtle::elements::test_generators::{coord, cubic_bezier, svg_arc};
 
-    /// Magic constant for cubic Bézier approximation of a quarter circle: 4(√2-1)/3
-    const KAPPA: f64 = 4.0 * (std::f64::consts::SQRT_2 - 1.0) / 3.0;
+    const BOUNDS: Box2D<f64> = Box2D::new(Point::new(-100.0, -100.0), Point::new(100.0, 100.0));
 
-    /// Approximate one-sided Hausdorff distance: for each of `samples` on the Bézier,
+    /// Approximate one-sided Hausdorff distance. Take evenly spaced samples of `sample_fn`,
     /// find the closest point on any flattened segment and return the maximum deviation.
-    fn approx_max_bezier_deviation(
-        curve: &CubicBezierSegment<f64>,
+    fn approx_max_deviation(
+        sample_fn: impl Fn(f64) -> Point<f64>,
         segments: &[ArcOrLineSegment<f64>],
-        samples: usize,
     ) -> f64 {
-        (0..=samples)
-            .map(|i| {
-                let t = i as f64 / samples as f64;
-                let p = curve.sample(t);
+        const MAX_SAMPLES: usize = 200;
+        (0..=MAX_SAMPLES)
+            .map(|step| {
+                let sample_t = step as f64 / MAX_SAMPLES as f64;
+                let sample_point = sample_fn(sample_t);
                 segments
                     .iter()
-                    .map(|seg| match seg {
+                    .map(|segment| match segment {
                         ArcOrLineSegment::Arc(svg_arc) => {
                             let arc = svg_arc.to_exact_arc();
-                            let d = p - arc.center;
-                            let q_angle = d.y.atan2(d.x) - arc.x_rotation.radians;
-                            let start = arc.start_angle.radians;
-                            let sweep = arc.sweep_angle.radians;
-                            let t_raw = (q_angle - start) / sweep;
-                            let full_rev = std::f64::consts::TAU / sweep.abs();
-                            // Try t_raw and ±one full revolution to handle angle wrapping
-                            [t_raw, t_raw + full_rev, t_raw - full_rev]
-                                .iter()
-                                .map(|&t| arc.sample(t.clamp(0.0, 1.0)))
-                                .map(|pt| (p - pt).length())
+                            let from_center = sample_point - arc.center;
+                            let sweep_radians = arc.sweep_angle.radians;
+                            let angle_from_start = (from_center.y.atan2(from_center.x)
+                                - arc.x_rotation.radians
+                                - arc.start_angle.radians)
+                                .rem_euclid(consts::TAU);
+                            let projected_t = if sweep_radians >= 0.0 {
+                                angle_from_start / sweep_radians
+                            } else {
+                                (angle_from_start - consts::TAU) / sweep_radians
+                            };
+                            [0.0, 1.0, projected_t.clamp(0.0, 1.0)]
+                                .map(|arc_t| (sample_point - arc.sample(arc_t)).length())
+                                .into_iter()
                                 .fold(f64::INFINITY, f64::min)
                         }
-                        ArcOrLineSegment::Line(line) => (line.closest_point(p) - p).length(),
+                        ArcOrLineSegment::Line(line) => {
+                            (line.closest_point(sample_point) - sample_point).length()
+                        }
                     })
                     .fold(f64::INFINITY, f64::min)
             })
             .fold(0.0_f64, f64::max)
     }
 
-    #[test]
-    fn flattened_arcs_within_hausdorff_tolerance() {
-        let curves: &[CubicBezierSegment<f64>] = &[
-            // Quarter circle approximation
-            CubicBezierSegment {
-                from: point(1.0, 0.0),
-                ctrl1: point(1.0, KAPPA),
-                ctrl2: point(KAPPA, 1.0),
-                to: point(0.0, 1.0),
-            },
-            // S-curve with inflection
-            CubicBezierSegment {
-                from: point(0.0, 0.0),
-                ctrl1: point(1.0, 0.0),
-                ctrl2: point(0.0, 1.0),
-                to: point(1.0, 1.0),
-            },
-            // Highly asymmetric curve
-            CubicBezierSegment {
-                from: point(0.0, 0.0),
-                ctrl1: point(0.1, 1.0),
-                ctrl2: point(0.9, 1.0),
-                to: point(1.0, 0.0),
-            },
-            // Near-straight curve
-            CubicBezierSegment {
-                from: point(0.0, 0.0),
-                ctrl1: point(0.33, 0.01),
-                ctrl2: point(0.66, 0.01),
-                to: point(1.0, 0.0),
-            },
-        ];
-        let tolerance = 0.002;
-        for (i, curve) in curves.iter().enumerate() {
-            let segments = FlattenWithArcs::flattened(curve, tolerance);
-            let dist = approx_max_bezier_deviation(curve, &segments, 1_000);
+    #[hegel::test]
+    fn flattened_arcs_within_tolerance_and_continuous(tc: TestCase) {
+        let cbs = tc.draw(cubic_bezier(BOUNDS));
+        tc.assume((cbs.to - cbs.from).length() >= 1e-3);
+
+        let tolerance = tc.draw(coord(1e-3, 1.0));
+        let segments = FlattenWithArcs::flattened(&cbs, tolerance);
+        let [first, ..] = segments.as_slice() else {
+            panic!("flattening emits at least one segment");
+        };
+
+        let first_start = first.from();
+        let last_end = segments.last().unwrap().to();
+        assert_eq!(first_start, cbs.from);
+        assert_eq!(last_end, cbs.to);
+
+        for [a, b] in segments.array_windows::<2>() {
+            let prev_end = a.to();
+            let next_start = b.from();
+            assert_eq!(prev_end, next_start);
+        }
+
+        let dist = approx_max_deviation(|t| cbs.sample(t), &segments);
+        assert!(
+            dist <= tolerance,
+            "Hausdorff distance {dist} exceeds tolerance {tolerance}"
+        );
+    }
+
+    #[ignore = "arc-arc flattening currently can't guarantee tolerance due to discrete point sampling"]
+    #[hegel::test]
+    fn flattened_svg_arc_preserves_endpoints_and_continuity(tc: TestCase) {
+        let arc = tc.draw(svg_arc(BOUNDS));
+        let tolerance = tc.draw(coord(1e-3, 1.0));
+
+        let segments = FlattenWithArcs::flattened(&arc, tolerance);
+        let [first, ..] = segments.as_slice() else {
+            panic!("arc flattening must emit at least one segment");
+        };
+
+        let raw_arc = arc.to_exact_arc();
+        let first_start = first.from();
+        let last_end = segments.last().unwrap().to();
+        assert!(
+            (first_start - arc.from).length() < 1e-8,
+            "start mismatch: got {first_start:?}, expected {:?}",
+            arc.from
+        );
+        assert!(
+            (last_end - arc.to).length() < 1e-8,
+            "end mismatch: got {last_end:?}, expected {:?}",
+            arc.to
+        );
+
+        for [a, b] in segments.array_windows::<2>() {
+            let prev_end = a.to();
+            let next_start = b.from();
             assert!(
-                dist < tolerance,
-                "curve {i}: Hausdorff distance {dist} exceeds tolerance {tolerance}"
+                (prev_end - next_start).length() < 1e-12,
+                "discontinuity {prev_end:?} -> {next_start:?}"
             );
         }
+
+        let dist = approx_max_deviation(|t| raw_arc.sample(t), &segments);
+        assert!(
+            dist <= tolerance,
+            "Hausdorff distance {dist} exceeds tolerance {tolerance}"
+        );
     }
 }

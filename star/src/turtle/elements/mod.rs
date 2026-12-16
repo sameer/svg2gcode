@@ -30,6 +30,9 @@ pub(crate) mod fill;
 #[cfg(feature = "image")]
 pub(crate) mod image_ops;
 
+#[cfg(test)]
+pub(crate) mod test_generators;
+
 /// Defines the algorithm used to calculate how a shape is filled.
 ///
 /// <https://www.w3.org/TR/SVG/painting.html#FillRuleProperty>
