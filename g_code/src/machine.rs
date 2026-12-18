@@ -35,6 +35,12 @@ pub struct Machine<'input> {
     empty_snippet: Snippet<'input>,
 }
 
+impl Default for Machine<'_> {
+    fn default() -> Self {
+        Self::new(SupportedFunctionality::default(), None, None, None, None)
+    }
+}
+
 impl<'input> Machine<'input> {
     pub fn new(
         supported_functionality: SupportedFunctionality,
