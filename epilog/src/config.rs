@@ -183,9 +183,7 @@ mod tests {
                 selector_filter: tc.draw(gs::booleans()).then(|| ".r".to_string()),
                 power: tc.draw(gs::integers::<u8>().min_value(0).max_value(100)),
                 speed: tc.draw(gs::integers::<u8>().min_value(0).max_value(100)),
-                air_assist: tc
-                    .draw(gs::booleans())
-                    .then(|| tc.draw(gs::booleans())),
+                air_assist: tc.draw(gs::booleans()).then(|| tc.draw(gs::booleans())),
             })
             .collect();
         let n_vectors = tc.draw(gs::integers::<usize>().min_value(0).max_value(4));
@@ -195,9 +193,7 @@ mod tests {
                 power: tc.draw(gs::integers::<u8>().min_value(0).max_value(100)),
                 speed: tc.draw(gs::integers::<u8>().min_value(0).max_value(100)),
                 frequency: tc.draw(gs::integers::<u16>().min_value(10).max_value(5000)),
-                air_assist: tc
-                    .draw(gs::booleans())
-                    .then(|| tc.draw(gs::booleans())),
+                air_assist: tc.draw(gs::booleans()).then(|| tc.draw(gs::booleans())),
             })
             .collect();
 
@@ -207,13 +203,9 @@ mod tests {
             dpi,
             rasters,
             raster_bottom_up: tc.draw(gs::booleans()),
-            raster_air_assist: tc
-                .draw(gs::booleans())
-                .then(|| tc.draw(gs::booleans())),
+            raster_air_assist: tc.draw(gs::booleans()).then(|| tc.draw(gs::booleans())),
             vectors,
-            vector_air_assist: tc
-                .draw(gs::booleans())
-                .then(|| tc.draw(gs::booleans())),
+            vector_air_assist: tc.draw(gs::booleans()).then(|| tc.draw(gs::booleans())),
             ..Default::default()
         };
 

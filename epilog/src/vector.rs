@@ -76,16 +76,12 @@ impl Turtle for VectorSnippetTurtle {
                     self.stroke_cmds.push(FlattenedVectorCommand::LineTo(x, y));
                 }
                 DrawCommand::Arc(svg_arc) => {
-                    self.stroke_cmds.extend(
-                        svg_arc
-                            .to_arc()
-                            .flattened(self.tolerance)
-                            .map(|to| {
-                                let x = mm_to_dots(to.x, dpi) as i32;
-                                let y = mm_to_dots(to.y, dpi) as i32;
-                                FlattenedVectorCommand::LineTo(x, y)
-                            }),
-                    );
+                    self.stroke_cmds
+                        .extend(svg_arc.to_arc().flattened(self.tolerance).map(|to| {
+                            let x = mm_to_dots(to.x, dpi) as i32;
+                            let y = mm_to_dots(to.y, dpi) as i32;
+                            FlattenedVectorCommand::LineTo(x, y)
+                        }));
                 }
                 DrawCommand::CubicBezier(cbs) => {
                     self.stroke_cmds

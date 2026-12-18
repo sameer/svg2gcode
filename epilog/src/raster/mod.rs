@@ -6,8 +6,8 @@ mod resizer;
 use std::collections::BTreeMap;
 
 pub use group::{RasterElement, RasterGroup, group_raster_elements};
-use resizer::RowResizer;
 use lyon_geom::Box2D;
+use resizer::RowResizer;
 use svg2star::turtle::{
     Turtle,
     elements::{RasterImage, Shape, Stroke},

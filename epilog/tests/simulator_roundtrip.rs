@@ -22,9 +22,8 @@ fn driver_vector_roundtrip(tc: TestCase) {
     let speed = tc.draw(gs::integers::<u8>().min_value(0).max_value(100));
     let freq = tc.draw(gs::integers::<u16>().min_value(10).max_value(5000));
     let air_assist = draw_tristate(&tc);
-    let title_bytes = tc.draw(
-        gs::vecs(gs::integers::<u8>().min_value(0x00).max_value(0x7e)).max_size(32),
-    );
+    let title_bytes =
+        tc.draw(gs::vecs(gs::integers::<u8>().min_value(0x00).max_value(0x7e)).max_size(32));
     let title: String = title_bytes.into_iter().map(char::from).collect();
     let expected_title: String = title.chars().filter(|c| !c.is_control()).collect();
 
@@ -102,7 +101,11 @@ fn driver_raster_roundtrip(tc: TestCase) {
         let row = if is_blank {
             vec![0u8; row_len]
         } else {
-            tc.draw(gs::vecs(gs::integers::<u8>()).min_size(row_len).max_size(row_len))
+            tc.draw(
+                gs::vecs(gs::integers::<u8>())
+                    .min_size(row_len)
+                    .max_size(row_len),
+            )
         };
         rows.push(row);
     }
@@ -148,7 +151,12 @@ fn driver_raster_roundtrip(tc: TestCase) {
             } else if is_3d {
                 trimmed.iter().copied().rev().collect()
             } else {
-                trimmed.iter().copied().map(u8::reverse_bits).rev().collect()
+                trimmed
+                    .iter()
+                    .copied()
+                    .map(u8::reverse_bits)
+                    .rev()
+                    .collect()
             };
             expected_rows.push((x_expected, y_u32, !ltr, data_expected));
             ltr = !ltr;
@@ -567,9 +575,7 @@ fn driver_state_machine(tc: TestCase) {
                 let speed = tc.draw(gs::integers::<u8>().min_value(0).max_value(100));
                 let freq = tc.draw(gs::integers::<u16>().min_value(10).max_value(5000));
                 let air = draw_tristate(&tc);
-                driver
-                    .set_vector_settings(power, speed, freq, air)
-                    .unwrap();
+                driver.set_vector_settings(power, speed, freq, air).unwrap();
                 active_vec_settings = Some((power, speed, freq, air));
             }
             1 => {
@@ -627,8 +633,11 @@ fn driver_state_machine(tc: TestCase) {
                 let mut block_rows = Vec::new();
                 let mut ltr = true;
                 for y in 0..n_rows {
-                    let row =
-                        tc.draw(gs::vecs(gs::integers::<u8>()).min_size(row_len).max_size(row_len));
+                    let row = tc.draw(
+                        gs::vecs(gs::integers::<u8>())
+                            .min_size(row_len)
+                            .max_size(row_len),
+                    );
                     if is_3d {
                         driver.write_raster_line_3d(x_base, y as u32, &row).unwrap();
                     } else {
@@ -649,7 +658,12 @@ fn driver_state_machine(tc: TestCase) {
                         } else if is_3d {
                             trimmed.iter().copied().rev().collect()
                         } else {
-                            trimmed.iter().copied().map(u8::reverse_bits).rev().collect()
+                            trimmed
+                                .iter()
+                                .copied()
+                                .map(u8::reverse_bits)
+                                .rev()
+                                .collect()
                         };
                         block_rows.push((x_exp, y as u32, !ltr, data_exp));
                         ltr = !ltr;
@@ -855,10 +869,18 @@ fn svg_pipeline_black_box_implications(tc: TestCase) {
 
     // Implication 1 (Selector isolation): absent matching elements => zero rows / lines.
     if !include_fill && !include_image {
-        assert!(!events.iter().any(|e| matches!(e, LaserEvent::RasterRow { .. })));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, LaserEvent::RasterRow { .. }))
+        );
     }
     if !include_v1 && !include_v2_curve {
-        assert!(!events.iter().any(|e| matches!(e, LaserEvent::LineTo { .. })));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, LaserEvent::LineTo { .. }))
+        );
     }
 
     // Implication 2 (in-viewport <image> implies Greyscale3D raster mode).

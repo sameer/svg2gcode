@@ -333,8 +333,11 @@ mod tests {
                 tc.event("binary_raster");
             }
             for y in 0..n_rows {
-                let row =
-                    tc.draw(gs::vecs(gs::integers::<u8>()).min_size(row_len).max_size(row_len));
+                let row = tc.draw(
+                    gs::vecs(gs::integers::<u8>())
+                        .min_size(row_len)
+                        .max_size(row_len),
+                );
                 if is_3d {
                     expected_raster_dots += row.iter().filter(|&&b| b > 0).count();
                     driver.write_raster_line_3d(0, y as u32, &row).unwrap();

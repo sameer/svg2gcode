@@ -203,13 +203,7 @@ fn enter_svg<'a, 'input, T: Turtle>(
         ));
     }
 
-    push_viewport_bounds_and_clip(
-        visitor,
-        node,
-        view_box,
-        viewport_size,
-        flattened_transform,
-    );
+    push_viewport_bounds_and_clip(visitor, node, view_box, viewport_size, flattened_transform);
 }
 
 fn exit_viewport<'a, 'input, T: Turtle>(
@@ -274,13 +268,7 @@ fn enter_symbol<'a, 'input, T: Turtle>(
         // Does not need Y-axis translation unlike <svg>, already in g-code coords space.
     }
     if view_box.is_some() {
-        push_viewport_bounds_and_clip(
-            visitor,
-            node,
-            view_box,
-            viewport_size,
-            flattened_transform,
-        );
+        push_viewport_bounds_and_clip(visitor, node, view_box, viewport_size, flattened_transform);
     }
 }
 
