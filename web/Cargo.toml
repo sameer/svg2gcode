@@ -14,8 +14,8 @@ workspace = true
 [dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
 wasm-bindgen = "0.2"
-svg2gcode = { path = "../g_code", version = "0.4.0", features = ["serde"] }
-svg2star = { path = "../star", version = "0.4.0", features = ["serde"] }
+svg2gcode = { path = "../g_code", version = "0.5.0", features = ["serde"] }
+svg2star = { path = "../star", version = "0.5.0", features = ["serde"] }
 roxmltree.workspace = true
 g-code.workspace = true
 codespan-reporting.workspace = true
