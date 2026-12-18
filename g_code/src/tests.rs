@@ -326,3 +326,185 @@ fn issue_105_optimize_path_order_does_not_shrink_output() {
     optimized_values.sort_by(f64::total_cmp);
     assert_eq!(normal_values, optimized_values);
 }
+
+mod hegel_tests {
+    use hegel::{TestCase, generators as gs};
+    use lyon_geom::{
+        ArcFlags, CubicBezierSegment, LineSegment, Point, QuadraticBezierSegment, SvgArc, point,
+        vector,
+    };
+    use rust_decimal::Decimal;
+    use svg2star::turtle::{
+        Turtle,
+        elements::{DrawCommand, Stroke},
+    };
+
+    use super::*;
+
+    fn draw_point(tc: &TestCase, near: Option<Point<f64>>, tol: f64) -> Point<f64> {
+        if let Some(p) = near
+            && tc.draw(gs::booleans())
+        {
+            let dx =
+                f64::from(tc.draw(gs::integers::<i32>().min_value(-4).max_value(4))) * (tol * 0.1);
+            let dy =
+                f64::from(tc.draw(gs::integers::<i32>().min_value(-4).max_value(4))) * (tol * 0.1);
+            return point(p.x + dx, p.y + dy);
+        }
+        let x = f64::from(tc.draw(gs::integers::<i32>().min_value(0).max_value(500))) * 0.1;
+        let y = f64::from(tc.draw(gs::integers::<i32>().min_value(0).max_value(500))) * 0.1;
+        point(x, y)
+    }
+
+    fn draw_stroke(tc: &TestCase, near: Option<Point<f64>>, tol: f64) -> (Stroke, Point<f64>) {
+        let start = draw_point(tc, near, tol);
+        let mut cur = start;
+        let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+        let mut cmds = Vec::with_capacity(n);
+        for _ in 0..n {
+            let to = draw_point(tc, Some(cur), tol);
+            let cmd = match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+                0 => DrawCommand::LineTo(LineSegment { from: cur, to }),
+                1 => DrawCommand::QuadraticBezier(QuadraticBezierSegment {
+                    from: cur,
+                    ctrl: draw_point(tc, Some(cur), tol),
+                    to,
+                }),
+                2 => DrawCommand::CubicBezier(CubicBezierSegment {
+                    from: cur,
+                    ctrl1: draw_point(tc, Some(cur), tol),
+                    ctrl2: draw_point(tc, Some(to), tol),
+                    to,
+                }),
+                _ => {
+                    let arc = SvgArc {
+                        from: cur,
+                        to,
+                        radii: vector(
+                            f64::from(tc.draw(gs::integers::<u16>().min_value(1).max_value(200)))
+                                * 0.05,
+                            f64::from(tc.draw(gs::integers::<u16>().min_value(1).max_value(200)))
+                                * 0.05,
+                        ),
+                        x_rotation: lyon_geom::Angle::zero(),
+                        flags: ArcFlags {
+                            large_arc: tc.draw(gs::booleans()),
+                            sweep: tc.draw(gs::booleans()),
+                        },
+                    };
+                    if arc.is_straight_line() {
+                        DrawCommand::LineTo(LineSegment { from: cur, to })
+                    } else {
+                        DrawCommand::Arc(arc)
+                    }
+                }
+            };
+            cmds.push(cmd);
+            cur = to;
+        }
+        (Stroke::new(start, cmds, None), cur)
+    }
+
+    fn run_turtle(
+        strokes: Vec<Stroke>,
+        tolerance: f64,
+        circular_interpolation: bool,
+        tool_on: Option<&str>,
+        tool_off: Option<&str>,
+    ) -> String {
+        let machine = Machine::new(
+            SupportedFunctionality {
+                circular_interpolation,
+            },
+            tool_on.map(|s| ::g_code::parse::snippet_parser(s).unwrap()),
+            tool_off.map(|s| ::g_code::parse::snippet_parser(s).unwrap()),
+            None,
+            None,
+        );
+        let mut turtle = GCodeTurtle::new(
+            machine,
+            Decimal::from_f64(tolerance).unwrap().normalize(),
+            Decimal::from(300),
+        );
+        turtle.begin();
+        for stroke in strokes {
+            turtle.stroke(stroke);
+        }
+        turtle.end();
+        let mut out = String::new();
+        ::g_code::emit::format_gcode_fmt(&turtle.program, FormatOptions::default(), &mut out)
+            .unwrap();
+        out
+    }
+
+    /// Any sequence of strokes with arbitrary curves, arcs, and tolerances must never
+    /// emit consecutive `G0`/`G1`/`G2`/`G3` moves to the same rounded `(X, Y)` or a `G2`/`G3` with `R0`.
+    #[hegel::test]
+    fn no_consecutive_duplicate_xy_moves(tc: TestCase) {
+        let tolerance = tc.draw(gs::sampled_from(vec![0.1, 0.01, 0.002, 0.0005]));
+        let circular_interpolation = tc.draw(gs::booleans());
+        let n_strokes = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+
+        let mut strokes = Vec::with_capacity(n_strokes);
+        let mut last = None;
+        for _ in 0..n_strokes {
+            let (stroke, end) = draw_stroke(&tc, last, tolerance);
+            strokes.push(stroke);
+            last = Some(end);
+        }
+
+        let gcode = run_turtle(strokes, tolerance, circular_interpolation, None, None);
+
+        let mut prev_xy = None;
+        for line in gcode.lines() {
+            let mut words = line.split_whitespace();
+            let Some(cmd @ ("G0" | "G1" | "G2" | "G3")) = words.next() else {
+                continue;
+            };
+            let rest: Vec<_> = words.collect();
+            let x = rest.iter().find_map(|w| w.strip_prefix('X'));
+            let y = rest.iter().find_map(|w| w.strip_prefix('Y'));
+            if let (Some(x), Some(y)) = (x, y) {
+                assert_ne!(prev_xy, Some((x, y)), "duplicate XY move:\n{gcode}");
+                prev_xy = Some((x, y));
+            }
+            if matches!(cmd, "G2" | "G3") {
+                let r: f64 = rest
+                    .iter()
+                    .find_map(|w| w.strip_prefix('R'))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!(r > 0.0, "zero-radius arc:\n{gcode}");
+            }
+        }
+    }
+
+    /// When `tool_off` is non-empty, we don't assume it left XY unchanged: every `tool_on`
+    /// must still be immediately preceded by a `G0 X.. Y..` rapid move.
+    #[hegel::test]
+    fn non_empty_tool_off_preserves_rapid_move_before_tool_on(tc: TestCase) {
+        let tolerance = tc.draw(gs::sampled_from(vec![0.1, 0.01, 0.002]));
+        let (s1, end) = draw_stroke(&tc, None, tolerance);
+        let (s2, _) = draw_stroke(&tc, Some(end), tolerance);
+
+        let gcode = run_turtle(
+            vec![s1, s2],
+            tolerance,
+            tc.draw(gs::booleans()),
+            Some("M3"),
+            Some("M5"),
+        );
+
+        let lines: Vec<_> = gcode.lines().collect();
+        for (i, &line) in lines.iter().enumerate() {
+            if line == "M3" {
+                let prev = lines.get(i.saturating_sub(1)).copied().unwrap_or("");
+                assert!(
+                    prev.starts_with("G0 X"),
+                    "expected G0 XY before M3 at line {i}:\n{gcode}"
+                );
+            }
+        }
+    }
+}

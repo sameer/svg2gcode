@@ -29,16 +29,15 @@ pub fn svg_to_gcode<'a, 'input: 'a>(
     options: ConversionOptions,
     machine: Machine<'input>,
 ) -> Vec<Token<'input>> {
-    let gcode_turtle = self::turtle::GCodeTurtle {
+    let gcode_turtle = self::turtle::GCodeTurtle::new(
         machine,
-        tolerance: Decimal::from_f64(config.tolerance)
+        Decimal::from_f64(config.tolerance)
             .unwrap_or_default()
             .normalize(),
-        feedrate: Decimal::from_f64(config.feedrate)
+        Decimal::from_f64(config.feedrate)
             .unwrap_or_default()
             .normalize(),
-        program: vec![],
-    };
+    );
     svg_to_turtle(
         doc,
         &config.inner,
