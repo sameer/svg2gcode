@@ -1,7 +1,7 @@
 [package]
 name = "svg2epilog"
 version = "0.1.0"
-description = "Epilog laser cutter backend for svg2star"
+description = "Convert SVG file to Epilog mini laser cutter job files"
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true
