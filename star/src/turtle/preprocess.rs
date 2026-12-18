@@ -1,22 +1,21 @@
-use lyon_geom::Box2D;
-
 use super::{Turtle, elements::Shape};
+use crate::geom::primitives::Box2D;
 
 /// Generates a tight bounding box for all draw operations, used to apply [`crate::lower::ConversionConfig::origin`]
 /// and SVG features like `clipPathUnits="objectBoundingBox"`.
 #[derive(Debug, Default)]
 pub struct PreprocessTurtle {
-    bounding_box: Option<Box2D<f64>>,
+    bounding_box: Option<Box2D>,
 }
 
 impl PreprocessTurtle {
-    pub fn into_inner(self) -> Option<Box2D<f64>> {
+    pub fn into_inner(self) -> Option<Box2D> {
         self.bounding_box
     }
 
-    fn expand(&mut self, bbox: Box2D<f64>) {
+    fn expand(&mut self, bbox: Box2D) {
         self.bounding_box = Some(match self.bounding_box {
-            Some(existing) => Box2D::from_points([existing.min, existing.max, bbox.min, bbox.max]),
+            Some(existing) => existing.union(&bbox),
             None => bbox,
         });
     }

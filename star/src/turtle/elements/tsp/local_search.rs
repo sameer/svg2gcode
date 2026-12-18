@@ -1,7 +1,6 @@
 use std::num::NonZeroUsize;
 
 use log::debug;
-use lyon_geom::Point;
 use rand::RngExt;
 
 use super::{
@@ -10,6 +9,7 @@ use super::{
     stroke_types::StrokeKNearestNeighbors,
     tour::Tour,
 };
+use crate::geom::primitives::Point;
 
 struct DontLook(IndexedVec<StrokeIndex, bool>);
 
@@ -210,7 +210,7 @@ impl Tour<'_> {
         true
     }
 
-    fn find_best_link_swap(&self, origin: Point<f64>) -> Option<LinkSwap> {
+    fn find_best_link_swap(&self, origin: Point) -> Option<LinkSwap> {
         let tour_start = self.start_point(TourIndex::MIN);
         let tour_end = self.end_point(self.last());
         let initial_origin_travel = (origin - tour_start).length();
@@ -257,7 +257,7 @@ impl Tour<'_> {
             .map(|(_, mov)| mov)
     }
 
-    fn try_link_swap(&mut self, origin: Point<f64>, dlb: &mut DontLook) -> bool {
+    fn try_link_swap(&mut self, origin: Point, dlb: &mut DontLook) -> bool {
         let Some(link_swap) = self.find_best_link_swap(origin) else {
             return false;
         };
@@ -285,7 +285,7 @@ impl Tour<'_> {
     pub fn local_improvement(
         &mut self,
         neighbors: &IndexedVec<StrokeIndex, StrokeKNearestNeighbors>,
-        origin: Point<f64>,
+        origin: Point,
     ) -> bool {
         let tour_len = self.len();
         if tour_len < 4 {

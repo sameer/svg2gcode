@@ -3,9 +3,11 @@
 use std::fmt::Write as _;
 
 use hegel::{TestCase, generators as gs};
-use lyon_geom::{Box2D, Point, point};
 
-use crate::turtle::elements::test_generators::{coord, point_in, rect_in};
+use crate::{
+    geom::primitives::{Box2D, Point, point},
+    turtle::elements::test_generators::{coord, point_in, rect_in},
+};
 
 pub const TAGS: &[&str] = &["g", "path", "rect", "circle", "line"];
 pub const CLASSES: &[&str] = &["a", "b", "cut", "draft"];
@@ -16,10 +18,10 @@ const CLIP_IDS: &[&str] = &["clip1", "clip2"];
 #[derive(Debug, Clone)]
 pub enum SvgNodeKind {
     Group(Vec<SvgNode>),
-    Rect(Box2D<f64>),
-    Circle { center: Point<f64>, r: f64 },
-    Line { from: Point<f64>, to: Point<f64> },
-    Path(Vec<Point<f64>>),
+    Rect(Box2D),
+    Circle { center: Point, r: f64 },
+    Line { from: Point, to: Point },
+    Path(Vec<Point>),
 }
 
 #[derive(Debug, Clone)]
@@ -117,7 +119,7 @@ impl SvgNode {
 pub struct SvgDoc {
     pub width: f64,
     pub height: f64,
-    pub clip_paths: Vec<(&'static str, Box2D<f64>)>,
+    pub clip_paths: Vec<(&'static str, Box2D)>,
     pub children: Vec<SvgNode>,
 }
 
@@ -172,7 +174,7 @@ fn optional_transform(tc: &TestCase) -> Option<String> {
 }
 
 #[hegel::composite]
-pub fn svg_node(tc: &TestCase, max_depth: u8, bounds: Box2D<f64>) -> SvgNode {
+pub fn svg_node(tc: &TestCase, max_depth: u8, bounds: Box2D) -> SvgNode {
     let max_kind = if max_depth > 0 { 4 } else { 3 };
     let kind = match tc.draw(gs::integers::<u8>().min_value(0).max_value(max_kind)) {
         0 => SvgNodeKind::Rect(tc.draw(rect_in(bounds, 1.0))),

@@ -1,11 +1,10 @@
 //! Image transformation and cropping utilities to normalize images before passing them to turtles.
 
-use euclid::default::Transform2D;
 use image::{DynamicImage, GenericImage, GenericImageView};
-use lyon_geom::{Box2D, point, vector};
 use svgtypes::AspectRatio;
 
 use super::RasterImage;
+use crate::geom::primitives::{Box2D, Transform, point, vector};
 
 /// Transforms (rotates, scales, resamples) the input image using the given transform and aspect ratio.
 /// Returns the transformed image and its bounding box in final coordinate space.
@@ -20,10 +19,10 @@ use super::RasterImage;
 /// The `Turtle` must handle any stretching/scaling as appropriate.
 pub fn transform_image(
     mut image: DynamicImage,
-    image_to_user: Transform2D<f64>,
-    user_to_final: &Transform2D<f64>,
+    image_to_user: Transform,
+    user_to_final: &Transform,
     preserve_aspect_ratio: AspectRatio,
-) -> (DynamicImage, Box2D<f64>) {
+) -> (DynamicImage, Box2D) {
     // TODO: should this be more coarse?
     const EPSILON: f64 = f64::EPSILON;
     const MAX_NON_AFFINE_SCALE: f64 = 2.;
@@ -130,8 +129,8 @@ pub fn transform_image(
 /// Crops the image bounds to the specified viewport bounds, returning None if the cropped area is empty.
 pub fn crop_image_to_bounds(
     mut image: DynamicImage,
-    img_bbox: Box2D<f64>,
-    bounds: Box2D<f64>,
+    img_bbox: Box2D,
+    bounds: Box2D,
 ) -> Option<RasterImage> {
     let cropped_bbox = img_bbox.intersection(&bounds)?;
     if cropped_bbox.is_empty() || img_bbox.is_empty() {

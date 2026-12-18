@@ -1,14 +1,16 @@
 use std::iter;
 
-use lyon_geom::Point;
-use rstar::{RTree, RTreeObject};
+use rstar::RTree;
 use smallvec::{SmallVec, smallvec};
 
-use super::{
-    FillRule,
-    intersect::{Intersections, PARAM_EPSILON},
+use super::FillRule;
+use crate::{
+    geom::{
+        intersect::{Intersections, PARAM_EPSILON},
+        primitives::Point,
+    },
+    turtle::elements::{DrawCommand, PointLocation, Shape, Stroke},
 };
-use crate::turtle::elements::{DrawCommand, PointLocation, Shape, Stroke};
 
 #[derive(Debug, Clone)]
 struct ActiveClip {
@@ -74,9 +76,14 @@ impl ClipStack {
         // Find all the intersections of `cmd` with the clip.
         // This creates ranges that may or may not be in a clip shape.
         let mut ts: SmallVec<[f64; 2]> = smallvec![0.0, 1.0];
+        let query_bbox = cmd.bounding_box().inflate(PARAM_EPSILON, PARAM_EPSILON);
+        let query_envelope = rstar::AABB::from_corners(
+            [query_bbox.min.x, query_bbox.min.y],
+            [query_bbox.max.x, query_bbox.max.y],
+        );
         for clip_cmd in active
             .boundary_tree
-            .locate_in_envelope_intersecting(cmd.envelope())
+            .locate_in_envelope_intersecting(query_envelope)
         {
             for (cmd_t, _boundary_t) in cmd.intersections(clip_cmd) {
                 ts.push(cmd_t);
@@ -88,7 +95,7 @@ impl ClipStack {
         // Draw ranges that are active within some clipping shape.
         // If the midpoint lands within `VERTEX_SNAP_EPSILON` of a clip edge (e.g. a near-tangent
         // turnaround), fall back to quarter-points of the unsplit interval.
-        let classify = |pt: Point<f64>| {
+        let classify = |pt: Point| {
             let mut on_boundary = false;
             for shape in &active.shapes {
                 match shape.contains_point(pt, FillRule::EvenOdd) {
@@ -122,7 +129,7 @@ fn group_commands_into_strokes(cmds: Vec<DrawCommand>) -> Vec<Stroke> {
     let mut strokes = Vec::new();
     let mut current_cmds = Vec::with_capacity(cmds.len());
     let mut current_start = None;
-    let mut prev_end: Option<Point<f64>> = None;
+    let mut prev_end: Option<Point> = None;
 
     for cmd in cmds {
         let cmd_start = cmd.start_point();
@@ -155,19 +162,24 @@ mod tests {
     use std::mem::discriminant;
 
     use hegel::TestCase;
-    use lyon_geom::{Box2D, LineSegment, Point, point};
 
     use super::*;
-    use crate::turtle::elements::test_generators::{coord, draw_command, rect_in, rect_stroke};
+    use crate::{
+        geom::{
+            curves::LineSegment,
+            primitives::{Box2D, Point, point},
+        },
+        turtle::elements::test_generators::{coord, draw_command, rect_in, rect_stroke},
+    };
 
-    fn make_rect_shape(rect: Box2D<f64>) -> Shape {
+    fn make_rect_shape(rect: Box2D) -> Shape {
         Shape {
             outer: rect_stroke(rect),
             holes: vec![],
         }
     }
 
-    fn min_dist_to_command(target: Point<f64>, command: &DrawCommand) -> f64 {
+    fn min_dist_to_command(target: Point, command: &DrawCommand) -> f64 {
         const SAMPLES: usize = 512;
         let dists: [f64; SAMPLES + 1] = std::array::from_fn(|i| {
             (command.sample(i as f64 / SAMPLES as f64) - target).square_length()
@@ -206,7 +218,7 @@ mod tests {
         best_sq.sqrt()
     }
 
-    fn min_dist_to_strokes(target: Point<f64>, strokes: &[Stroke]) -> f64 {
+    fn min_dist_to_strokes(target: Point, strokes: &[Stroke]) -> f64 {
         strokes
             .iter()
             .flat_map(|stroke| stroke.commands().iter())
@@ -214,28 +226,13 @@ mod tests {
             .fold(f64::INFINITY, f64::min)
     }
 
-    /// Returns false for Béziers whose `t^3` coefficient is non-zero and tiny,
-    /// which triggers Cardano cancellation in `lyon_geom::CubicBezierSegment::line_intersections_t`.
-    fn avoids_lyon_cardano_cancellation(cmd: &DrawCommand) -> bool {
-        let cubic = match *cmd {
-            DrawCommand::CubicBezier(c) => c,
-            DrawCommand::QuadraticBezier(q) => q.to_cubic(),
-            _ => return true,
-        };
-        let ax = (cubic.to.x - cubic.from.x) - 3.0 * (cubic.ctrl2.x - cubic.ctrl1.x);
-        let ay = (cubic.to.y - cubic.from.y) - 3.0 * (cubic.ctrl2.y - cubic.ctrl1.y);
-        (ax.abs() < 1e-12 || ax.abs() > 1e-3) && (ay.abs() < 1e-12 || ay.abs() > 1e-3)
-    }
-
     #[hegel::test]
     fn clip_preserves_variant_soundness_completeness_and_continuity(tc: TestCase) {
-        const CLIP_BOUNDS: Box2D<f64> =
-            Box2D::new(Point::new(-20.0, -20.0), Point::new(20.0, 20.0));
-        const CMD_BOUNDS: Box2D<f64> = Box2D::new(Point::new(-30.0, -30.0), Point::new(30.0, 30.0));
+        const CLIP_BOUNDS: Box2D = Box2D::new(Point::new(-20.0, -20.0), Point::new(20.0, 20.0));
+        const CMD_BOUNDS: Box2D = Box2D::new(Point::new(-30.0, -30.0), Point::new(30.0, 30.0));
 
         let clip_rect = tc.draw(rect_in(CLIP_BOUNDS, 2.0));
         let cmd = tc.draw(draw_command(CMD_BOUNDS));
-        tc.assume(avoids_lyon_cardano_cancellation(&cmd));
 
         let mut clip_stack = ClipStack::default();
         clip_stack.push_clip(vec![make_rect_shape(clip_rect)]);
@@ -295,10 +292,8 @@ mod tests {
 
     #[hegel::test]
     fn clip_outside_is_empty_and_disjoint_regions_split(tc: TestCase) {
-        const CLIP_BOUNDS: Box2D<f64> =
-            Box2D::new(Point::new(-10.0, -10.0), Point::new(10.0, 10.0));
-        const OUTSIDE_BOUNDS: Box2D<f64> =
-            Box2D::new(Point::new(15.0, 15.0), Point::new(30.0, 30.0));
+        const CLIP_BOUNDS: Box2D = Box2D::new(Point::new(-10.0, -10.0), Point::new(10.0, 10.0));
+        const OUTSIDE_BOUNDS: Box2D = Box2D::new(Point::new(15.0, 15.0), Point::new(30.0, 30.0));
 
         let clip_rect = tc.draw(rect_in(CLIP_BOUNDS, 2.0));
         let outside_cmd = tc.draw(draw_command(OUTSIDE_BOUNDS));
@@ -353,14 +348,12 @@ mod tests {
 
     #[hegel::test]
     fn clip_stack_nested_intersection_and_pop(tc: TestCase) {
-        const CLIP_BOUNDS: Box2D<f64> =
-            Box2D::new(Point::new(-20.0, -20.0), Point::new(20.0, 20.0));
-        const CMD_BOUNDS: Box2D<f64> = Box2D::new(Point::new(-25.0, -25.0), Point::new(25.0, 25.0));
+        const CLIP_BOUNDS: Box2D = Box2D::new(Point::new(-20.0, -20.0), Point::new(20.0, 20.0));
+        const CMD_BOUNDS: Box2D = Box2D::new(Point::new(-25.0, -25.0), Point::new(25.0, 25.0));
 
         let first_rect = tc.draw(rect_in(CLIP_BOUNDS, 2.0));
         let second_rect = tc.draw(rect_in(CLIP_BOUNDS, 2.0));
         let cmd = tc.draw(draw_command(CMD_BOUNDS));
-        tc.assume(avoids_lyon_cardano_cancellation(&cmd));
         let stroke = Stroke::new(cmd.start_point(), vec![cmd], None);
 
         let mut clip_stack = ClipStack::default();
