@@ -1,0 +1,27 @@
+[package]
+name = "svg2epilog"
+version = "0.1.0"
+description = "Epilog laser cutter backend for svg2star"
+authors.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+svg2star = { path = "../star", version = "0.4.1", features = ["image", "serde"] }
+lyon_geom.workspace = true
+roxmltree.workspace = true
+log.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+clap = { version = "4", features = ["derive"] }
+env_logger = "0.11"
+rstar = "0.14.0"
+base64 = "0.22"
+
+[dev-dependencies]
+hegeltest = "0.54.1"

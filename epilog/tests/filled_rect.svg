@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Test fixture: a filled rectangle (fill only, no stroke) and a stroked rectangle (stroke only). -->
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="50mm" height="50mm"
+     viewBox="0 0 188.976 188.976">
+
+  <!-- Filled rectangle: should produce PM0 / PD ... / PM2 / FP, no bare PD stroke -->
+  <rect x="10" y="10" width="60" height="60"
+        fill="red" stroke="none"/>
+
+  <!-- Stroked rectangle: should produce PU / PD ..., no PM/FP -->
+  <rect x="100" y="100" width="60" height="60"
+        fill="none" stroke="#000000"/>
+
+</svg>
