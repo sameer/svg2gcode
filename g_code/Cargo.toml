@@ -29,6 +29,7 @@ optional = true
 features = ["derive", "std"]
 
 [dev-dependencies]
+hegeltest = "0.54.1"
 serde_json.workspace = true
 pretty_assertions = "1.4.1"
 svgtypes.workspace = true

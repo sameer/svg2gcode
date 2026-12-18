@@ -17,9 +17,19 @@ pub struct GCodeTurtle<'input> {
     pub tolerance: Decimal,
     pub feedrate: Decimal,
     pub program: Vec<Token<'input>>,
+    last_position: Option<(Decimal, Decimal)>,
 }
 
 impl<'input> GCodeTurtle<'input> {
+    pub fn new(machine: Machine<'input>, tolerance: Decimal, feedrate: Decimal) -> Self {
+        Self {
+            machine,
+            tolerance,
+            feedrate,
+            program: vec![],
+            last_position: None,
+        }
+    }
     /// Rounds `val` to the number of decimal places in [`Self::tolerance`].
     ///
     /// i.e. 3 decimal places for 0.002
@@ -62,49 +72,73 @@ impl<'input> GCodeTurtle<'input> {
         .as_f64()
     }
 
-    fn line_to(&self, to: Point<f64>) -> impl DoubleEndedIterator<Item = Token<'input>> + 'input {
-        command!(LinearInterpolation {
-            X: self.round(to.x),
-            Y: self.round(to.y),
-            F: self.feedrate,
-        })
-        .into_token_iter()
+    fn push_line_to(&mut self, to: Point<f64>) {
+        let x = self.round(to.x);
+        let y = self.round(to.y);
+        if self.last_position == Some((x, y)) {
+            return;
+        }
+        self.last_position = Some((x, y));
+        self.program.extend(
+            command!(LinearInterpolation {
+                X: x,
+                Y: y,
+                F: self.feedrate,
+            })
+            .into_token_iter(),
+        );
     }
 
     fn push_circular_interpolation(&mut self, svg_arc: SvgArc<f64>) {
         if svg_arc.is_straight_line() {
-            self.program.extend(self.line_to(svg_arc.to));
+            self.push_line_to(svg_arc.to);
             return;
         }
 
-        match (svg_arc.flags.large_arc, svg_arc.flags.sweep) {
-            (false, true) => {
-                self.program.extend(
-                    command!(CounterclockwiseCircularInterpolation {
-                        X: self.round(svg_arc.to.x),
-                        Y: self.round(svg_arc.to.y),
-                        R: self.round(svg_arc.radii.x),
-                        F: self.feedrate,
-                    })
-                    .into_token_iter(),
-                );
-            }
-            (false, false) => {
-                self.program.extend(
-                    command!(ClockwiseCircularInterpolation {
-                        X: self.round(svg_arc.to.x),
-                        Y: self.round(svg_arc.to.y),
-                        R: self.round(svg_arc.radii.x),
-                        F: self.feedrate,
-                    })
-                    .into_token_iter(),
-                );
-            }
-            (true, _) => {
-                let (left, right) = svg_arc.to_exact_arc().split(0.5);
-                self.push_circular_interpolation(left.to_svg_arc());
-                self.push_circular_interpolation(right.to_svg_arc());
-            }
+        if svg_arc.flags.large_arc {
+            let (left, right) = svg_arc.to_exact_arc().split(0.5);
+            self.push_circular_interpolation(left.to_svg_arc());
+            self.push_circular_interpolation(right.to_svg_arc());
+            return;
+        }
+
+        let x = self.round(svg_arc.to.x);
+        let y = self.round(svg_arc.to.y);
+        if self.last_position == Some((x, y)) {
+            return;
+        }
+        self.last_position = Some((x, y));
+
+        let r = self.round(svg_arc.radii.x);
+        if r.is_zero() {
+            self.program.extend(
+                command!(LinearInterpolation {
+                    X: x,
+                    Y: y,
+                    F: self.feedrate,
+                })
+                .into_token_iter(),
+            );
+        } else if svg_arc.flags.sweep {
+            self.program.extend(
+                command!(CounterclockwiseCircularInterpolation {
+                    X: x,
+                    Y: y,
+                    R: r,
+                    F: self.feedrate,
+                })
+                .into_token_iter(),
+            );
+        } else {
+            self.program.extend(
+                command!(ClockwiseCircularInterpolation {
+                    X: x,
+                    Y: y,
+                    R: r,
+                    F: self.feedrate,
+                })
+                .into_token_iter(),
+            );
         }
     }
 
@@ -116,7 +150,11 @@ impl<'input> GCodeTurtle<'input> {
     }
 
     fn tool_off(&mut self) {
+        let len_before = self.program.len();
         self.program.extend(self.machine.tool_off());
+        if self.program.len() > len_before {
+            self.last_position = None;
+        }
         if let Some(seq) = self.machine.absolute() {
             self.program.extend(seq);
         }
@@ -157,26 +195,23 @@ impl Turtle for GCodeTurtle<'_> {
             });
         }
 
-        self.program.extend(
-            command!(RapidPositioning {
-                X: self.round(start.x),
-                Y: self.round(start.y),
-            })
-            .into_token_iter(),
-        );
+        let start_pos = (self.round(start.x), self.round(start.y));
+        if self.last_position != Some(start_pos) {
+            self.program.extend(
+                command!(RapidPositioning {
+                    X: start_pos.0,
+                    Y: start_pos.1,
+                })
+                .into_token_iter(),
+            );
+            self.last_position = Some(start_pos);
+        }
         self.tool_on();
 
         for command in stroke.into_commands() {
             match command {
                 DrawCommand::LineTo(LineSegment { from: _, to }) => {
-                    self.program.extend(
-                        command!(LinearInterpolation {
-                            X: self.round(to.x),
-                            Y: self.round(to.y),
-                            F: self.feedrate,
-                        })
-                        .into_token_iter(),
-                    );
+                    self.push_line_to(to);
                 }
                 DrawCommand::Arc(svg_arc) => {
                     if self
@@ -192,7 +227,7 @@ impl Turtle for GCodeTurtle<'_> {
                                     self.push_circular_interpolation(arc);
                                 }
                                 ArcOrLineSegment::Line(line) => {
-                                    self.program.extend(self.line_to(line.to));
+                                    self.push_line_to(line.to);
                                 }
                             }
                         }
@@ -201,7 +236,7 @@ impl Turtle for GCodeTurtle<'_> {
                             .to_exact_arc()
                             .flattened(self.flattening_tolerance())
                         {
-                            self.program.extend(self.line_to(point));
+                            self.push_line_to(point);
                         }
                     }
                 }
@@ -219,13 +254,13 @@ impl Turtle for GCodeTurtle<'_> {
                                     self.push_circular_interpolation(arc);
                                 }
                                 ArcOrLineSegment::Line(line) => {
-                                    self.program.extend(self.line_to(line.to));
+                                    self.push_line_to(line.to);
                                 }
                             }
                         }
                     } else {
                         for point in cbs.flattened(self.flattening_tolerance()) {
-                            self.program.extend(self.line_to(point));
+                            self.push_line_to(point);
                         }
                     }
                 }
@@ -244,13 +279,13 @@ impl Turtle for GCodeTurtle<'_> {
                                     self.push_circular_interpolation(arc);
                                 }
                                 ArcOrLineSegment::Line(line) => {
-                                    self.program.extend(self.line_to(line.to));
+                                    self.push_line_to(line.to);
                                 }
                             }
                         }
                     } else {
                         for point in qbs.flattened(self.flattening_tolerance()) {
-                            self.program.extend(self.line_to(point));
+                            self.push_line_to(point);
                         }
                     }
                 }
