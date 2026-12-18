@@ -203,7 +203,7 @@ fn enter_svg<'a, 'input, T: Turtle>(
         ));
     }
 
-    push_viewport_bounds_and_clip(visitor, node, view_box, viewport_pos, viewport_size);
+    push_viewport_bounds_and_clip(visitor, node, view_box, viewport_size, flattened_transform);
 }
 
 fn exit_viewport<'a, 'input, T: Turtle>(
@@ -268,7 +268,7 @@ fn enter_symbol<'a, 'input, T: Turtle>(
         // Does not need Y-axis translation unlike <svg>, already in g-code coords space.
     }
     if view_box.is_some() {
-        push_viewport_bounds_and_clip(visitor, node, view_box, [None, None], viewport_size);
+        push_viewport_bounds_and_clip(visitor, node, view_box, viewport_size, flattened_transform);
     }
 }
 
@@ -276,19 +276,18 @@ fn push_viewport_bounds_and_clip<'a, 'input, T: Turtle>(
     visitor: &mut ConversionVisitor<'a, 'input, T>,
     node: Node<'a, 'input>,
     view_box_opt: Option<ViewBox>,
-    viewport_pos_opt: [Option<f64>; 2],
     viewport_size_opt: [f64; 2],
+    flattened_transform: &Transform2D<f64>,
 ) {
-    let viewport_box = if let Some(vb) = view_box_opt {
+    let local_box = if let Some(vb) = view_box_opt {
         Box2D::new(Point::new(vb.x, vb.y), Point::new(vb.x + vb.w, vb.y + vb.h))
     } else {
-        let px = viewport_pos_opt[0].unwrap_or(0.);
-        let py = viewport_pos_opt[1].unwrap_or(0.);
         Box2D::new(
-            Point::new(px, py),
-            Point::new(px + viewport_size_opt[0], py + viewport_size_opt[1]),
+            Point::new(0., 0.),
+            Point::new(viewport_size_opt[0], viewport_size_opt[1]),
         )
     };
+    let viewport_box = flattened_transform.outer_transformed_box(&local_box);
     visitor.terrarium.push_viewport_bounds(viewport_box);
     if is_overflow_hidden(node, visitor.css_rules, &visitor.use_state) {
         visitor.terrarium.push_viewport_clip(viewport_box);

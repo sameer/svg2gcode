@@ -1549,6 +1549,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
+name = "svg2epilog"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "clap",
+ "env_logger",
+ "hegeltest",
+ "image",
+ "log",
+ "lyon_geom",
+ "roxmltree",
+ "rstar",
+ "serde",
+ "serde_json",
+ "svg2star",
+]
+
+[[package]]
 name = "svg2gcode"
 version = "0.4.1"
 dependencies = [

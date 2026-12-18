@@ -1,5 +1,5 @@
 [workspace]
-members = ["g_code", "cli", "web", "star"]
+members = ["g_code", "cli", "web", "star", "epilog"]
 default-members = ["cli"]
 resolver = "2"
 
