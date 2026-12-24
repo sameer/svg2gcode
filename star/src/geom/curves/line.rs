@@ -134,3 +134,106 @@ impl From<LineSegment> for Line {
         seg.to_line()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use hegel::TestCase;
+
+    use super::{Line, LineSegment};
+    use crate::geom::{
+        primitives::{Box2D, Point},
+        test_generators::{coord, line_segment, point_in},
+        traits::ParamCurve,
+    };
+
+    const BOUNDS: Box2D = Box2D::new(Point::new(-50.0, -50.0), Point::new(50.0, 50.0));
+
+    #[hegel::test]
+    fn line_intersection_and_signed_distance_laws(tc: TestCase) {
+        let seg1: LineSegment = tc.draw(line_segment(BOUNDS));
+        let seg2: LineSegment = tc.draw(line_segment(BOUNDS));
+        let l1 = seg1.to_line();
+        let l2 = seg2.to_line();
+
+        // Parallel line returns None
+        let parallel = Line {
+            point: l1.point + l1.vector.perp(),
+            vector: l1.vector * tc.draw(coord(0.25, 4.0)),
+        };
+        assert_eq!(l1.intersection(&parallel), None);
+
+        // Non-parallel intersection: symmetric and zero distance to both lines
+        let i12 = l1.intersection(&l2);
+        let i21 = l2.intersection(&l1);
+        assert_eq!(i12.is_some(), i21.is_some());
+        if let (Some(p12), Some(p21)) = (i12, i21) {
+            let scale = p12.x.abs().max(p12.y.abs()).max(1.0);
+            let sin_angle =
+                l1.vector.cross(l2.vector).abs() / (l1.vector.length() * l2.vector.length());
+            // Well-conditioned angle: intersection lies on both lines and is symmetric.
+            if sin_angle > 1e-4 {
+                assert!((p12 - p21).length() <= 1e-8 * scale / sin_angle);
+                assert!(l1.distance_to_point(p12) <= 1e-8 * scale);
+                assert!(l2.distance_to_point(p12) <= 1e-8 * scale);
+            }
+        }
+
+        // Signed distance laws
+        let pt = tc.draw(point_in(BOUNDS));
+        let d = l1.signed_distance_to_point(pt);
+        assert!((d.abs() - l1.distance_to_point(pt)).abs() <= 1e-12);
+
+        // Shifting along line direction leaves signed distance invariant
+        let shift_along = tc.draw(coord(-50.0, 50.0));
+        let d_along = l1.signed_distance_to_point(pt + l1.vector.normalize() * shift_along);
+        assert!((d_along - d).abs() <= 1e-9 * (d.abs() + shift_along.abs() + 1.0));
+
+        // Shifting along unit left-normal adds +offset to signed distance
+        let shift_normal = tc.draw(coord(-50.0, 50.0));
+        let unit_normal = l1.vector.normalize().perp();
+        let d_normal = l1.signed_distance_to_point(pt + unit_normal * shift_normal);
+        assert!(
+            (d_normal - (d + shift_normal)).abs() <= 1e-9 * (d.abs() + shift_normal.abs() + 1.0)
+        );
+
+        // Reversing line direction negates signed distance
+        let l1_rev = Line {
+            point: l1.point,
+            vector: -l1.vector,
+        };
+        assert!((l1_rev.signed_distance_to_point(pt) + d).abs() <= 1e-12 * d.abs().max(1.0));
+    }
+
+    #[hegel::test]
+    fn line_segment_closest_point_optimality_and_orthogonality(tc: TestCase) {
+        let seg: LineSegment = tc.draw(line_segment(BOUNDS));
+        let pt = tc.draw(point_in(BOUNDS));
+        let t = tc.draw(coord(0.0, 1.0));
+
+        let closest = seg.closest_point(pt);
+        let dist_closest = (closest - pt).length();
+        let scale = seg.length().max(dist_closest).max(1.0);
+
+        // Optimality: closest is at least as close as any sampled point on the segment
+        let sample = seg.sample(t);
+        assert!(
+            dist_closest <= (sample - pt).length() + 1e-10 * scale,
+            "closest {closest:?} (dist={dist_closest}) farther than sample({t})={sample:?} (dist={})",
+            (sample - pt).length()
+        );
+
+        // Orthogonality when strictly interior
+        let t_proj = (closest - seg.from).dot(seg.to_vector()) / seg.square_length();
+        assert!((-1e-12..=1.0 + 1e-12).contains(&t_proj));
+        if (1e-6..=1.0 - 1e-6).contains(&t_proj) {
+            let dot = (pt - closest).dot(seg.to_vector());
+            assert!(
+                dot.abs() <= 1e-9 * scale * seg.length(),
+                "interior closest point not orthogonal: dot={dot}"
+            );
+        }
+
+        // Idempotence on points already on the segment
+        assert!((seg.closest_point(sample) - sample).length() <= 1e-10 * scale);
+    }
+}

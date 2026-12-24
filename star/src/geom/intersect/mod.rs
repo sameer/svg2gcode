@@ -186,22 +186,22 @@ impl Intersections<LineSegment> for QuadraticBezierSegment {
 
 impl Intersections<QuadraticBezierSegment> for CubicBezierSegment {
     fn intersections(&self, rhs: &QuadraticBezierSegment) -> SmallVec<[(f64, f64); 3]> {
-        self.intersections(&rhs.to_cubic())
+        cubic::quad_cubic_intersections(rhs, self)
+            .into_iter()
+            .map(|(u, t)| (t, u))
+            .collect()
     }
 }
 
 impl Intersections<CubicBezierSegment> for QuadraticBezierSegment {
     fn intersections(&self, rhs: &CubicBezierSegment) -> SmallVec<[(f64, f64); 3]> {
-        rhs.intersections(self)
-            .into_iter()
-            .map(|(t, u)| (u, t))
-            .collect()
+        cubic::quad_cubic_intersections(self, rhs)
     }
 }
 
 impl Intersections<QuadraticBezierSegment> for QuadraticBezierSegment {
     fn intersections(&self, rhs: &QuadraticBezierSegment) -> SmallVec<[(f64, f64); 3]> {
-        self.to_cubic().intersections(rhs)
+        cubic::quad_quad_intersections(self, rhs)
     }
 }
 
@@ -280,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn cubic_line_intersections_rejects_bogus_cardano_root() {
+    fn cubic_line_intersections_rejects_near_miss_root() {
         let line = LineSegment {
             from: point(0.0, 0.0),
             to: point(2.471_150_033_578_34e-5, 31.0),
@@ -301,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn cubic_line_intersections_polishes_cardano_cube_root_drift() {
+    fn cubic_line_intersections_exact_on_cusp_cubic() {
         let cubic = CubicBezierSegment {
             from: point(0.0, 0.0),
             ctrl1: point(49.0, 3.0),
@@ -320,5 +320,322 @@ mod tests {
         };
         assert!((t - 0.25).abs() < 1e-10, "t={t}");
         assert!((u - 0.5).abs() < 1e-10, "u={u}");
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum TestCurve {
+        Line(LineSegment),
+        Quad(QuadraticBezierSegment),
+        Cubic(CubicBezierSegment),
+        Arc(SvgArc),
+    }
+
+    impl TestCurve {
+        fn draw(tc: &hegel::TestCase, bounds: crate::geom::primitives::Box2D) -> Self {
+            use hegel::generators as gs;
+
+            use crate::geom::test_generators::{
+                cubic_bezier, line_segment, quadratic_bezier, svg_arc,
+            };
+
+            match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+                0 => Self::Line(tc.draw(line_segment(bounds))),
+                1 => Self::Quad(tc.draw(quadratic_bezier(bounds))),
+                2 => Self::Cubic(tc.draw(cubic_bezier(bounds))),
+                _ => Self::Arc(tc.draw(svg_arc(bounds))),
+            }
+        }
+
+        fn sample(&self, t: f64) -> Point {
+            match self {
+                Self::Line(c) => c.sample(t),
+                Self::Quad(c) => c.sample(t),
+                Self::Cubic(c) => c.sample(t),
+                Self::Arc(c) => c.to_arc().sample(t),
+            }
+        }
+
+        fn transformed(&self, t: &crate::geom::primitives::Transform) -> Self {
+            use crate::geom::traits::Transformable;
+
+            match self {
+                Self::Line(c) => Self::Line(c.transformed(t)),
+                Self::Quad(c) => Self::Quad(c.transformed(t)),
+                Self::Cubic(c) => Self::Cubic(c.transformed(t)),
+                Self::Arc(c) => Self::Arc(c.transformed(t)),
+            }
+        }
+
+        fn derivative(&self, t: f64) -> crate::geom::primitives::Vector {
+            match self {
+                Self::Line(c) => c.derivative(t),
+                Self::Quad(c) => c.derivative(t),
+                Self::Cubic(c) => c.derivative(t),
+                Self::Arc(c) => c.to_arc().derivative(t),
+            }
+        }
+
+        const fn kind_rank(&self) -> u8 {
+            match self {
+                Self::Line(_) => 0,
+                Self::Quad(_) => 1,
+                Self::Cubic(_) => 2,
+                Self::Arc(_) => 3,
+            }
+        }
+
+        const fn pair_label(&self, other: &Self) -> &'static str {
+            let (a, b) = if self.kind_rank() <= other.kind_rank() {
+                (self.kind_rank(), other.kind_rank())
+            } else {
+                (other.kind_rank(), self.kind_rank())
+            };
+            match (a, b) {
+                (0, 0) => "pair/Line×Line",
+                (0, 1) => "pair/Line×Quad",
+                (0, 2) => "pair/Line×Cubic",
+                (0, 3) => "pair/Line×Arc",
+                (1, 1) => "pair/Quad×Quad",
+                (1, 2) => "pair/Quad×Cubic",
+                (1, 3) => "pair/Quad×Arc",
+                (2, 2) => "pair/Cubic×Cubic",
+                (2, 3) => "pair/Cubic×Arc",
+                _ => "pair/Arc×Arc",
+            }
+        }
+
+        fn intersections(&self, other: &Self) -> SmallVec<[(f64, f64); 3]> {
+            match (self, other) {
+                (Self::Line(a), Self::Line(b)) => a.intersections(b),
+                (Self::Line(a), Self::Quad(b)) => b
+                    .intersections(a)
+                    .into_iter()
+                    .map(|(u, t)| (t, u))
+                    .collect(),
+                (Self::Line(a), Self::Cubic(b)) => b
+                    .intersections(a)
+                    .into_iter()
+                    .map(|(u, t)| (t, u))
+                    .collect(),
+                (Self::Line(a), Self::Arc(b)) => b
+                    .intersections(a)
+                    .into_iter()
+                    .map(|(u, t)| (t, u))
+                    .collect(),
+                (Self::Quad(a), Self::Line(b)) => a.intersections(b),
+                (Self::Quad(a), Self::Quad(b)) => a.intersections(b),
+                (Self::Quad(a), Self::Cubic(b)) => a.intersections(b),
+                (Self::Quad(a), Self::Arc(b)) => a.intersections(b),
+                (Self::Cubic(a), Self::Line(b)) => a.intersections(b),
+                (Self::Cubic(a), Self::Quad(b)) => a.intersections(b),
+                (Self::Cubic(a), Self::Cubic(b)) => a.intersections(b),
+                (Self::Cubic(a), Self::Arc(b)) => a.intersections(b),
+                (Self::Arc(a), Self::Line(b)) => a.intersections(b),
+                (Self::Arc(a), Self::Quad(b)) => a.intersections(b),
+                (Self::Arc(a), Self::Cubic(b)) => a.intersections(b),
+                (Self::Arc(a), Self::Arc(b)) => a.intersections(b),
+            }
+        }
+    }
+
+    #[hegel::test]
+    fn intersections_are_invariant_under_rigid_transform(tc: hegel::TestCase) {
+        use core::f64::consts::TAU;
+
+        use crate::geom::{
+            primitives::{Angle, Box2D, Transform, vector},
+            test_generators::coord,
+        };
+
+        const BOUNDS: Box2D = Box2D::new(Point::new(-30.0, -30.0), Point::new(30.0, 30.0));
+
+        let c1 = TestCurve::draw(&tc, BOUNDS);
+        let c2 = TestCurve::draw(&tc, BOUNDS);
+        tc.event(c1.pair_label(&c2));
+        let angle = Angle::radians(tc.draw(coord(-TAU, TAU)));
+        // Mix moderate and large coordinate offsets to stress ULP loss on translated small curves.
+        let offset_bound = if tc.draw(hegel::generators::booleans()) {
+            tc.event("offset/moderate");
+            100.0
+        } else {
+            tc.event("offset/large_1e4");
+            1e4
+        };
+        let tx = tc.draw(coord(-offset_bound, offset_bound));
+        let ty = tc.draw(coord(-offset_bound, offset_bound));
+        let rigid = Transform::rotation(angle).then_translate(vector(tx, ty));
+
+        let orig = c1.intersections(&c2);
+        match orig.len() {
+            0 => tc.event("isects/0"),
+            1 => tc.event("isects/1"),
+            2 => tc.event("isects/2"),
+            _ => tc.event("isects/3+"),
+        }
+        tc.target_labelled(orig.len() as f64, "intersection_count");
+
+        let tc1 = c1.transformed(&rigid);
+        let tc2 = c2.transformed(&rigid);
+        let moved = tc1.intersections(&tc2);
+
+        // Every well-conditioned interior transverse crossing must be preserved in both directions.
+        let is_transverse_interior = |a: &TestCurve, b: &TestCurve, t: f64, u: f64| -> bool {
+            if !(1e-3..=1.0 - 1e-3).contains(&t) || !(1e-3..=1.0 - 1e-3).contains(&u) {
+                return false;
+            }
+            let d1 = a.derivative(t);
+            let d2 = b.derivative(u);
+            let l1 = d1.length();
+            let l2 = d2.length();
+            l1 >= 0.05 && l2 >= 0.05 && d1.cross(d2).abs() > 0.05 * l1 * l2
+        };
+
+        for &(t, u) in &orig {
+            if is_transverse_interior(&c1, &c2, t, u) {
+                tc.event("isects/transverse_interior_checked");
+                assert!(
+                    moved
+                        .iter()
+                        .any(|&(mt, mu)| (mt - t).abs() <= 1e-4 && (mu - u).abs() <= 1e-4),
+                    "rigid transform dropped transverse crossing ({t}, {u}): orig={orig:?}, moved={moved:?}"
+                );
+            }
+        }
+        for &(t, u) in &moved {
+            if is_transverse_interior(&tc1, &tc2, t, u) {
+                assert!(
+                    orig.iter()
+                        .any(|&(ot, ou)| (ot - t).abs() <= 1e-4 && (ou - u).abs() <= 1e-4),
+                    "rigid transform invented transverse crossing ({t}, {u}): orig={orig:?}, moved={moved:?}"
+                );
+            }
+        }
+    }
+
+    #[hegel::test]
+    fn planted_transverse_crossing_is_found_for_all_curve_pairs(tc: hegel::TestCase) {
+        use core::f64::consts::PI;
+
+        use crate::geom::{
+            primitives::{Angle, Box2D, Transform},
+            test_generators::coord,
+        };
+
+        const BOUNDS: Box2D = Box2D::new(Point::new(-30.0, -30.0), Point::new(30.0, 30.0));
+
+        // Constructively ensure non-degenerate tangent speed at the crossing parameter:
+        // if a curve has a cusp or tiny speed at the drawn parameter, try a fallback interior
+        // parameter and scale up if needed.
+        let ensure_speed = |mut c: TestCurve, mut s: f64| -> (TestCurve, f64) {
+            if c.derivative(s).length() < 1e-6 {
+                for cand in [0.5, 0.25, 0.75, 0.37, 0.63] {
+                    if c.derivative(cand).length() >= 1e-6 {
+                        s = cand;
+                        break;
+                    }
+                }
+            }
+            let speed = c.derivative(s).length();
+            if speed < 0.1 && speed > 0.0 {
+                let factor = 0.15 / speed;
+                c = c.transformed(&Transform::scale(factor, factor));
+            }
+            (c, s)
+        };
+
+        let (raw_c1, raw_c2) = if tc.draw(
+            hegel::generators::integers::<u8>()
+                .min_value(0)
+                .max_value(9),
+        ) == 0
+        {
+            // Dedicated circle × circle regime to ensure `intersect_circles` crossing paths are hit.
+            let mk_circle = |tc: &hegel::TestCase| -> TestCurve {
+                use core::f64::consts::{PI, TAU};
+
+                use crate::geom::{
+                    curves::Arc,
+                    primitives::vector,
+                    test_generators::{MIN_LEN, point_in},
+                };
+
+                let r = tc.draw(coord(0.5, 15.0));
+                let start = Angle::radians(tc.draw(coord(0.0, TAU)));
+                let sign = if tc.draw(hegel::generators::booleans()) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let sweep = Angle::radians(sign * tc.draw(coord(0.2, TAU - 0.2)));
+                let center = tc.draw(point_in(BOUNDS));
+                let mut arc = Arc {
+                    center,
+                    radii: vector(r, r),
+                    start_angle: start,
+                    sweep_angle: sweep,
+                    x_rotation: Angle::zero(),
+                };
+                if (arc.to() - arc.from()).length() < MIN_LEN {
+                    arc.sweep_angle = Angle::radians(sign * PI);
+                }
+                TestCurve::Arc(arc.to_svg_arc())
+            };
+            tc.event("pair/Circle×Circle");
+            (mk_circle(&tc), mk_circle(&tc))
+        } else {
+            (TestCurve::draw(&tc, BOUNDS), TestCurve::draw(&tc, BOUNDS))
+        };
+        let raw_t0 = tc.draw(coord(0.05, 0.95));
+        let raw_u0 = tc.draw(coord(0.05, 0.95));
+        let (c1, t0) = ensure_speed(raw_c1, raw_t0);
+        let (c2, u0) = ensure_speed(raw_c2, raw_u0);
+
+        tc.event(c1.pair_label(&c2));
+
+        // Constructively rotate c2 around c2(u0) to hit a drawn transverse crossing angle,
+        // mixing grazing-transverse (3.4°–10°) and general angles (10°–170°).
+        let crossing_angle = if tc.draw(hegel::generators::booleans()) {
+            tc.event("crossing/grazing_3_to_10deg");
+            tc.draw(coord(0.06, 0.18))
+        } else {
+            let a = tc.draw(coord(0.18, PI - 0.18));
+            if (a - core::f64::consts::FRAC_PI_2).abs() <= 0.18 {
+                tc.event("crossing/near_orthogonal");
+            } else {
+                tc.event("crossing/oblique");
+            }
+            a
+        };
+        let flip = if tc.draw(hegel::generators::booleans()) {
+            0.0
+        } else {
+            PI
+        };
+        tc.event_value("crossing_angle_deg", crossing_angle.to_degrees());
+
+        let d1 = c1.derivative(t0);
+        let d2 = c2.derivative(u0);
+        let rot_rad = d1.y.atan2(d1.x) - d2.y.atan2(d2.x) + crossing_angle + flip;
+        let p2 = c2.sample(u0);
+        let crossing_pt = c1.sample(t0);
+        let place_c2 = Transform::translation(-p2.x, -p2.y)
+            .then_rotate(Angle::radians(rot_rad))
+            .then_translate(crossing_pt - Point::zero());
+        let c2_rotated = c2.transformed(&place_c2);
+        let residual = crossing_pt - c2_rotated.sample(u0);
+        let c2_planted = c2_rotated.transformed(&Transform::translation(residual.x, residual.y));
+
+        let isects = c1.intersections(&c2_planted);
+        tc.event_value("planted/total_intersections", isects.len() as f64);
+        assert!(
+            isects.iter().any(|&(t, u)| {
+                ((t - t0).abs() <= 1e-4 && (u - u0).abs() <= 1e-4)
+                    || ((c1.sample(t) - crossing_pt).length() <= 1e-4
+                        && (c2_planted.sample(u) - crossing_pt).length() <= 1e-4)
+            }),
+            "missed planted transverse crossing ({t0}, {u0}) at {crossing_pt:?} (c2_planted(u0)={:?}, dist={}) between {c1:?} and {c2_planted:?}; got {isects:?}",
+            c2_planted.sample(u0),
+            (c2_planted.sample(u0) - crossing_pt).length()
+        );
     }
 }

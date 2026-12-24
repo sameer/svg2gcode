@@ -162,6 +162,7 @@ mod tests {
 
         let qbs = tc.draw(quadratic_bezier(BOUNDS));
         let q_pts = Flatten::flattened(&qbs, tolerance);
+        tc.event_value("flatten/quad_pts", q_pts.len() as f64);
         assert_eq!(q_pts.last().copied(), Some(qbs.to));
         let q_err = max_polyline_deviation(&qbs, &q_pts);
         assert!(
@@ -171,6 +172,7 @@ mod tests {
 
         let cbs = tc.draw(cubic_bezier(BOUNDS));
         let c_pts = Flatten::flattened(&cbs, tolerance);
+        tc.event_value("flatten/cubic_pts", c_pts.len() as f64);
         assert_eq!(c_pts.last().copied(), Some(cbs.to));
         let c_err = max_polyline_deviation(&cbs, &c_pts);
         assert!(
@@ -181,6 +183,7 @@ mod tests {
         let svg_a = tc.draw(svg_arc(BOUNDS));
         let arc = svg_a.to_arc();
         let a_pts = Flatten::flattened(&arc, tolerance);
+        tc.event_value("flatten/arc_pts", a_pts.len() as f64);
         assert_eq!(a_pts.last().copied(), Some(arc.to()));
         let a_err = max_polyline_deviation(&arc, &a_pts);
         assert!(

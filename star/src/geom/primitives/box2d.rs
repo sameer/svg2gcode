@@ -123,3 +123,84 @@ impl BoundingBox for Box2D {
         *self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use hegel::TestCase;
+
+    use super::Box2D;
+    use crate::geom::{
+        primitives::Point,
+        test_generators::{point_in, rect_in},
+    };
+
+    const BOUNDS: Box2D = Box2D::new(Point::new(-100.0, -100.0), Point::new(100.0, 100.0));
+
+    #[hegel::test]
+    fn box2d_lattice_and_containment_laws(tc: TestCase) {
+        let a = tc.draw(rect_in(BOUNDS, 0.0));
+        let b = tc.draw(rect_in(BOUNDS, 0.0));
+        let c = tc.draw(rect_in(BOUNDS, 0.0));
+
+        // Union: commutative, associative, idempotent
+        assert_eq!(a.union(&b), b.union(&a));
+        assert_eq!(a.union(&b).union(&c), a.union(&b.union(&c)));
+        assert_eq!(a.union(&a), a);
+
+        // Union contains both inputs
+        let u = a.union(&b);
+        assert!(u.contains_box(&a));
+        assert!(u.contains_box(&b));
+
+        // Intersection: commutative, idempotent, consistent with intersects()
+        assert_eq!(a.intersection(&b), b.intersection(&a));
+        assert_eq!(a.intersection(&a), Some(a));
+        assert_eq!(a.intersection(&b).is_some(), a.intersects(&b));
+
+        // Absorption and containment for intersection
+        if let Some(inter) = a.intersection(&b) {
+            assert!(a.contains_box(&inter));
+            assert!(b.contains_box(&inter));
+            assert_eq!(a.union(&inter), a);
+        }
+        assert_eq!(a.intersection(&u), Some(a));
+
+        // Point containment monotonicity under union
+        let p = tc.draw(point_in(BOUNDS));
+        if a.contains_inclusive(p) || b.contains_inclusive(p) {
+            assert!(u.contains_inclusive(p));
+        }
+        if let Some(inter) = a.intersection(&b) {
+            assert_eq!(
+                inter.contains_inclusive(p),
+                a.contains_inclusive(p) && b.contains_inclusive(p)
+            );
+        }
+
+        // inflate & intersects_with_margin laws (allowing 1-ULP boundary rounding between x - m <= y and x <= y + m)
+        let margin = crate::geom::test_generators::coord(0.0, 20.0);
+        let m = tc.draw(margin);
+        let inf = a.inflate(m, m);
+        assert!(inf.contains_box(&a));
+        assert!((inf.width() - (a.width() + 2.0 * m)).abs() <= 1e-10 * inf.width().max(1.0));
+        assert!((inf.height() - (a.height() + 2.0 * m)).abs() <= 1e-10 * inf.height().max(1.0));
+        let eps = 1e-12 * (a.width().max(a.height()).max(m).max(1.0));
+        if a.intersects_with_margin(&b, m) {
+            assert!(a.inflate(m + eps, m + eps).intersects(&b));
+        }
+        if inf.intersects(&b) {
+            assert!(a.intersects_with_margin(&b, m + eps));
+        }
+
+        // from_points soundness & tightness
+        let pts = [p, a.min, a.max, b.min, b.max];
+        let fp = Box2D::from_points(pts);
+        for pt in pts {
+            assert!(fp.contains_inclusive(pt));
+        }
+        assert!(pts.iter().any(|pt| (pt.x - fp.min.x).abs() == 0.0));
+        assert!(pts.iter().any(|pt| (pt.x - fp.max.x).abs() == 0.0));
+        assert!(pts.iter().any(|pt| (pt.y - fp.min.y).abs() == 0.0));
+        assert!(pts.iter().any(|pt| (pt.y - fp.max.y).abs() == 0.0));
+    }
+}

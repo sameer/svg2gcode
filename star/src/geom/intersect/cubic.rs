@@ -1,329 +1,126 @@
-use std::ops::Range;
+//! Exact Bézier–Bézier intersections via Bézout resultant implicitization and Bernstein-basis
+//! root isolation (Sederberg, Anderson & Goldman 1984; Farouki & Rajan 1987–1988).
+//!
+//! - `Quad × Quad` → 2×2 Bézout resultant → degree-4 Bernstein polynomial on `[0, 1]`
+//! - `Quad × Cubic` → 2×2 Bézout resultant → degree-6 Bernstein polynomial on `[0, 1]`
+//! - `Cubic × Cubic` → 3×3 Bézout resultant → degree-9 Bernstein polynomial on `[0, 1]`
+//!
+//! All curve pairs are normalized into `[-1, 1]²` prior to implicitization, eliminating
+//! coordinate-magnitude ULP loss, 2D subdivision, and recursion-budget heuristics.
 
 use smallvec::{SmallVec, smallvec};
 
 use super::{Intersections, PARAM_EPSILON, clean_intersections};
-use crate::geom::{curves::CubicBezierSegment, primitives::Point, traits::ParamCurve};
+use crate::geom::{
+    curves::{
+        CubicBezierSegment, QuadraticBezierSegment,
+        roots::{
+            bernstein_elevate, bernstein_mul, solve_bernstein_on_unit_interval, solve_cubic,
+            solve_quadratic,
+        },
+    },
+    primitives::{Box2D, Point, Vector},
+    traits::{BoundingBox, ParamCurve},
+};
 
-/// Maximum number of intersections between two non-overlapping cubic Bézier curves
-/// (Bézout's theorem: 3 × 3 = 9).
-const MAX_INTERSECTIONS: usize = 9;
+/// Parameter margin around `[0, 1]` for candidate roots before world-space Newton polishing.
+const CANDIDATE_PARAM_MARGIN: f64 = 1e-3;
 
-/// Parameter-space termination threshold for fat-line Bézier clipping.
-///
-/// When both curves' clipped domains are narrower than this threshold, we evaluate their
-/// midpoint and polish with 2D Newton-Raphson.
-const CLIP_PARAM_EPSILON: f64 = 1e-9;
+/// Relative threshold for detecting degenerate (collinear or coincident) Bézout determinants
+/// in normalized `[-1, 1]²` coordinates (`4096 * ε ≈ 9.1e-13`).
+const BEZOUT_DEGENERATE_TOL: f64 = 4096.0 * f64::EPSILON;
 
-/// Deduplication threshold in parameter space for distinct cubic-cubic intersections.
-const DEDUP_PARAM_EPSILON: f64 = 1e-5;
+/// Relative threshold below which a normalized cubic's `t^3` term is treated as quadratic
+/// (`4.5e4 * ε ≈ 1e-11`, matching `roots::NORMALIZED_ZERO_TOL`).
+const NEAR_QUADRATIC_TOL: f64 = 4.5e4 * f64::EPSILON;
 
-/// Recursion budget for Bézier clipping (prevents runaway splitting on nearly-coincident curves).
-const MAX_RECURSION_CALLS: u32 = 4096;
+/// Parameter step convergence floor for 2D Newton-Raphson polishing (`4 * ε ≈ 8.9e-16`).
+const NEWTON_STEP_TOL: f64 = 4.0 * f64::EPSILON;
 
-/// Relative residual tolerance for accepting a refined cubic-cubic intersection.
-const RESIDUAL_REL_TOL: f64 = 1e-9;
+/// Minimum Jacobian determinant magnitude for 2D Newton-Raphson (`ε^1.5 ≈ 3.3e-24`).
+const NEWTON_MIN_DET: f64 = f64::EPSILON * 1.5e-8;
 
-impl Intersections<CubicBezierSegment> for CubicBezierSegment {
-    fn intersections(&self, rhs: &CubicBezierSegment) -> SmallVec<[(f64, f64); 3]> {
-        let split_if_closed =
-            |c: &CubicBezierSegment| -> SmallVec<[(CubicBezierSegment, f64, f64); 2]> {
-                let eps_sq = PARAM_EPSILON * PARAM_EPSILON;
-                if (c.to - c.from).square_length() <= eps_sq
-                    && ((c.ctrl1 - c.from).square_length() > eps_sq
-                        || (c.ctrl2 - c.from).square_length() > eps_sq)
-                {
-                    let (first, second) = c.split(0.5);
-                    smallvec![(first, 0.0, 0.5), (second, 0.5, 0.5)]
-                } else {
-                    smallvec![(*c, 0.0, 1.0)]
-                }
-            };
+/// Affine normalization mapping a pair of curves into `[-1, 1]²` (preserving parameter values).
+struct Normalization {
+    origin: Point,
+    inv_scale: f64,
+}
 
-        let mut results: SmallVec<[(f64, f64); 3]> = SmallVec::new();
-        for (sub_l, l_start, l_scale) in split_if_closed(self) {
-            for (sub_r, r_start, r_scale) in split_if_closed(rhs) {
-                for (t_sub, u_sub) in cubic_bezier_intersections(&sub_l, &sub_r) {
-                    let t = l_start + t_sub * l_scale;
-                    let u = r_start + u_sub * r_scale;
-                    if (self.sample(t) - rhs.sample(u)).square_length() <= PARAM_EPSILON.powi(2) {
-                        results.push((t, u));
-                    }
-                }
-            }
+impl Normalization {
+    fn from_boxes(b1: Box2D, b2: Box2D) -> Option<Self> {
+        let coord_scale = b1
+            .min
+            .x
+            .abs()
+            .max(b1.max.x.abs())
+            .max(b1.min.y.abs())
+            .max(b1.max.y.abs())
+            .max(b2.min.x.abs())
+            .max(b2.max.x.abs())
+            .max(b2.min.y.abs())
+            .max(b2.max.y.abs())
+            .max(1.0);
+        let pad = 16.0 * f64::EPSILON * coord_scale;
+        if !b1.intersects_with_margin(&b2, pad) {
+            return None;
         }
-        clean_intersections(results)
-    }
-}
-
-struct CubicClipper<'a> {
-    orig1: &'a CubicBezierSegment,
-    orig2: &'a CubicBezierSegment,
-    scale: f64,
-    call_count: u32,
-    results: SmallVec<[(f64, f64); MAX_INTERSECTIONS]>,
-}
-
-/// Computes all intersection parameter pairs `(t1, t2)` in `[0, 1]²` between two cubic Bézier
-/// segments using Sederberg's fat-line Bézier clipping and 2D Newton-Raphson refinement.
-fn cubic_bezier_intersections(
-    curve1: &CubicBezierSegment,
-    curve2: &CubicBezierSegment,
-) -> SmallVec<[(f64, f64); MAX_INTERSECTIONS]> {
-    if !curve1
-        .fast_bounding_box()
-        .intersects(&curve2.fast_bounding_box())
-    {
-        return SmallVec::new();
+        let union = b1.union(&b2);
+        let extent = union.width().max(union.height());
+        if extent == 0.0 || !extent.is_finite() {
+            return None;
+        }
+        Some(Self {
+            origin: union.min.lerp(union.max, 0.5),
+            inv_scale: 2.0 / extent,
+        })
     }
 
-    let mut clipper = CubicClipper {
-        orig1: curve1,
-        orig2: curve2,
-        scale: curve_scale(curve1).max(curve_scale(curve2)).max(1.0),
-        call_count: 0,
-        results: SmallVec::new(),
-    };
-    clipper.clip(*curve1, *curve2, 0.0..1.0, 0.0..1.0, false);
-    clipper.results
-}
+    fn map_point(&self, p: Point) -> Point {
+        Point::zero() + (p - self.origin) * self.inv_scale
+    }
 
-fn curve_scale(curve: &CubicBezierSegment) -> f64 {
-    let bbox = curve.fast_bounding_box();
-    let dx = bbox.max.x - bbox.min.x;
-    let dy = bbox.max.y - bbox.min.y;
-    dx.hypot(dy)
-}
-
-impl CubicClipper<'_> {
-    fn clip(
-        &mut self,
-        curve1: CubicBezierSegment,
-        curve2: CubicBezierSegment,
-        domain1: Range<f64>,
-        domain2: Range<f64>,
-        flip: bool,
-    ) {
-        if self.results.len() >= MAX_INTERSECTIONS || self.call_count >= MAX_RECURSION_CALLS {
-            return;
-        }
-        self.call_count += 1;
-
-        let bbox_pad = 16.0 * f64::EPSILON * self.scale;
-        if !curve1
-            .fast_bounding_box()
-            .intersects_with_margin(&curve2.fast_bounding_box(), bbox_pad)
-        {
-            return;
-        }
-
-        let domain1_len = domain1.end - domain1.start;
-        let domain2_len = domain2.end - domain2.start;
-        if domain1_len < CLIP_PARAM_EPSILON && domain2_len < CLIP_PARAM_EPSILON {
-            self.record(
-                f64::midpoint(domain1.start, domain1.end),
-                f64::midpoint(domain2.start, domain2.end),
-                flip,
-            );
-            return;
-        }
-
-        // If curve2's baseline has zero length, its fat line is undefined — bisect whichever
-        // curve still has a non-tiny domain.
-        if curve2.from == curve2.to {
-            if domain2_len >= CLIP_PARAM_EPSILON {
-                let mid2 = f64::midpoint(domain2.start, domain2.end);
-                let (c2_left, c2_right) = curve2.split(0.5);
-                self.clip(curve1, c2_left, domain1.clone(), domain2.start..mid2, flip);
-                self.clip(curve1, c2_right, domain1, mid2..domain2.end, flip);
-            } else {
-                let mid1 = f64::midpoint(domain1.start, domain1.end);
-                let (c1_left, c1_right) = curve1.split(0.5);
-                self.clip(c1_left, curve2, domain1.start..mid1, domain2.clone(), flip);
-                self.clip(c1_right, curve2, mid1..domain1.end, domain2, flip);
-            }
-            return;
-        }
-
-        // Clip curve1 against curve2's fat line.
-        let Some((t_min, t_max)) = clip_curve_to_fat_line(&curve1, &curve2, self.scale) else {
-            return;
-        };
-
-        let new_d1_start = domain1.start + t_min * domain1_len;
-        let new_d1_end = domain1.start + t_max * domain1_len;
-        let new_d1_len = new_d1_end - new_d1_start;
-
-        if new_d1_len < CLIP_PARAM_EPSILON && domain2_len < CLIP_PARAM_EPSILON {
-            self.record(
-                f64::midpoint(new_d1_start, new_d1_end),
-                f64::midpoint(domain2.start, domain2.end),
-                flip,
-            );
-            return;
-        }
-
-        let clipped1 = curve1.split_range(t_min..t_max);
-
-        // If clipping shrunk curve1's domain by less than 20%, bisect the longer domain.
-        if t_max - t_min > 0.8 {
-            if new_d1_len >= domain2_len {
-                let mid1 = f64::midpoint(new_d1_start, new_d1_end);
-                let (c1_left, c1_right) = clipped1.split(0.5);
-                self.clip(curve2, c1_left, domain2.clone(), new_d1_start..mid1, !flip);
-                self.clip(curve2, c1_right, domain2, mid1..new_d1_end, !flip);
-            } else {
-                let mid2 = f64::midpoint(domain2.start, domain2.end);
-                let (c2_left, c2_right) = curve2.split(0.5);
-                self.clip(
-                    c2_left,
-                    clipped1,
-                    domain2.start..mid2,
-                    new_d1_start..new_d1_end,
-                    !flip,
-                );
-                self.clip(
-                    c2_right,
-                    clipped1,
-                    mid2..domain2.end,
-                    new_d1_start..new_d1_end,
-                    !flip,
-                );
-            }
-        } else {
-            // Good progress: swap roles and clip curve2 against clipped1's fat line.
-            self.clip(curve2, clipped1, domain2, new_d1_start..new_d1_end, !flip);
+    fn map_quad(&self, q: &QuadraticBezierSegment) -> QuadraticBezierSegment {
+        QuadraticBezierSegment {
+            from: self.map_point(q.from),
+            ctrl: self.map_point(q.ctrl),
+            to: self.map_point(q.to),
         }
     }
 
-    /// Canonicalizes `(t1, t2)` against `(orig1, orig2)`, refines with 2D Newton-Raphson,
-    /// verifies the residual, and deduplicates into `results`.
-    fn record(&mut self, t1_raw: f64, t2_raw: f64, flip: bool) {
-        let (t1, t2) = if flip {
-            (t2_raw, t1_raw)
-        } else {
-            (t1_raw, t2_raw)
-        };
-
-        let (t1, t2) = refine_cubic_cubic(self.orig1, self.orig2, t1, t2);
-        let residual = (self.orig1.sample(t1) - self.orig2.sample(t2)).length();
-        if residual > RESIDUAL_REL_TOL * self.scale {
-            return;
-        }
-
-        if self.results.iter().any(|&(existing_t1, existing_t2)| {
-            (existing_t1 - t1).abs() < DEDUP_PARAM_EPSILON
-                && (existing_t2 - t2).abs() < DEDUP_PARAM_EPSILON
-        }) {
-            return;
-        }
-
-        if self.results.len() < MAX_INTERSECTIONS {
-            self.results.push((t1, t2));
+    fn map_cubic(&self, c: &CubicBezierSegment) -> CubicBezierSegment {
+        CubicBezierSegment {
+            from: self.map_point(c.from),
+            ctrl1: self.map_point(c.ctrl1),
+            ctrl2: self.map_point(c.ctrl2),
+            to: self.map_point(c.to),
         }
     }
 }
 
-/// Computes the parameter interval `[t_min, t_max]` in `[0, 1]` where `curve1` can lie within
-/// `curve2`'s fat line (bounded by the signed distance of `curve2`'s control points from its
-/// baseline). Returns `None` if `curve1`'s convex hull in `(t, distance)` space does not
-/// intersect the fat-line strip.
-fn clip_curve_to_fat_line(
-    curve1: &CubicBezierSegment,
-    curve2: &CubicBezierSegment,
-    scale: f64,
-) -> Option<(f64, f64)> {
-    // Unit normal to curve2's baseline (from -> to).
-    let baseline = curve2.to - curve2.from;
-    let baseline_len = baseline.length();
-    if baseline_len == 0.0 {
-        return Some((0.0, 1.0));
-    }
-    let normal = baseline.perp() / baseline_len;
-
-    // Signed distances of curve2's interior control points from its baseline.
-    let d1 = (curve2.ctrl1 - curve2.from).dot(normal);
-    let d2 = (curve2.ctrl2 - curve2.from).dot(normal);
-
-    // Sederberg's tight cubic fat-line bounds, padded by roundoff so exact axis-aligned
-    // intersections are never dropped by 1-ULP drift.
-    let pad = 16.0 * f64::EPSILON * scale;
-    let factor = if d1 * d2 > 0.0 { 0.75 } else { 4.0 / 9.0 };
-    let d_min = factor * d1.min(d2).min(0.0) - pad;
-    let d_max = factor * d1.max(d2).max(0.0) + pad;
-
-    // Distance polynomial of curve1 relative to curve2's baseline, represented as 2D points
-    // (i/3, dist_i) for i = 0, 1, 2, 3.
-    let pts = [
-        (0.0, (curve1.from - curve2.from).dot(normal)),
-        (1.0 / 3.0, (curve1.ctrl1 - curve2.from).dot(normal)),
-        (2.0 / 3.0, (curve1.ctrl2 - curve2.from).dot(normal)),
-        (1.0, (curve1.to - curve2.from).dot(normal)),
-    ];
-
-    // Quick reject if all control distances lie strictly outside [d_min, d_max].
-    let all_below = pts.iter().all(|&(_, y)| y < d_min);
-    let all_above = pts.iter().all(|&(_, y)| y > d_max);
-    if all_below || all_above {
-        return None;
-    }
-
-    // Intersect every pair of vertices (i, j) of the convex hull of `pts` with the horizontal
-    // strip y ∈ [d_min, d_max] and take the min/max t across all points and edge crossings
-    // inside the strip. Because the 4 points are ordered in t, every hull edge is a pair (i, j)
-    // with i < j, and any interior segment only tightens or stays within the hull's t-range.
-    let mut t_min = f64::INFINITY;
-    let mut t_max = f64::NEG_INFINITY;
-
-    for &(t, y) in &pts {
-        if y >= d_min && y <= d_max {
-            t_min = t_min.min(t);
-            t_max = t_max.max(t);
-        }
-    }
-
-    for (i, &(ti, yi)) in pts.iter().enumerate() {
-        for &(tj, yj) in pts.iter().skip(i + 1) {
-            let dy = yj - yi;
-            if dy == 0.0 {
-                continue;
-            }
-            for bound in [d_min, d_max] {
-                if (yi < bound && yj > bound) || (yi > bound && yj < bound) {
-                    let t = ti + (bound - yi) / dy * (tj - ti);
-                    t_min = t_min.min(t);
-                    t_max = t_max.max(t);
-                }
-            }
-        }
-    }
-
-    if !t_min.is_finite() || !t_max.is_finite() {
-        return None;
-    }
-
-    let t_min = t_min.clamp(0.0, 1.0);
-    let t_max = t_max.clamp(0.0, 1.0);
-    if t_min > t_max {
-        None
-    } else {
-        Some((t_min, t_max))
-    }
+/// Evaluates `a + b` element-wise on two equal-length Bernstein coefficient slices.
+fn bernstein_add(a: &[f64], b: &[f64]) -> SmallVec<[f64; 10]> {
+    a.iter().zip(b).map(|(&x, &y)| x + y).collect()
 }
 
-/// Refines a candidate intersection `(t1, t2)` on `c1` and `c2` using damped 2D Newton-Raphson
+/// Evaluates `a - b` element-wise on two equal-length Bernstein coefficient slices.
+fn bernstein_sub(a: &[f64], b: &[f64]) -> SmallVec<[f64; 10]> {
+    a.iter().zip(b).map(|(&x, &y)| x - y).collect()
+}
+
+/// Scales every Bernstein coefficient by `s`.
+fn bernstein_scale(a: &[f64], s: f64) -> SmallVec<[f64; 10]> {
+    a.iter().map(|&x| x * s).collect()
+}
+
+/// Refines a candidate intersection `(t1, t2)` on `(c1, c2)` using damped 2D Newton-Raphson
 /// on `F(t1, t2) = c1(t1) - c2(t2) = 0`.
-fn refine_cubic_cubic(
-    c1: &CubicBezierSegment,
-    c2: &CubicBezierSegment,
+fn refine_curve_pair<C1: ParamCurve, C2: ParamCurve>(
+    c1: &C1,
+    c2: &C2,
     mut t1: f64,
     mut t2: f64,
 ) -> (f64, f64) {
-    let eval_err_sq = |u: f64, v: f64| -> f64 {
-        let p1: Point = c1.sample(u);
-        let p2: Point = c2.sample(v);
-        (p1 - p2).square_length()
-    };
+    let eval_err_sq = |u: f64, v: f64| -> f64 { (c1.sample(u) - c2.sample(v)).square_length() };
 
     let mut best_t1 = t1.clamp(0.0, 1.0);
     let mut best_t2 = t2.clamp(0.0, 1.0);
@@ -332,7 +129,7 @@ fn refine_cubic_cubic(
     t1 = best_t1;
     t2 = best_t2;
 
-    for _ in 0..8 {
+    for _ in 0..10 {
         let diff = c1.sample(t1) - c2.sample(t2);
         let err_sq = diff.square_length();
         if err_sq == 0.0 {
@@ -345,7 +142,7 @@ fn refine_cubic_cubic(
         //              [ d1.y  -d2.y ]
         // det(J) = -d1.x * d2.y + d1.y * d2.x = -d1.cross(d2)
         let det = -d1.cross(d2);
-        if det.abs() <= 1e-24 {
+        if det.abs() <= NEWTON_MIN_DET {
             break;
         }
 
@@ -370,10 +167,403 @@ fn refine_cubic_cubic(
         t1 = next_t1;
         t2 = next_t2;
 
-        if dt1.abs() <= 1e-15 && dt2.abs() <= 1e-15 {
+        if dt1.abs() <= NEWTON_STEP_TOL && dt2.abs() <= NEWTON_STEP_TOL {
             break;
         }
     }
 
     (best_t1, best_t2)
+}
+
+/// Solves for all `t ∈ [0, 1]` where a normalized quadratic `q(t) = c0 + c1*t + c2*t^2`
+/// equals `target` by solving along the coordinate axis with larger polynomial norm.
+fn invert_quad_point(q: &QuadraticBezierSegment, target: Point) -> SmallVec<[f64; 2]> {
+    let c0 = q.from - target;
+    let c1 = (q.ctrl - q.from) * 2.0;
+    let c2 = (q.from - q.ctrl) + (q.to - q.ctrl);
+
+    let x_norm = c2.x.abs().max(c1.x.abs());
+    let y_norm = c2.y.abs().max(c1.y.abs());
+    if x_norm >= y_norm {
+        solve_quadratic(c2.x, c1.x, c0.x)
+    } else {
+        solve_quadratic(c2.y, c1.y, c0.y)
+    }
+}
+
+/// Solves for all `t ∈ [0, 1]` where a normalized cubic `c(t) = c0 + c1*t + c2*t^2 + c3*t^3`
+/// equals `target` by solving along the coordinate axis with larger polynomial norm.
+fn invert_cubic_point(c: &CubicBezierSegment, target: Point) -> SmallVec<[f64; 3]> {
+    let c0 = c.from - target;
+    let c1 = (c.ctrl1 - c.from) * 3.0;
+    let c2 = (c.from - c.ctrl1) * 3.0 + (c.ctrl2 - c.ctrl1) * 3.0;
+    let c3 = (c.to - c.from) + (c.ctrl1 - c.ctrl2) * 3.0;
+
+    let x_norm = c3.x.abs().max(c2.x.abs()).max(c1.x.abs());
+    let y_norm = c3.y.abs().max(c2.y.abs()).max(c1.y.abs());
+    if x_norm >= y_norm {
+        solve_cubic(c3.x, c2.x, c1.x, c0.x)
+    } else {
+        solve_cubic(c3.y, c2.y, c1.y, c0.y)
+    }
+}
+
+/// Intersects a collinear curve (lying on the line through `origin` with direction `dir`)
+/// with a second curve whose control points are `ctrl2` (length 3 for quad, 4 for cubic).
+fn intersect_collinear_with_curve<C1: ParamCurve, C2: ParamCurve>(
+    orig1: &C1,
+    orig2: &C2,
+    line_origin: Point,
+    line_dir: Vector,
+    ctrl2: &[Point],
+    invert_c1: impl Fn(Point) -> SmallVec<[f64; 3]>,
+    norm2: &C2,
+) -> SmallVec<[(f64, f64); 3]> {
+    let d_len = line_dir.length();
+    if d_len == 0.0 {
+        return smallvec![];
+    }
+    let normal = line_dir.perp() / d_len;
+    let signed_dists: SmallVec<[f64; 4]> = ctrl2
+        .iter()
+        .map(|&p| (p - line_origin).dot(normal))
+        .collect();
+
+    let u_roots: SmallVec<[f64; 3]> = match *signed_dists.as_slice() {
+        [d0, d1, d2] => {
+            let a = d0 - 2.0 * d1 + d2;
+            let b = 2.0 * (d1 - d0);
+            solve_quadratic(a, b, d0).into_iter().collect()
+        }
+        [d0, d1, d2, d3] => {
+            let a = -d0 + 3.0 * d1 - 3.0 * d2 + d3;
+            let b = 3.0 * (d0 - 2.0 * d1 + d2);
+            let c = 3.0 * (d1 - d0);
+            solve_cubic(a, b, c, d0)
+        }
+        _ => SmallVec::new(),
+    };
+
+    let eps_sq = PARAM_EPSILON * PARAM_EPSILON;
+    let mut results = SmallVec::<[(f64, f64); 3]>::new();
+    for u_cand in u_roots {
+        if !(-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&u_cand) {
+            continue;
+        }
+        let u_clamped = u_cand.clamp(0.0, 1.0);
+        let pt2 = norm2.sample(u_clamped);
+        for t_cand in invert_c1(pt2) {
+            if !(-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&t_cand) {
+                continue;
+            }
+            let (t, u) = refine_curve_pair(orig1, orig2, t_cand, u_clamped);
+            if (orig1.sample(t) - orig2.sample(u)).square_length() <= eps_sq {
+                results.push((t, u));
+            }
+        }
+    }
+    clean_intersections(results)
+}
+
+/// Implicitizes a normalized quadratic `q1` via its 2×2 Bézout resultant matrix and intersects
+/// it with a normalized curve `norm2` (control points `ctrl2`, degree 2 or 3).
+///
+/// For `q1(t) = c0 + c1*t + c2*t^2`, the 2×2 Bézout matrix is:
+/// ```text
+/// M_2(p) = [ l_21     l_20(p) ]
+///          [ l_20(p)  l_10(p) ]
+/// ```
+/// where `l_21 = c2 × c1`, `l_20(p) = c2 × (c0 - p)`, `l_10(p) = c1 × (c0 - p)`.
+/// `det(M_2(C_2(u))) = l_21 * l_10(C_2(u)) - l_20(C_2(u))^2 = 0` is a degree-4 (`Quad`) or
+/// degree-6 (`Cubic`) Bernstein polynomial on `[0, 1]`. Candidate parameters `t` on `q1` are
+/// recovered along its larger-norm coordinate axis via [`invert_quad_point`] (avoiding division
+/// by small `l_21` on skinny hairpins) and polished in world space with 2D Newton-Raphson.
+fn implicit_quad_intersections<C2: ParamCurve>(
+    orig1: &QuadraticBezierSegment,
+    orig2: &C2,
+    q1: &QuadraticBezierSegment,
+    norm2: &C2,
+    ctrl2: &[Point],
+) -> SmallVec<[(f64, f64); 3]> {
+    let c0 = q1.from;
+    let c1 = (q1.ctrl - q1.from) * 2.0;
+    let c2 = (q1.from - q1.ctrl) + (q1.to - q1.ctrl);
+    let l21 = c2.cross(c1);
+
+    let quad_scale = c2.length().max(c1.length());
+    if l21.abs() <= BEZOUT_DEGENERATE_TOL * quad_scale * quad_scale.max(BEZOUT_DEGENERATE_TOL) {
+        // Collinear quadratic: lies on a straight line.
+        let dir = if (q1.to - q1.from).square_length() >= (q1.ctrl - q1.from).square_length() {
+            q1.to - q1.from
+        } else {
+            q1.ctrl - q1.from
+        };
+        return intersect_collinear_with_curve(
+            orig1,
+            orig2,
+            c0,
+            dir,
+            ctrl2,
+            |pt| invert_quad_point(q1, pt).into_iter().collect(),
+            norm2,
+        );
+    }
+
+    let b_l20: SmallVec<[f64; 4]> = ctrl2.iter().map(|&p| c2.cross(c0 - p)).collect();
+    let b_l10: SmallVec<[f64; 4]> = ctrl2.iter().map(|&p| c1.cross(c0 - p)).collect();
+
+    let target_deg = 2 * (ctrl2.len() - 1);
+    let term1 = bernstein_scale(&bernstein_elevate(&b_l10, target_deg), l21);
+    let term2 = bernstein_mul(&b_l20, &b_l20);
+    let det = bernstein_sub(&term1, &term2);
+
+    // Reject coincident curves where det(M_2(C_2(u))) vanishes identically to roundoff.
+    let term_scale = term1
+        .iter()
+        .chain(&term2)
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    let det_max = det.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if det_max <= BEZOUT_DEGENERATE_TOL * term_scale {
+        return smallvec![];
+    }
+
+    let eps_sq = PARAM_EPSILON * PARAM_EPSILON;
+    let mut results = SmallVec::<[(f64, f64); 3]>::new();
+    for u_seed in solve_bernstein_on_unit_interval(&det) {
+        let pt2 = norm2.sample(u_seed);
+        for t_seed in invert_quad_point(q1, pt2) {
+            if (-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&t_seed) {
+                let (t, u) = refine_curve_pair(orig1, orig2, t_seed, u_seed);
+                if (orig1.sample(t) - orig2.sample(u)).square_length() <= eps_sq {
+                    results.push((t, u));
+                }
+            }
+        }
+    }
+    clean_intersections(results)
+}
+
+/// Computes `QuadraticBezierSegment × QuadraticBezierSegment` intersections via exact
+/// degree-4 Bézout implicitization in Bernstein basis.
+pub(super) fn quad_quad_intersections(
+    q1: &QuadraticBezierSegment,
+    q2: &QuadraticBezierSegment,
+) -> SmallVec<[(f64, f64); 3]> {
+    let Some(norm) = Normalization::from_boxes(q1.bounding_box(), q2.bounding_box()) else {
+        return smallvec![];
+    };
+    let n1 = norm.map_quad(q1);
+    let n2 = norm.map_quad(q2);
+
+    // Implicitize the better-conditioned (more curved) quadratic for symmetry and stability.
+    let curv = |q: &QuadraticBezierSegment| -> f64 {
+        let c1 = (q.ctrl - q.from) * 2.0;
+        let c2 = (q.from - q.ctrl) + (q.to - q.ctrl);
+        c2.cross(c1).abs()
+    };
+    if curv(&n2) > curv(&n1) {
+        implicit_quad_intersections(q2, q1, &n2, &n1, &[n1.from, n1.ctrl, n1.to])
+            .into_iter()
+            .map(|(u, t)| (t, u))
+            .collect()
+    } else {
+        implicit_quad_intersections(q1, q2, &n1, &n2, &[n2.from, n2.ctrl, n2.to])
+    }
+}
+
+/// Computes `QuadraticBezierSegment × CubicBezierSegment` intersections via exact
+/// degree-6 Bézout implicitization in Bernstein basis.
+pub(super) fn quad_cubic_intersections(
+    q1: &QuadraticBezierSegment,
+    c2: &CubicBezierSegment,
+) -> SmallVec<[(f64, f64); 3]> {
+    let Some(norm) = Normalization::from_boxes(q1.bounding_box(), c2.fast_bounding_box()) else {
+        return smallvec![];
+    };
+    let n1 = norm.map_quad(q1);
+    let n2 = norm.map_cubic(c2);
+    implicit_quad_intersections(q1, c2, &n1, &n2, &[n2.from, n2.ctrl1, n2.ctrl2, n2.to])
+}
+
+/// Implicitizes a normalized cubic `n1` via Sederberg's symmetric 3×3 Bézout resultant matrix
+/// and intersects it with a normalized cubic `n2`, returning `(t1, t2)` pairs on `(orig1, orig2)`.
+///
+/// For `n1(t) = c0 + c1*t + c2*t^2 + c3*t^3`, with `l_ij = c_i × c_j` and
+/// `l_i0(p) = c_i × (c0 - p)`:
+/// ```text
+/// M(p) = [ l_32     l_31          l_30(p) ]
+///        [ l_31     l_30(p) + l_21  l_20(p) ]
+///        [ l_30(p)  l_20(p)       l_10(p) ]
+/// ```
+/// `det(M(n2(u))) = 0` is a degree-9 Bernstein polynomial on `[0, 1]`.
+fn implicit_cubic_intersections(
+    orig1: &CubicBezierSegment,
+    orig2: &CubicBezierSegment,
+    n1: &CubicBezierSegment,
+    n2: &CubicBezierSegment,
+) -> SmallVec<[(f64, f64); 3]> {
+    let c0 = n1.from;
+    let c1 = (n1.ctrl1 - n1.from) * 3.0;
+    let c2 = (n1.from - n1.ctrl1) * 3.0 + (n1.ctrl2 - n1.ctrl1) * 3.0;
+    let c3 = (n1.to - n1.from) + (n1.ctrl1 - n1.ctrl2) * 3.0;
+
+    let l32 = c3.cross(c2);
+    let l31 = c3.cross(c1);
+    let l21 = c2.cross(c1);
+
+    let lower_scale = c2.length().max(c1.length());
+    // Degenerate case 1: near-quadratic cubic (c3 ≈ 0) — drop to exact 2×2 quadratic implicitization.
+    if c3.length() <= NEAR_QUADRATIC_TOL * lower_scale.max(BEZOUT_DEGENERATE_TOL) {
+        let q1_norm = QuadraticBezierSegment {
+            from: c0,
+            ctrl: c0 + c1 * 0.5,
+            to: c0 + c1 + c2,
+        };
+        let l21_q = c2.cross(c1);
+        let q_scale = lower_scale;
+        if l21_q.abs() <= BEZOUT_DEGENERATE_TOL * q_scale * q_scale.max(BEZOUT_DEGENERATE_TOL) {
+            let dir = if c2.square_length() >= c1.square_length() {
+                c2
+            } else {
+                c1
+            };
+            return intersect_collinear_with_curve(
+                orig1,
+                orig2,
+                c0,
+                dir,
+                &[n2.from, n2.ctrl1, n2.ctrl2, n2.to],
+                |pt| invert_cubic_point(n1, pt),
+                n2,
+            );
+        }
+        let ctrl2 = [n2.from, n2.ctrl1, n2.ctrl2, n2.to];
+        let b_l20: SmallVec<[f64; 4]> = ctrl2.iter().map(|&p| c2.cross(c0 - p)).collect();
+        let b_l10: SmallVec<[f64; 4]> = ctrl2.iter().map(|&p| c1.cross(c0 - p)).collect();
+        let term1 = bernstein_scale(&bernstein_elevate(&b_l10, 6), l21_q);
+        let term2 = bernstein_mul(&b_l20, &b_l20);
+        let det = bernstein_sub(&term1, &term2);
+
+        let eps_sq = PARAM_EPSILON * PARAM_EPSILON;
+        let mut results = SmallVec::<[(f64, f64); 3]>::new();
+        for u_seed in solve_bernstein_on_unit_interval(&det) {
+            let pt2 = n2.sample(u_seed);
+            for t_seed in invert_quad_point(&q1_norm, pt2) {
+                if (-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&t_seed) {
+                    let (t, u) = refine_curve_pair(orig1, orig2, t_seed, u_seed);
+                    if (orig1.sample(t) - orig2.sample(u)).square_length() <= eps_sq {
+                        results.push((t, u));
+                    }
+                }
+            }
+        }
+        return clean_intersections(results);
+    }
+
+    // Degenerate case 2: collinear cubic (all control points lie on one straight line).
+    let max_cross = l32.abs().max(l31.abs()).max(l21.abs());
+    let poly_scale = c3.length().max(lower_scale);
+    if max_cross <= BEZOUT_DEGENERATE_TOL * poly_scale * poly_scale.max(BEZOUT_DEGENERATE_TOL) {
+        let dir = if c3.square_length() >= c2.square_length()
+            && c3.square_length() >= c1.square_length()
+        {
+            c3
+        } else if c2.square_length() >= c1.square_length() {
+            c2
+        } else {
+            c1
+        };
+        return intersect_collinear_with_curve(
+            orig1,
+            orig2,
+            c0,
+            dir,
+            &[n2.from, n2.ctrl1, n2.ctrl2, n2.to],
+            |pt| invert_cubic_point(n1, pt),
+            n2,
+        );
+    }
+
+    let ctrl2 = [n2.from, n2.ctrl1, n2.ctrl2, n2.to];
+    let l30: SmallVec<[f64; 4]> = ctrl2.iter().map(|&p| c3.cross(c0 - p)).collect();
+    let l20: SmallVec<[f64; 4]> = ctrl2.iter().map(|&p| c2.cross(c0 - p)).collect();
+    let l10: SmallVec<[f64; 4]> = ctrl2.iter().map(|&p| c1.cross(c0 - p)).collect();
+    let m11: SmallVec<[f64; 4]> = l30.iter().map(|&v| v + l21).collect();
+
+    // Expand det(M(n2(u))) along Row 0 directly in Bernstein basis:
+    // det = l32 * (m11*l10 - l20^2) - l31 * (l31*l10 - l20*l30) + l30 * (l31*l20 - m11*l30)
+    let cof00 = bernstein_sub(&bernstein_mul(&m11, &l10), &bernstein_mul(&l20, &l20));
+    let cof01 = bernstein_sub(
+        &bernstein_scale(&bernstein_elevate(&l10, 6), l31),
+        &bernstein_mul(&l20, &l30),
+    );
+    let cof02 = bernstein_sub(
+        &bernstein_scale(&bernstein_elevate(&l20, 6), l31),
+        &bernstein_mul(&m11, &l30),
+    );
+
+    let term0 = bernstein_scale(&bernstein_elevate(&cof00, 9), l32);
+    let term1 = bernstein_scale(&bernstein_elevate(&cof01, 9), l31);
+    let term2 = bernstein_mul(&l30, &cof02);
+    let det = bernstein_add(&bernstein_sub(&term0, &term1), &term2);
+
+    // Reject coincident curves where det(M(n2(u))) vanishes identically to roundoff.
+    let term_scale = term0
+        .iter()
+        .chain(&term1)
+        .chain(&term2)
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    let det_max = det.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if det_max <= BEZOUT_DEGENERATE_TOL * term_scale {
+        return smallvec![];
+    }
+
+    let eps_sq = PARAM_EPSILON * PARAM_EPSILON;
+    let mut results = SmallVec::<[(f64, f64); 3]>::new();
+    for u_seed in solve_bernstein_on_unit_interval(&det) {
+        let pt2 = n2.sample(u_seed);
+        for t_seed in invert_cubic_point(n1, pt2) {
+            if !(-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&t_seed) {
+                continue;
+            }
+            let (t, u) = refine_curve_pair(orig1, orig2, t_seed, u_seed);
+            if (orig1.sample(t) - orig2.sample(u)).square_length() <= eps_sq {
+                results.push((t, u));
+            }
+        }
+    }
+    clean_intersections(results)
+}
+
+impl Intersections<CubicBezierSegment> for CubicBezierSegment {
+    fn intersections(&self, rhs: &CubicBezierSegment) -> SmallVec<[(f64, f64); 3]> {
+        let Some(norm) =
+            Normalization::from_boxes(self.fast_bounding_box(), rhs.fast_bounding_box())
+        else {
+            return smallvec![];
+        };
+        let n1 = norm.map_cubic(self);
+        let n2 = norm.map_cubic(rhs);
+
+        // Implicitize the better-conditioned cubic for symmetry and numerical stability.
+        let cond = |c: &CubicBezierSegment| -> f64 {
+            let c1 = (c.ctrl1 - c.from) * 3.0;
+            let c2 = (c.from - c.ctrl1) * 3.0 + (c.ctrl2 - c.ctrl1) * 3.0;
+            let c3 = (c.to - c.from) + (c.ctrl1 - c.ctrl2) * 3.0;
+            c3.cross(c2)
+                .abs()
+                .max(c3.cross(c1).abs())
+                .max(c2.cross(c1).abs())
+        };
+        if cond(&n2) > cond(&n1) {
+            implicit_cubic_intersections(rhs, self, &n2, &n1)
+                .into_iter()
+                .map(|(u, t)| (t, u))
+                .collect()
+        } else {
+            implicit_cubic_intersections(self, rhs, &n1, &n2)
+        }
+    }
 }

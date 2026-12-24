@@ -1,11 +1,16 @@
 //! Elliptical and circular arc intersections with lines, Béziers, and arcs.
 
+use core::f64::consts::TAU;
+
 use smallvec::{SmallVec, smallvec};
 
 use super::{Intersections, PARAM_EPSILON, ROUNDOFF_EPSILON};
 use crate::geom::{
-    curves::{Arc, CubicBezierSegment, LineSegment, SvgArc},
-    primitives::{Angle, Point, Transform},
+    curves::{
+        Arc, CubicBezierSegment, LineSegment, SvgArc,
+        roots::{solve_poly_on_unit_interval, solve_quartic},
+    },
+    primitives::{Angle, Point, Transform, vector},
     traits::{ParamCurve, Transformable},
 };
 
@@ -15,7 +20,7 @@ const ANGLE_SNAP_EPSILON: Angle = Angle {
 };
 
 /// Maximum number of iterations for Newton's method solvers.
-const NEWTON_MAX_ITERATIONS: usize = 5;
+const NEWTON_MAX_ITERATIONS: usize = 16;
 
 /// Convergence tolerance for Newton's method solvers.
 const NEWTON_EPSILON: f64 = 1e-12;
@@ -140,7 +145,7 @@ impl CanonicalArcTransform {
         let half_chord_len = (1.0 - closest_point_dist_sq).max(0.0).sqrt();
         let half_chord_delta_u = half_chord_len / seg_len_sq.sqrt();
 
-        let u_line_intersections: SmallVec<[f64; 2]> = if half_chord_delta_u < PARAM_EPSILON {
+        let u_line_intersections: SmallVec<[f64; 2]> = if half_chord_len < ROUNDOFF_EPSILON {
             // No chord, line is tangent
             smallvec![u_closest]
         } else {
@@ -224,21 +229,35 @@ impl Intersections<CubicBezierSegment> for SvgArc {
     fn intersections(&self, cbs: &CubicBezierSegment) -> SmallVec<[(f64, f64); 3]> {
         let arc = self.to_arc();
         let to_canonical = CanonicalArcTransform::new_arc_to_unit(&arc);
-        let mut results: SmallVec<[(f64, f64); 3]> = SmallVec::new();
+        let b = cbs.transformed(&to_canonical.to_canonical);
 
-        for arc_sub in &arc.to_cubic_beziers() {
-            for (u_cbs, _t_sub) in cbs.intersections(arc_sub) {
-                let u = to_canonical.refine_bezier_intersection(cbs, u_cbs);
-                let pt = cbs.sample(u);
-                if let Some(t_arc) = to_canonical.world_point_to_arc_t(pt)
-                    && (pt - arc.sample(t_arc)).square_length() <= PARAM_EPSILON * PARAM_EPSILON
-                    // This could happen if the intersection is at the joint of two bezier approximations
-                    && !results
-                        .iter()
-                        .any(|(_, existing_u)| (*existing_u - u).abs() < PARAM_EPSILON)
-                {
-                    results.push((t_arc, u));
-                }
+        // Express canonical Bézier b(u) = p0 + p1*u + p2*u^2 + p3*u^3 and solve |b(u)|^2 - 1 = 0.
+        let p0 = b.from.to_vector();
+        let p1 = (b.ctrl1 - b.from) * 3.0;
+        let p2 = (b.from - b.ctrl1) * 3.0 + (b.ctrl2 - b.ctrl1) * 3.0;
+        let p3 = (b.to - b.from) + (b.ctrl1 - b.ctrl2) * 3.0;
+        let coeffs = [
+            p0.dot(p0) - 1.0,
+            2.0 * p0.dot(p1),
+            p1.dot(p1) + 2.0 * p0.dot(p2),
+            2.0 * (p0.dot(p3) + p1.dot(p2)),
+            p2.dot(p2) + 2.0 * p1.dot(p3),
+            2.0 * p2.dot(p3),
+            p3.dot(p3),
+        ];
+
+        let mut results: SmallVec<[(f64, f64); 3]> = SmallVec::new();
+        for u_seed in solve_poly_on_unit_interval(&coeffs) {
+            let u = to_canonical.refine_bezier_intersection(cbs, u_seed);
+            let pt = cbs.sample(u);
+            if let Some(t_arc) = to_canonical.world_point_to_arc_t(pt)
+                && (pt - arc.sample(t_arc)).square_length() <= PARAM_EPSILON * PARAM_EPSILON
+                && !results.iter().any(|&(existing_t, existing_u)| {
+                    (existing_t - t_arc).abs() < PARAM_EPSILON
+                        && (existing_u - u).abs() < PARAM_EPSILON
+                })
+            {
+                results.push((t_arc, u));
             }
         }
 
@@ -395,14 +414,18 @@ fn refine_arc_arc(arc1: &Arc, arc2: &Arc, mut t: f64, mut u: f64) -> Option<(f64
     // delta_u = ((F2(u) - F1(t)) x F1'(t)) / (F1'(t) x F2'(u))
     //
     // We can repeatedly apply delta_t and delta_u as Newton's method.
-    let r_max = arc1
+    let coord_scale = arc1
         .radii
         .x
         .abs()
         .max(arc1.radii.y.abs())
         .max(arc2.radii.x.abs())
-        .max(arc2.radii.y.abs());
-    let linear_tolerance = (r_max * ROUNDOFF_EPSILON).max(NEWTON_EPSILON);
+        .max(arc2.radii.y.abs())
+        .max(arc1.center.x.abs())
+        .max(arc1.center.y.abs())
+        .max(arc2.center.x.abs())
+        .max(arc2.center.y.abs());
+    let linear_tolerance = (coord_scale * ROUNDOFF_EPSILON).max(NEWTON_EPSILON);
     let tolerance_sq = linear_tolerance.powi(2);
 
     for _ in 0..NEWTON_MAX_ITERATIONS {
@@ -424,10 +447,27 @@ fn refine_arc_arc(arc1: &Arc, arc2: &Arc, mut t: f64, mut u: f64) -> Option<(f64
         let dt = error.cross(f2_prime) / cross;
         let du = error.cross(f1_prime) / cross;
 
-        t = (t + dt).clamp(0.0, 1.0);
-        u = (u + du).clamp(0.0, 1.0);
+        // Backtracking line search so high-curvature ellipses don't overshoot.
+        let err_sq = error.square_length();
+        let mut alpha = 1.0;
+        let mut improved = false;
+        for _ in 0..6 {
+            let next_t = (t + alpha * dt).clamp(0.0, 1.0);
+            let next_u = (u + alpha * du).clamp(0.0, 1.0);
+            let next_err_sq = (arc2.sample(next_u) - arc1.sample(next_t)).square_length();
+            if next_err_sq < err_sq {
+                t = next_t;
+                u = next_u;
+                improved = true;
+                break;
+            }
+            alpha *= 0.5;
+        }
+        if !improved {
+            break;
+        }
 
-        if dt.abs() < NEWTON_EPSILON && du.abs() < NEWTON_EPSILON {
+        if (alpha * dt).abs() < NEWTON_EPSILON && (alpha * du).abs() < NEWTON_EPSILON {
             break;
         }
     }
@@ -449,27 +489,69 @@ impl Intersections<SvgArc> for SvgArc {
         if arc1.is_circular() && arc2.is_circular() {
             return intersect_circles(&arc1, &arc2);
         }
+        let sweep2 = arc2.sweep_angle.radians;
+        if sweep2 == 0.0 || arc1.sweep_angle.radians == 0.0 {
+            return smallvec![];
+        }
 
         let to_canonical1 = CanonicalArcTransform::new_arc_to_unit(&arc1);
-        let to_canonical2 = CanonicalArcTransform::new_arc_to_unit(&arc2);
+
+        // Map arc2 into arc1's canonical unit-circle frame:
+        // P(theta_mid + alpha) = center + u_mid * cos(alpha) + v_mid * sin(alpha).
+        let (sin_phi2, cos_phi2) = arc2.x_rotation.sin_cos();
+        let center2 = to_canonical1
+            .to_canonical
+            .transform_point(arc2.center)
+            .to_vector();
+        let u_axis = to_canonical1
+            .to_canonical
+            .transform_vector(vector(arc2.radii.x * cos_phi2, arc2.radii.x * sin_phi2));
+        let v_axis = to_canonical1
+            .to_canonical
+            .transform_vector(vector(-arc2.radii.y * sin_phi2, arc2.radii.y * cos_phi2));
+
+        let theta_mid = arc2.start_angle.radians + 0.5 * sweep2;
+        let (sin_m, cos_m) = theta_mid.sin_cos();
+        let u_mid = u_axis * cos_m + v_axis * sin_m;
+        let v_mid = v_axis * cos_m - u_axis * sin_m;
+
+        // Weierstrass substitution s = tan(alpha / 2):
+        // P(s) = (p_0 + p_1*s + p_2*s^2) / (1 + s^2),
+        // |P(s)|^2 = 1  <=>  |p_0 + p_1*s + p_2*s^2|^2 - (1 + s^2)^2 = 0.
+        let p_0 = center2 + u_mid;
+        let p_1 = v_mid * 2.0;
+        let p_2 = center2 - u_mid;
+        let q0 = p_0.dot(p_0) - 1.0;
+        let q1 = 2.0 * p_0.dot(p_1);
+        let q2 = p_1.dot(p_1) + 2.0 * p_0.dot(p_2) - 2.0;
+        let q3 = 2.0 * p_1.dot(p_2);
+        let q4 = p_2.dot(p_2) - 1.0;
+
+        let mut candidate_t2 = SmallVec::<[f64; 6]>::new();
+        for s in solve_quartic(q4, q3, q2, q1, q0) {
+            let alpha = 2.0 * s.atan();
+            let t2 = 0.5 + alpha / sweep2;
+            if (-ROUNDOFF_EPSILON..=1.0 + ROUNDOFF_EPSILON).contains(&t2) {
+                candidate_t2.push(t2.clamp(0.0, 1.0));
+            }
+        }
+        // Check the s = ±∞ point (alpha = ±π) for full-turn arcs.
+        if sweep2.abs() >= TAU - 1e-6 {
+            candidate_t2.push(0.0);
+            candidate_t2.push(1.0);
+        }
 
         let mut results: SmallVec<[(f64, f64); 3]> = SmallVec::new();
-        let cubics2 = arc2.to_cubic_beziers();
-        for sub1 in &arc1.to_cubic_beziers() {
-            for sub2 in &cubics2 {
-                for (t_sub1, _t_sub2) in sub1.intersections(sub2) {
-                    let pt = sub1.sample(t_sub1);
-                    if let (Some(seed_t1), Some(seed_t2)) = (
-                        to_canonical1.world_point_to_arc_t(pt),
-                        to_canonical2.world_point_to_arc_t(pt),
-                    ) && let Some((t1, t2)) = refine_arc_arc(&arc1, &arc2, seed_t1, seed_t2)
-                        && !results
-                            .iter()
-                            .any(|(existing_t1, _)| (*existing_t1 - t1).abs() < PARAM_EPSILON)
-                    {
-                        results.push((t1, t2));
-                    }
-                }
+        for seed_t2 in candidate_t2 {
+            let pt = arc2.sample(seed_t2);
+            if let Some(seed_t1) = to_canonical1.world_point_to_arc_t(pt)
+                && let Some((t1, t2)) = refine_arc_arc(&arc1, &arc2, seed_t1, seed_t2)
+                && !results.iter().any(|&(existing_t1, existing_t2)| {
+                    (existing_t1 - t1).abs() < PARAM_EPSILON
+                        && (existing_t2 - t2).abs() < PARAM_EPSILON
+                })
+            {
+                results.push((t1, t2));
             }
         }
 
@@ -539,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn arc_bezier_intersections_rejects_cubic_approx_false_positive() {
+    fn arc_bezier_intersections_rejects_near_miss_false_positive() {
         let quad = QuadraticBezierSegment {
             from: point(0.0, 0.0),
             ctrl: point(0.0, 0.0),

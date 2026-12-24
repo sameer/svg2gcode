@@ -168,3 +168,139 @@ impl Transformable for Box2D {
         transform.outer_transformed_box(self)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use hegel::TestCase;
+
+    use super::Transform;
+    use crate::geom::{
+        primitives::{Box2D, Point},
+        test_generators::{affine_transform, point_in, rect_in},
+    };
+
+    const BOUNDS: Box2D = Box2D::new(Point::new(-50.0, -50.0), Point::new(50.0, 50.0));
+
+    fn approx_transform(a: Transform, b: Transform, tol: f64) -> bool {
+        a.to_array()
+            .into_iter()
+            .zip(b.to_array())
+            .all(|(x, y)| (x - y).abs() <= tol)
+    }
+
+    #[hegel::test]
+    fn transform_group_and_action_laws(tc: TestCase) {
+        let a = tc.draw(affine_transform(5.0, 50.0));
+        let b = tc.draw(affine_transform(5.0, 50.0));
+        let c = tc.draw(affine_transform(5.0, 50.0));
+        let p = tc.draw(point_in(BOUNDS));
+
+        // Identity
+        assert_eq!(a.then(&Transform::identity()), a);
+        assert_eq!(Transform::identity().then(&a), a);
+
+        // Associativity: (a * b) * c == a * (b * c)
+        let lhs = a.then(&b).then(&c);
+        let rhs = a.then(&b.then(&c));
+        let scale = lhs
+            .to_array()
+            .into_iter()
+            .map(f64::abs)
+            .fold(1.0_f64, f64::max);
+        assert!(
+            approx_transform(lhs, rhs, 1e-10 * scale),
+            "associativity failed: lhs={lhs:?}, rhs={rhs:?}"
+        );
+
+        // Point action homomorphism: (a.then(b))(p) == b(a(p))
+        let composed = a.then(&b).transform_point(p);
+        let sequential = b.transform_point(a.transform_point(p));
+        let pt_scale = composed.x.abs().max(composed.y.abs()).max(1.0);
+        assert!((composed - sequential).length() <= 1e-10 * pt_scale);
+
+        // Determinant multiplicativity: det(a * b) == det(a) * det(b)
+        let det_ab = a.then(&b).determinant();
+        let det_a_det_b = a.determinant() * b.determinant();
+        assert!(
+            (det_ab - det_a_det_b).abs() <= 1e-10 * det_a_det_b.abs().max(1.0),
+            "det mismatch: {det_ab} vs {det_a_det_b}"
+        );
+
+        // Inverse: a * a^-1 == I and a^-1 * a == I
+        let inv = a.inverse().expect("non-singular transform must invert");
+        assert!(
+            approx_transform(a.then(&inv), Transform::identity(), 1e-9),
+            "a * a^-1 = {:?}",
+            a.then(&inv)
+        );
+        assert!(
+            approx_transform(inv.then(&a), Transform::identity(), 1e-9),
+            "a^-1 * a = {:?}",
+            inv.then(&a)
+        );
+
+        // outer_transformed_box soundness: every point in rect maps inside transformed box
+        let rect = tc.draw(rect_in(BOUNDS, 0.0));
+        let q = tc.draw(point_in(rect));
+        let tbox = a.outer_transformed_box(&rect).inflate(1e-9, 1e-9);
+        assert!(
+            tbox.contains_inclusive(a.transform_point(q)),
+            "transformed point {:?} outside outer_transformed_box {:?}",
+            a.transform_point(q),
+            tbox
+        );
+
+        // transform_vector equals linear difference of transform_point
+        let v = q - p;
+        let tv = a.transform_vector(v);
+        let dp = a.transform_point(p + v) - a.transform_point(p);
+        let v_scale = tv.length().max(dp.length()).max(1.0);
+        assert!((tv - dp).length() <= 1e-10 * v_scale);
+    }
+
+    #[hegel::test]
+    fn rotation_and_skew_geometric_laws(tc: TestCase) {
+        use core::f64::consts::{FRAC_PI_2, TAU};
+
+        use crate::geom::{
+            primitives::{Angle, vector},
+            test_generators::coord,
+        };
+
+        let a = Angle::radians(tc.draw(coord(-TAU, TAU)));
+        let b = Angle::radians(tc.draw(coord(-TAU, TAU)));
+        let ra = Transform::rotation(a);
+        let rb = Transform::rotation(b);
+
+        // Rotation: det == 1, R(a) * R(b) == R(a + b), R(a) * R(-a) == I
+        assert!((ra.determinant() - 1.0).abs() <= 1e-12);
+        assert!(approx_transform(
+            ra.then(&rb),
+            Transform::rotation(a + b),
+            1e-12
+        ));
+        assert!(approx_transform(
+            ra.then(&Transform::rotation(-a)),
+            Transform::identity(),
+            1e-12
+        ));
+
+        // Rotation preserves vector lengths and dot products
+        let u = vector(tc.draw(coord(-100.0, 100.0)), tc.draw(coord(-100.0, 100.0)));
+        let v = vector(tc.draw(coord(-100.0, 100.0)), tc.draw(coord(-100.0, 100.0)));
+        let ru = ra.transform_vector(u);
+        let rv = ra.transform_vector(v);
+        let scale = u.square_length().max(v.square_length()).max(1.0);
+        assert!((ru.length() - u.length()).abs() <= 1e-11 * u.length().max(1.0));
+        assert!((ru.dot(rv) - u.dot(v)).abs() <= 1e-11 * scale);
+
+        // Skew preserves area (det == 1) and fixes its axis
+        let skew_angle = Angle::radians(tc.draw(coord(-FRAC_PI_2 + 0.1, FRAC_PI_2 - 0.1)));
+        let sx = Transform::skew_x(skew_angle);
+        let sy = Transform::skew_y(skew_angle);
+        assert!((sx.determinant() - 1.0).abs() <= 1e-12);
+        assert!((sy.determinant() - 1.0).abs() <= 1e-12);
+        assert_eq!(sx.transform_vector(vector(u.x, 0.0)), vector(u.x, 0.0));
+        assert_eq!(sy.transform_vector(vector(0.0, u.y)), vector(0.0, u.y));
+    }
+}

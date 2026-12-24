@@ -1,11 +1,8 @@
 use std::{
-    f64::consts::{FRAC_PI_2, PI, TAU},
+    f64::consts::{PI, TAU},
     ops::Range,
 };
 
-use smallvec::SmallVec;
-
-use super::CubicBezierSegment;
 use crate::geom::{
     primitives::{Angle, Box2D, Point, Transform, Vector, point, vector},
     traits::{BoundingBox, ParamCurve, Transformable},
@@ -84,61 +81,6 @@ impl Arc {
             x_rotation: self.x_rotation,
             flags,
         }
-    }
-
-    /// Approximates the arc as a sequence of cubic Bézier segments (at most `π/2` sweep each).
-    #[must_use]
-    pub fn to_cubic_beziers(&self) -> SmallVec<[CubicBezierSegment; 4]> {
-        let mut segments = SmallVec::new();
-        let sweep = self.sweep_angle.radians;
-        if sweep == 0.0 || !sweep.is_finite() {
-            return segments;
-        }
-        let num_segs = ((sweep.abs() / FRAC_PI_2).ceil() as usize).clamp(1, 1024);
-        let delta = sweep / (num_segs as f64);
-        // Standard cubic Bézier approximation of a circular arc of angle `delta`:
-        // alpha = (4/3) * tan(delta / 4)
-        let alpha = (4.0 / 3.0) * (delta * 0.25).tan();
-
-        let (sin_phi, cos_phi) = self.x_rotation.sin_cos();
-        let rx = self.radii.x;
-        let ry = self.radii.y;
-
-        let eval_pt_and_deriv = |theta: f64| -> (Point, Vector) {
-            let (sin_t, cos_t) = theta.sin_cos();
-            let px = rx * cos_t;
-            let py = ry * sin_t;
-            let dx = -rx * sin_t;
-            let dy = ry * cos_t;
-            (
-                point(
-                    self.center.x + cos_phi * px - sin_phi * py,
-                    self.center.y + sin_phi * px + cos_phi * py,
-                ),
-                vector(cos_phi * dx - sin_phi * dy, sin_phi * dx + cos_phi * dy),
-            )
-        };
-
-        let mut theta0 = self.start_angle.radians;
-        let (mut p0, mut d0) = eval_pt_and_deriv(theta0);
-        for i in 1..=num_segs {
-            let theta1 = if i == num_segs {
-                self.start_angle.radians + sweep
-            } else {
-                theta0 + delta
-            };
-            let (p1, d1) = eval_pt_and_deriv(theta1);
-            segments.push(CubicBezierSegment {
-                from: p0,
-                ctrl1: p0 + d0 * alpha,
-                ctrl2: p1 - d1 * alpha,
-                to: p1,
-            });
-            theta0 = theta1;
-            p0 = p1;
-            d0 = d1;
-        }
-        segments
     }
 
     /// Returns whether this arc has circular (equal) radii within floating-point roundoff.
@@ -345,6 +287,12 @@ impl SvgArc {
         } else if !self.flags.sweep && sweep_rad > 0.0 {
             sweep_rad -= TAU;
         }
+        // Keep 1-ULP roundoff near ±π consistent with `large_arc`.
+        if (!self.flags.large_arc && sweep_rad.abs() > PI)
+            || (self.flags.large_arc && sweep_rad.abs() < PI)
+        {
+            sweep_rad = PI.copysign(sweep_rad);
+        }
 
         Arc {
             center,
@@ -393,6 +341,16 @@ impl Transformable for SvgArc {
 
         // Translation does not affect rotation, radii, or flags.
         let [a, b, c, d, _tx, _ty] = transform.to_array();
+        #[allow(clippy::float_cmp)]
+        if a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0 {
+            return Self {
+                from,
+                to,
+                radii: self.radii,
+                x_rotation: self.x_rotation,
+                flags: self.flags,
+            };
+        }
         let (x_rotation, radii) = {
             let (sin, cos) = self.x_rotation.sin_cos();
 
@@ -406,34 +364,23 @@ impl Transformable for SvgArc {
             //                      [ L K ]
             let J = ma0 * ma0 + ma2 * ma2;
             let K = ma1 * ma1 + ma3 * ma3;
-
-            // Discriminant of the characteristic polynomial of ma * transpose(ma)
-            let D = ((ma0 - ma3).powi(2) + (ma2 + ma1).powi(2))
-                * ((ma0 + ma3).powi(2) + (ma2 - ma1).powi(2));
+            let L = ma0 * ma1 + ma2 * ma3;
 
             let JK = f64::midpoint(J, K);
+            let diff = (J - K).hypot(2.0 * L);
 
             // Check if the image is (almost) a circle.
-            if D < 1e-12 * JK {
+            if diff <= 1e-12 * JK {
                 (Angle::zero(), Vector::splat(JK.sqrt()))
             } else {
-                let L = ma0 * ma1 + ma2 * ma3;
-                let D = D.sqrt();
-
-                let l1 = JK + D * 0.5;
-                let l2 = (JK - D * 0.5).max(0.0);
-                let ax = if L.abs() < 1e-12 && (l1 - K).abs() < 1e-12 {
-                    Angle::frac_pi_2()
+                let l1 = JK + 0.5 * diff;
+                let det_ma = ma0 * ma3 - ma1 * ma2;
+                let l2 = if l1 > 0.0 {
+                    (det_ma * det_ma) / l1
                 } else {
-                    Angle::radians(
-                        (if L.abs() > (l1 - K).abs() {
-                            (l1 - J) / L
-                        } else {
-                            L / (l1 - K)
-                        })
-                        .atan(),
-                    )
+                    0.0
                 };
+                let ax = Angle::radians(0.5 * (2.0 * L).atan2(J - K));
                 (ax, vector(l1.sqrt(), l2.sqrt()))
             }
         };
@@ -469,5 +416,34 @@ impl From<SvgArc> for Arc {
     #[inline]
     fn from(svg_arc: SvgArc) -> Self {
         svg_arc.to_arc()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hegel::TestCase;
+
+    use crate::geom::{
+        primitives::{Box2D, Point},
+        test_generators::{coord, svg_arc},
+        traits::{BoundingBox, ParamCurve},
+    };
+
+    const BOUNDS: Box2D = Box2D::new(Point::new(-50.0, -50.0), Point::new(50.0, 50.0));
+
+    #[hegel::test]
+    fn svg_arc_reversed_is_involution_and_reverses_samples(tc: TestCase) {
+        let arc_svg = tc.draw(svg_arc(BOUNDS));
+        let t = tc.draw(coord(0.0, 1.0));
+
+        assert_eq!(arc_svg.reversed().reversed(), arc_svg);
+
+        let scale = arc_svg.bounding_box().size().length().max(1.0);
+        let p_rev = arc_svg.reversed().to_arc().sample(t);
+        let p_orig = arc_svg.to_arc().sample(1.0 - t);
+        assert!(
+            (p_rev - p_orig).length() <= 1e-8 * scale,
+            "SvgArc::reversed sample mismatch at t={t}: p_rev={p_rev:?}, p_orig={p_orig:?}"
+        );
     }
 }

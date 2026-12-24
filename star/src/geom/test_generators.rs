@@ -1,12 +1,12 @@
 //! Shared `hegel` generators for `geom` primitive property tests.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use hegel::{TestCase, generators as gs};
 
 use super::{
     curves::{Arc, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc},
-    primitives::{Angle, Box2D, Point, point, vector},
+    primitives::{Angle, Box2D, Point, Transform, point, vector},
     traits::BoundingBox,
 };
 
@@ -34,66 +34,285 @@ pub fn point_in(tc: &TestCase, bounds: Box2D) -> Point {
     )
 }
 
+/// Nudges `p` at least `min_dist` away from `anchor` while staying inside `bounds`.
+fn ensure_apart(anchor: Point, p: Point, bounds: Box2D, min_dist: f64) -> Point {
+    if (p - anchor).length() >= min_dist {
+        return p;
+    }
+    let to_center = bounds.min.lerp(bounds.max, 0.5) - anchor;
+    let dir = if to_center.length() > 1e-12 {
+        to_center.normalize()
+    } else {
+        vector(1.0, 0.0)
+    };
+    let nudged = anchor + dir * min_dist;
+    point(
+        nudged.x.clamp(bounds.min.x, bounds.max.x),
+        nudged.y.clamp(bounds.min.y, bounds.max.y),
+    )
+}
+
 #[hegel::composite]
 pub fn line_segment(tc: &TestCase, bounds: Box2D) -> LineSegment {
-    let [from, to] = tc.draw(gs::arrays(point_in(bounds)));
-    let seg = LineSegment { from, to };
-
-    tc.assume(seg.length() >= MIN_LEN);
-    seg
+    let [from, raw_to] = tc.draw(gs::arrays(point_in(bounds)));
+    let to = ensure_apart(from, raw_to, bounds, MIN_LEN);
+    LineSegment { from, to }
 }
 
 #[hegel::composite]
 pub fn quadratic_bezier(tc: &TestCase, bounds: Box2D) -> QuadraticBezierSegment {
-    let [from, ctrl, to] = tc.draw(gs::arrays(point_in(bounds)));
+    let mut seg = match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+        // Collinear foldback: ctrl lies on the line through from..to
+        2 => {
+            tc.event("quad/foldback");
+            let [from, raw_to] = tc.draw(gs::arrays(point_in(bounds)));
+            let to = ensure_apart(from, raw_to, bounds, MIN_LEN);
+            let alpha = tc.draw(coord(-1.0, 2.0));
+            let raw = from.lerp(to, alpha);
+            let ctrl = point(
+                raw.x.clamp(bounds.min.x, bounds.max.x),
+                raw.y.clamp(bounds.min.y, bounds.max.y),
+            );
+            QuadraticBezierSegment { from, ctrl, to }
+        }
+        // Closed spike (from == to) or zero endpoint tangent (ctrl == from / to)
+        3 => {
+            tc.event("quad/spike_or_cusp");
+            let [from, raw_ctrl, raw_to] = tc.draw(gs::arrays(point_in(bounds)));
+            match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
+                0 => QuadraticBezierSegment {
+                    from,
+                    ctrl: ensure_apart(from, raw_ctrl, bounds, MIN_LEN),
+                    to: from,
+                },
+                1 => QuadraticBezierSegment {
+                    from,
+                    ctrl: from,
+                    to: ensure_apart(from, raw_to, bounds, MIN_LEN),
+                },
+                _ => {
+                    let to = ensure_apart(from, raw_to, bounds, MIN_LEN);
+                    QuadraticBezierSegment { from, ctrl: to, to }
+                }
+            }
+        }
+        // General uniform quadratic
+        _ => {
+            tc.event("quad/general");
+            let [from, ctrl, to] = tc.draw(gs::arrays(point_in(bounds)));
+            QuadraticBezierSegment { from, ctrl, to }
+        }
+    };
 
-    tc.assume((to - from).length() >= MIN_LEN || (ctrl - from).length() >= MIN_LEN);
-    QuadraticBezierSegment { from, ctrl, to }
+    if (seg.to - seg.from).length() < MIN_LEN && (seg.ctrl - seg.from).length() < MIN_LEN {
+        seg.to = ensure_apart(seg.from, seg.to, bounds, MIN_LEN);
+    }
+    seg
 }
 
 #[hegel::composite]
 pub fn cubic_bezier(tc: &TestCase, bounds: Box2D) -> CubicBezierSegment {
-    let [from, ctrl1, ctrl2, to] = tc.draw(gs::arrays(point_in(bounds)));
+    let mut seg = match tc.draw(gs::integers::<u8>().min_value(0).max_value(5)) {
+        // Zero endpoint tangent (cusp) or coincident interior controls
+        2 => {
+            tc.event("cubic/cusp");
+            let [from, ctrl1, ctrl2, to] = tc.draw(gs::arrays(point_in(bounds)));
+            match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
+                0 => CubicBezierSegment {
+                    from,
+                    ctrl1: from,
+                    ctrl2,
+                    to,
+                },
+                1 => CubicBezierSegment {
+                    from,
+                    ctrl1,
+                    ctrl2: to,
+                    to,
+                },
+                _ => CubicBezierSegment {
+                    from,
+                    ctrl1,
+                    ctrl2: ctrl1,
+                    to,
+                },
+            }
+        }
+        // Closed loop (from == to)
+        3 => {
+            tc.event("cubic/closed_loop");
+            let [from, raw_ctrl1, ctrl2] = tc.draw(gs::arrays(point_in(bounds)));
+            let ctrl1 = ensure_apart(from, raw_ctrl1, bounds, MIN_LEN);
+            CubicBezierSegment {
+                from,
+                ctrl1,
+                ctrl2,
+                to: from,
+            }
+        }
+        // Collinear foldback: all 4 points on one line
+        4 => {
+            tc.event("cubic/foldback");
+            let [from, raw_to] = tc.draw(gs::arrays(point_in(bounds)));
+            let to = ensure_apart(from, raw_to, bounds, MIN_LEN);
+            let [a1, a2] = tc.draw(gs::arrays(coord(-1.0, 2.0)));
+            let clamp_pt = |p: Point| {
+                point(
+                    p.x.clamp(bounds.min.x, bounds.max.x),
+                    p.y.clamp(bounds.min.y, bounds.max.y),
+                )
+            };
+            CubicBezierSegment {
+                from,
+                ctrl1: clamp_pt(from.lerp(to, a1)),
+                ctrl2: clamp_pt(from.lerp(to, a2)),
+                to,
+            }
+        }
+        // Near-quadratic cubic (tiny non-zero t^3 coefficient)
+        5 => {
+            tc.event("cubic/near_quadratic");
+            let q = tc.draw(quadratic_bezier(bounds));
+            let mut c = q.to_cubic();
+            let eps = 10.0_f64.powf(tc.draw(coord(-12.0, -5.0)));
+            let sign = if tc.draw(gs::booleans()) { 1.0 } else { -1.0 };
+            c.to = point(
+                (c.to.x + sign * eps).clamp(bounds.min.x, bounds.max.x),
+                (c.to.y - sign * eps).clamp(bounds.min.y, bounds.max.y),
+            );
+            c
+        }
+        // General uniform cubic
+        _ => {
+            tc.event("cubic/general");
+            let [from, ctrl1, ctrl2, to] = tc.draw(gs::arrays(point_in(bounds)));
+            CubicBezierSegment {
+                from,
+                ctrl1,
+                ctrl2,
+                to,
+            }
+        }
+    };
 
-    tc.assume(
-        (to - from).length() >= MIN_LEN
-            || (ctrl1 - from).length() >= MIN_LEN
-            || (ctrl2 - from).length() >= MIN_LEN,
-    );
-    CubicBezierSegment {
-        from,
-        ctrl1,
-        ctrl2,
-        to,
+    if (seg.to - seg.from).length() < MIN_LEN
+        && (seg.ctrl1 - seg.from).length() < MIN_LEN
+        && (seg.ctrl2 - seg.from).length() < MIN_LEN
+    {
+        seg.to = ensure_apart(seg.from, seg.to, bounds, MIN_LEN);
     }
+    seg
+}
+
+/// Cubic Bézier whose endpoints are constructively separated by at least `min_chord`.
+#[hegel::composite]
+pub fn open_cubic_bezier(tc: &TestCase, bounds: Box2D, min_chord: f64) -> CubicBezierSegment {
+    let mut seg = tc.draw(cubic_bezier(bounds));
+    seg.to = ensure_apart(seg.from, seg.to, bounds, min_chord);
+    seg
 }
 
 #[hegel::composite]
 pub fn svg_arc(tc: &TestCase, bounds: Box2D) -> SvgArc {
     let max_r = bounds.size().length() * 0.5;
-    let [rx, ry] = tc.draw(gs::arrays(coord(MIN_LEN, max_r)));
-    let [start_angle, x_rotation] = tc.draw(gs::arrays(coord(0.0, TAU))).map(Angle::radians);
-    let sweep_angle = Angle::radians(tc.draw(coord(-TAU, TAU)));
+    let start_angle = Angle::radians(tc.draw(coord(0.0, TAU)));
+    let x_rotation = Angle::radians(tc.draw(coord(0.0, TAU)));
+    let sign = if tc.draw(gs::booleans()) { 1.0 } else { -1.0 };
+
+    let (rx, ry, sweep_rad) = match tc.draw(gs::integers::<u8>().min_value(0).max_value(5)) {
+        // Exact circular arc (exercises Arc::is_circular() and intersect_circles)
+        2 => {
+            tc.event("arc/circle");
+            let r = tc.draw(coord(MIN_LEN, max_r));
+            let sweep = tc.draw(coord(-TAU, TAU));
+            (r, r, sweep)
+        }
+        // Nearly semicircular (|sweep| ≈ π, where large_arc flips)
+        3 => {
+            tc.event("arc/semicircle");
+            let [rx, ry] = tc.draw(gs::arrays(coord(MIN_LEN, max_r)));
+            let delta = 10.0_f64.powf(tc.draw(coord(-6.0, -2.0)));
+            let delta_sign = if tc.draw(gs::booleans()) { 1.0 } else { -1.0 };
+            (rx, ry, sign * (PI + delta_sign * delta))
+        }
+        // Nearly full ellipse (|sweep| ≈ 2π)
+        4 => {
+            tc.event("arc/nearly_full");
+            let [rx, ry] = tc.draw(gs::arrays(coord(MIN_LEN, max_r)));
+            let gap = 10.0_f64.powf(tc.draw(coord(-3.0, -1.0)));
+            (rx, ry, sign * (TAU - gap))
+        }
+        // High aspect ratio ellipse (up to 1000:1) or large-radius shallow arc
+        5 => {
+            if tc.draw(gs::booleans()) {
+                tc.event("arc/skinny_ellipse");
+                let major = tc.draw(coord(1.0_f64.min(max_r), max_r));
+                let ratio = 10.0_f64.powf(tc.draw(coord(-3.0, -1.5)));
+                let minor = (major * ratio).max(MIN_LEN * 0.1);
+                let sweep = tc.draw(coord(-TAU, TAU));
+                (major, minor, sweep)
+            } else {
+                tc.event("arc/shallow_large_r");
+                let r = tc.draw(coord(100.0, 5_000.0));
+                let sweep = sign * tc.draw(coord(1e-4, 0.05));
+                (r, r, sweep)
+            }
+        }
+        // General elliptical arc
+        _ => {
+            tc.event("arc/general");
+            let [rx, ry] = tc.draw(gs::arrays(coord(MIN_LEN, max_r)));
+            let sweep = tc.draw(coord(-TAU, TAU));
+            (rx, ry, sweep)
+        }
+    };
 
     let mut arc = Arc {
         center: Point::zero(),
         radii: vector(rx, ry),
         start_angle,
-        sweep_angle,
+        sweep_angle: Angle::radians(sweep_rad),
         x_rotation,
     };
-    let bb = arc.bounding_box();
-    tc.assume(bb.width() <= bounds.width() && bb.height() <= bounds.height());
+    // Ensure endpoints are separated by at least MIN_LEN (avoiding degenerate zero-chord arcs).
+    if (arc.to() - arc.from()).length() < MIN_LEN {
+        // Choose a sweep whose chord is well-separated while keeping the arc's direction.
+        let safe_sweep = PI.copysign(if sweep_rad == 0.0 { sign } else { sweep_rad });
+        arc.sweep_angle = Angle::radians(safe_sweep);
+        if (arc.to() - arc.from()).length() < MIN_LEN {
+            // Endpoints fell on a very tiny minor axis; rotate start_angle by π/2 onto the major axis.
+            arc.start_angle = Angle::radians(start_angle.radians + std::f64::consts::FRAC_PI_2);
+        }
+    }
 
-    let center_bounds = Box2D::new(
-        point(bounds.min.x - bb.min.x, bounds.min.y - bb.min.y),
-        point(bounds.max.x - bb.max.x, bounds.max.y - bb.max.y),
-    );
+    // Uniformly scale radii down if the arc's bounding box exceeds `bounds`,
+    // preserving aspect ratio, circularity, rotation, and sweep angle.
+    let mut bb = arc.bounding_box();
+    let scale_x = if bb.width() > bounds.width() {
+        bounds.width() / bb.width()
+    } else {
+        1.0
+    };
+    let scale_y = if bb.height() > bounds.height() {
+        bounds.height() / bb.height()
+    } else {
+        1.0
+    };
+    let fit_scale = scale_x.min(scale_y);
+    if fit_scale < 1.0 {
+        let s = fit_scale * (1.0 - 1e-6);
+        arc.radii = vector(arc.radii.x * s, arc.radii.y * s);
+        bb = arc.bounding_box();
+    }
+
+    let min_cx = bounds.min.x - bb.min.x;
+    let max_cx = (bounds.max.x - bb.max.x).max(min_cx);
+    let min_cy = bounds.min.y - bb.min.y;
+    let max_cy = (bounds.max.y - bb.max.y).max(min_cy);
+    let center_bounds = Box2D::new(point(min_cx, min_cy), point(max_cx, max_cy));
     arc.center = tc.draw(point_in(center_bounds));
 
-    let svg_arc = arc.to_svg_arc();
-    tc.assume((svg_arc.to - svg_arc.from).length() >= MIN_LEN);
-    svg_arc
+    arc.to_svg_arc()
 }
 
 /// Axis-aligned rectangle within `bounds` with width and height >= `min_extent`.
@@ -106,4 +325,44 @@ pub fn rect_in(tc: &TestCase, bounds: Box2D, min_extent: f64) -> Box2D {
         point(bounds.max.x - width, bounds.max.y - height),
     )));
     Box2D::new(min, min + vector(width, height))
+}
+
+/// Well-conditioned invertible 2D affine transform (including shears, reflections, non-uniform scales).
+#[hegel::composite]
+pub fn affine_transform(tc: &TestCase, linear_bound: f64, translate_bound: f64) -> Transform {
+    let sx_mag = tc.draw(coord(0.25, linear_bound.max(0.5)));
+    let sy_mag = tc.draw(coord(0.25, linear_bound.max(0.5)));
+    let sx = if tc.draw(gs::booleans()) {
+        sx_mag
+    } else {
+        -sx_mag
+    };
+    let sy = if tc.draw(gs::booleans()) {
+        sy_mag
+    } else {
+        -sy_mag
+    };
+    let shear = tc.draw(coord(-1.5, 1.5));
+    let angle = Angle::radians(tc.draw(coord(-TAU, TAU)));
+    let [tx, ty] = tc.draw(gs::arrays(coord(-translate_bound, translate_bound)));
+    let xform = Transform::new(sx, 0.0, shear, sy, 0.0, 0.0)
+        .then_rotate(angle)
+        .then_translate(vector(tx, ty));
+    if xform.determinant() < 0.0 {
+        tc.event("xform/reflection");
+    } else {
+        tc.event("xform/orientation_preserving");
+    }
+    xform
+}
+
+/// Similarity transform: uniform positive scale, rotation, and translation.
+#[hegel::composite]
+pub fn similarity_transform(tc: &TestCase, translate_bound: f64) -> Transform {
+    let scale = tc.draw(coord(0.25, 4.0));
+    let angle = Angle::radians(tc.draw(coord(-TAU, TAU)));
+    let [tx, ty] = tc.draw(gs::arrays(coord(-translate_bound, translate_bound)));
+    Transform::scale(scale, scale)
+        .then_rotate(angle)
+        .then_translate(vector(tx, ty))
 }

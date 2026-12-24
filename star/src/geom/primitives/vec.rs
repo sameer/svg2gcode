@@ -297,8 +297,9 @@ impl Angle {
     /// Normalizes the angle to `[0, 2π)`.
     #[inline]
     pub fn positive(self) -> Self {
+        let radians = self.radians.rem_euclid(TAU);
         Self {
-            radians: self.radians.rem_euclid(TAU),
+            radians: if radians >= TAU { 0.0 } else { radians },
         }
     }
 
@@ -358,5 +359,86 @@ impl Div<Angle> for Angle {
     #[inline]
     fn div(self, rhs: Self) -> f64 {
         self.radians / rhs.radians
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::TAU;
+
+    use hegel::TestCase;
+
+    use super::{Angle, diff_of_products, point, vector};
+    use crate::geom::test_generators::coord;
+
+    #[hegel::test]
+    fn diff_of_products_identities(tc: TestCase) {
+        let a = tc.draw(coord(-1e6, 1e6));
+        let b = tc.draw(coord(-1e6, 1e6));
+        let c = tc.draw(coord(-1e6, 1e6));
+        let d = tc.draw(coord(-1e6, 1e6));
+
+        // Exact cancellation when a*b == c*d
+        assert_eq!(diff_of_products(a, b, a, b), 0.0);
+        assert_eq!(diff_of_products(a, b, b, a), 0.0);
+
+        // Exact antisymmetry: (a*b - c*d) == -(c*d - a*b)
+        let fwd = diff_of_products(a, b, c, d);
+        let rev = diff_of_products(c, d, a, b);
+        assert!(
+            (fwd + rev).abs() <= 4.0 * f64::EPSILON * fwd.abs().max(1.0),
+            "antisymmetry failed: fwd={fwd}, rev={rev}"
+        );
+    }
+
+    #[hegel::test]
+    fn vector_perp_dot_cross_and_angle_laws(tc: TestCase) {
+        let vx = tc.draw(coord(-1e3, 1e3));
+        let vy = tc.draw(coord(-1e3, 1e3));
+        let v = vector(vx, vy);
+        let p = v.perp();
+
+        // perp is orthogonal and preserves length
+        assert!(v.dot(p).abs() <= 1e-12 * v.square_length().max(1.0));
+        assert!(
+            (v.square_length() - p.square_length()).abs() <= 1e-12 * v.square_length().max(1.0)
+        );
+        // v × perp(v) == |v|^2
+        assert!((v.cross(p) - v.square_length()).abs() <= 1e-12 * v.square_length().max(1.0));
+        // v × v == 0
+        assert_eq!(v.cross(v), 0.0);
+
+        // Angle normalization keeps value in [0, 2π) and preserves sin/cos
+        let raw_rad = tc.draw(coord(-10.0 * TAU, 10.0 * TAU));
+        let raw = Angle::radians(raw_rad);
+        let pos = raw.positive();
+        assert!((0.0..TAU).contains(&pos.radians), "pos={}", pos.radians);
+        let (s1, c1) = raw.sin_cos();
+        let (s2, c2) = pos.sin_cos();
+        assert!((s1 - s2).abs() <= 1e-12 && (c1 - c2).abs() <= 1e-12);
+
+        // Point lerp endpoints, symmetry, and distance proportionality
+        let p0 = point(tc.draw(coord(-1e3, 1e3)), tc.draw(coord(-1e3, 1e3)));
+        let p1 = point(tc.draw(coord(-1e3, 1e3)), tc.draw(coord(-1e3, 1e3)));
+        let t = tc.draw(coord(0.0, 1.0));
+        assert_eq!(p0.lerp(p1, 0.0), p0);
+        assert_eq!(p0.lerp(p1, 1.0), p1);
+        let seg_len = (p1 - p0).length().max(1.0);
+        let p_t = p0.lerp(p1, t);
+        assert!((p_t - p1.lerp(p0, 1.0 - t)).length() <= 1e-11 * seg_len);
+        assert!(((p_t - p0).length() - t * (p1 - p0).length()).abs() <= 1e-11 * seg_len);
+
+        // Vector normalize & angle_from_x_axis roundtrip for non-zero vectors
+        if v.length() >= 1e-3 {
+            let n = v.normalize();
+            assert!((n.length() - 1.0).abs() <= 1e-12);
+            assert!((n * v.length() - v).length() <= 1e-11 * v.length());
+            let (s, c) = v.angle_from_x_axis().sin_cos();
+            assert!((vector(c, s) * v.length() - v).length() <= 1e-11 * v.length());
+        }
+
+        // Angle degrees <-> radians roundtrip
+        let deg = tc.draw(coord(-720.0, 720.0));
+        assert!((Angle::degrees(deg).to_degrees() - deg).abs() <= 1e-11);
     }
 }

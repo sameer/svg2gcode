@@ -174,6 +174,11 @@ fn cubic_within_arc_tolerance(cbs: &CubicBezierSegment, svg_arc: &SvgArc, tolera
     }
 
     let r = arc.radii.x.abs();
+    // Reject near-straight arcs where `f64::EPSILON * r²` approaches the `2 * r * tolerance`
+    // band of `q·q` (so they are split and emitted as line segments instead).
+    if r * f64::EPSILON > 1e-4 * tolerance {
+        return false;
+    }
     let r_min = (r - tolerance).max(0.0);
     let r_max = r + tolerance;
     let min_sq = r_min * r_min;
@@ -329,7 +334,7 @@ mod tests {
     use super::{ArcOrLineSegment, FlattenWithArcs};
     use crate::geom::{
         primitives::{Box2D, Point},
-        test_generators::{coord, cubic_bezier, svg_arc},
+        test_generators::{coord, open_cubic_bezier, svg_arc},
         traits::ParamCurve,
     };
 
@@ -375,11 +380,23 @@ mod tests {
 
     #[hegel::test]
     fn flattened_arcs_within_tolerance_and_continuous(tc: TestCase) {
-        let cbs = tc.draw(cubic_bezier(BOUNDS));
-        tc.assume((cbs.to - cbs.from).length() >= 1e-3);
+        let cbs = tc.draw(open_cubic_bezier(BOUNDS, 1e-3));
 
         let tolerance = tc.draw(coord(1e-3, 1.0));
         let segments = FlattenWithArcs::flattened(&cbs, tolerance);
+        tc.event_value("flatten_arcs/segment_count", segments.len() as f64);
+        if segments
+            .iter()
+            .any(|s| matches!(s, ArcOrLineSegment::Arc(_)))
+        {
+            tc.event("flatten_arcs/emitted_arc");
+        }
+        if segments
+            .iter()
+            .any(|s| matches!(s, ArcOrLineSegment::Line(_)))
+        {
+            tc.event("flatten_arcs/emitted_line");
+        }
         let [first, ..] = segments.as_slice() else {
             panic!("flattening emits at least one segment");
         };
