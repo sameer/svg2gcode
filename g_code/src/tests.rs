@@ -230,6 +230,20 @@ fn use_symbol_produces_expected_gcode() {
     assert_close(actual, expected);
 }
 
+/// `x` and `y` on a `<use>` are a translation inside of its `transform`
+///
+/// <https://www.w3.org/TR/SVG2/struct.html#UseLayout>
+#[test]
+fn use_position_is_applied_before_its_transform() {
+    let with_position = get_actual(include_str!("../tests/use_transform.svg"), false, [None; 2]);
+    let manual = get_actual(
+        include_str!("../tests/use_transform_equivalent.svg"),
+        false,
+        [None; 2],
+    );
+    assert_close(with_position, manual);
+}
+
 #[test]
 fn transform_origin_produces_expected_gcode() {
     let svg = include_str!("../tests/transform_origin.svg");
