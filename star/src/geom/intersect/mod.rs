@@ -27,12 +27,15 @@ pub trait Intersections<Rhs = Self> {
     }
 }
 
-/// Clamps pairs to `[0, 1]` and deduplicates within `√ε` (double-root parameter resolution).
+/// Clamps finite pairs to `[0, 1]` and deduplicates within `√ε` (double-root parameter resolution).
 pub(super) fn clean_intersections(
     pairs: impl IntoIterator<Item = (f64, f64)>,
 ) -> SmallVec<[(f64, f64); 3]> {
     let mut out: SmallVec<[(f64, f64); 3]> = SmallVec::new();
     for (t, u) in pairs {
+        if !t.is_finite() || !u.is_finite() {
+            continue;
+        }
         let (t, u) = (t.clamp(0.0, 1.0), u.clamp(0.0, 1.0));
         if !out.iter().any(|&(other_t, other_u)| {
             (other_t - t).abs() < SQRT_EPSILON && (other_u - u).abs() < SQRT_EPSILON
@@ -63,15 +66,17 @@ impl Intersections<LineSegment> for LineSegment {
             }
         }
 
-        // Degenerate
-        if self.square_length() == 0.0 || rhs.square_length() == 0.0 {
+        // Degenerate or overflowed
+        let self_sq = self.square_length();
+        let rhs_sq = rhs.square_length();
+        if self_sq == 0.0 || rhs_sq == 0.0 || !self_sq.is_finite() || !rhs_sq.is_finite() {
             return smallvec![];
         }
 
         // Parallel
         let line1 = self.to_line();
         let line2 = rhs.to_line();
-        let dist_tol = EPSILON_TWO_THIRDS * self.square_length().max(rhs.square_length()).sqrt();
+        let dist_tol = EPSILON_TWO_THIRDS * self_sq.max(rhs_sq).sqrt();
         if !(line1.distance_to_point(rhs.from) <= dist_tol
             && line1.distance_to_point(rhs.to) <= dist_tol
             && line2.distance_to_point(self.from) <= dist_tol
@@ -84,6 +89,9 @@ impl Intersections<LineSegment> for LineSegment {
             |seg: &LineSegment, p: Point| (p - seg.from).dot(seg.to_vector()) / seg.square_length();
 
         let [t_from, t_to] = [rhs.from, rhs.to].map(|p| param_on(self, p));
+        if !t_from.is_finite() || !t_to.is_finite() {
+            return smallvec![];
+        }
         let arr @ [t_min, t_max] = [t_from.min(t_to), t_from.max(t_to)];
 
         // Disjoint collinear
@@ -92,9 +100,11 @@ impl Intersections<LineSegment> for LineSegment {
         }
         let arr @ [t_low, t_high] = arr.map(|t| t.clamp(0., 1.));
 
-        let [u_low, u_high] = arr
-            .map(|t| param_on(rhs, self.sample(t)))
-            .map(|u| u.clamp(0.0, 1.0));
+        let [u_low, u_high] = arr.map(|t| param_on(rhs, self.sample(t)));
+        if !u_low.is_finite() || !u_high.is_finite() {
+            return smallvec![];
+        }
+        let [u_low, u_high] = [u_low.clamp(0.0, 1.0), u_high.clamp(0.0, 1.0)];
 
         if t_high - t_low <= SQRT_EPSILON {
             // Single shared

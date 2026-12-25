@@ -78,10 +78,17 @@ impl ParabolaFit<'_> {
     /// overhanging apex split (`a * b < 0`) occurs at most once, every subsequent bisection
     /// reduces error by 4×, and `a.min(b) < mid < a.max(b)` stops at 1 ULP.
     fn emit_certified_span(&self, a: f64, b: f64, out: &mut Vec<Point>) {
-        if parabola_chord_error(self.scale, a, b) > self.tolerance {
-            let mid = if a * b < 0.0
-                && (1.0 + 2.0 * a * (a + b) < 0.0 || 1.0 + 2.0 * b * (a + b) < 0.0)
-            {
+        let sum = a + b;
+        let overhangs_apex =
+            a * b < 0.0 && (1.0 + 2.0 * a * sum < 0.0 || 1.0 + 2.0 * b * sum < 0.0);
+        let needs_split = if overhangs_apex {
+            true
+        } else {
+            let err = parabola_chord_error(self.scale, a, b);
+            err.is_finite() && err > self.tolerance
+        };
+        if needs_split {
+            let mid = if overhangs_apex {
                 0.0
             } else {
                 f64::midpoint(a, b)
@@ -111,9 +118,20 @@ fn flatten_quad_into(q: &QuadraticBezierSegment, tolerance: f64, out: &mut Vec<P
     }
 
     let d2_len = d2_sq.sqrt();
-    // Floor tolerance at `√ε` of curve extent so chord step counts `O(√(extent / tol))` remain
-    // bounded (`O(ε^(-1/4))`) even for sub-ULP tolerances.
-    let tol = tolerance.max(SQRT_EPSILON * d2_len);
+    let coord_scale = q
+        .from
+        .x
+        .abs()
+        .max(q.from.y.abs())
+        .max(q.ctrl.x.abs())
+        .max(q.ctrl.y.abs())
+        .max(q.to.x.abs())
+        .max(q.to.y.abs());
+    // Floor tolerance at `√ε * d2_len` (caps chord count at O(ε^-1/4)) and at
+    // `16ε * coord_scale` (absorbs coordinate ULP quantization noise).
+    let tol = tolerance
+        .max(SQRT_EPSILON * d2_len)
+        .max(EVAL_ROUNDOFF_EPSILON * coord_scale);
     let cross = d0.cross(d2);
     // Near-collinear foldback: perpendicular deviation is below roundoff, so avoid dividing
     // by tiny `cross` and emit the exact reversal apex if it lies inside (0, 1).
@@ -130,6 +148,11 @@ fn flatten_quad_into(q: &QuadraticBezierSegment, tolerance: f64, out: &mut Vec<P
     // Scale relating physical coordinates to canonical parabola y = x^2: 4*(cross/d2_len)^2 / d2_len.
     let perp = 2.0 * (cross / d2_len);
     let scale = (perp * perp) / d2_len;
+    let inv_dx = 1.0 / (x2 - x0);
+    if !x0.is_finite() || !x2.is_finite() || !scale.is_finite() || !inv_dx.is_finite() {
+        out.push(q.to);
+        return;
+    }
 
     let a0 = approx_parabola_integral(x0);
     let a2 = approx_parabola_integral(x2);
@@ -140,7 +163,7 @@ fn flatten_quad_into(q: &QuadraticBezierSegment, tolerance: f64, out: &mut Vec<P
         quad: q,
         scale,
         x0,
-        inv_dx: 1.0 / (x2 - x0),
+        inv_dx,
         tolerance: tol,
     };
     let inv_steps = 1.0 / (steps as f64);
@@ -189,7 +212,20 @@ impl Flatten for CubicBezierSegment {
         }
 
         let extent = d0.length().max(d1.length()).max(d2.length());
-        let tol = tolerance.max(SQRT_EPSILON * extent);
+        let coord_scale = self
+            .from
+            .x
+            .abs()
+            .max(self.from.y.abs())
+            .max(self.ctrl1.x.abs())
+            .max(self.ctrl1.y.abs())
+            .max(self.ctrl2.x.abs())
+            .max(self.ctrl2.y.abs())
+            .max(self.to.x.abs())
+            .max(self.to.y.abs());
+        let tol = tolerance
+            .max(SQRT_EPSILON * extent)
+            .max(EVAL_ROUNDOFF_EPSILON * coord_scale);
 
         // Exact max deviation of a cubic from its midpoint quadratic is |D| / (12 * sqrt(3)).
         const INV_12_SQRT_3: f64 = 1.0 / (12.0 * 1.732_050_807_568_877_2);
@@ -235,21 +271,54 @@ impl Flatten for CubicBezierSegment {
     }
 }
 
+/// Reduces an arc's `start_angle` and `sweep_angle` modulo `2π` (preserving a full `±2π` turn
+/// for non-zero exact multiples of `2π`) so `start + sweep * t` never overflows and multi-turn
+/// sweeps cannot cause unbounded splitting.
+pub(super) fn normalize_arc_angles(arc: &Arc) -> Arc {
+    use core::f64::consts::TAU;
+    let start = if arc.start_angle.radians.abs() > TAU {
+        arc.start_angle.radians % TAU
+    } else {
+        arc.start_angle.radians
+    };
+    let sweep = if arc.sweep_angle.radians.abs() <= TAU {
+        arc.sweep_angle.radians
+    } else {
+        let rem = arc.sweep_angle.radians % TAU;
+        if rem == 0.0 {
+            TAU.copysign(arc.sweep_angle.radians)
+        } else {
+            rem
+        }
+    };
+    Arc {
+        start_angle: crate::geom::primitives::Angle::radians(start),
+        sweep_angle: crate::geom::primitives::Angle::radians(sweep),
+        ..*arc
+    }
+}
+
 impl Flatten for Arc {
     /// Flattens the elliptical arc into uniform angular steps within `tolerance`.
     fn flattened(&self, tolerance: f64) -> Vec<Point> {
         let sweep = self.sweep_angle.radians;
-        if sweep == 0.0 || !sweep.is_finite() {
+        if sweep == 0.0 || !sweep.is_finite() || !self.start_angle.radians.is_finite() {
             return vec![self.to()];
         }
-        let max_radius = self.radii.x.abs().max(self.radii.y.abs());
-        let tol = tolerance.max(SQRT_EPSILON * max_radius);
-        let steps = if tolerance > 0.0 && 2.0 * max_radius > tol && max_radius.is_finite() {
+        let arc = normalize_arc_angles(self);
+        let sweep = arc.sweep_angle.radians;
+        let max_radius = arc.radii.x.abs().max(arc.radii.y.abs());
+        let coord_scale = arc.center.x.abs().max(arc.center.y.abs()).max(max_radius);
+        let tol = tolerance
+            .max(SQRT_EPSILON * max_radius)
+            .max(EVAL_ROUNDOFF_EPSILON * coord_scale);
+        let steps = if tolerance > 0.0 && max_radius > 0.5 * tol && max_radius.is_finite() {
             // Chord error of a circle of radius R with step angle dθ is
             //   R * (1 - cos(dθ/2)) = 2 * R * sin²(dθ/4) <= tolerance
             //   => dθ <= 4 * asin(sqrt(tolerance / (2 * R)))
-            // Half-angle form avoids catastrophic cancellation in `1 - tol/R` as `tol/R -> 0`.
-            let max_step = 4.0 * (tol / (2.0 * max_radius)).sqrt().clamp(0.0, 1.0).asin();
+            // Half-angle form avoids catastrophic cancellation in `1 - tol/R` as `tol/R -> 0`,
+            // and `0.5 * (tol / max_radius)` avoids `2.0 * max_radius` overflow near `f64::MAX`.
+            let max_step = 4.0 * (0.5 * (tol / max_radius)).sqrt().clamp(0.0, 1.0).asin();
             if max_step > 0.0 {
                 finite_step_count(sweep.abs() / max_step)
             } else {
@@ -263,9 +332,9 @@ impl Flatten for Arc {
         let inv_steps = 1.0 / (steps as f64);
         for i in 1..steps {
             let t = (i as f64) * inv_steps;
-            points.push(self.sample(t));
+            points.push(arc.sample(t));
         }
-        points.push(self.to());
+        points.push(arc.to());
         points
     }
 }
@@ -273,9 +342,13 @@ impl Flatten for Arc {
 impl Flatten for SvgArc {
     fn flattened(&self, tolerance: f64) -> Vec<Point> {
         if self.is_straight_line() {
+            return vec![self.to];
+        }
+        let arc = self.to_arc();
+        if arc.sweep_angle.radians == 0.0 || !arc.sweep_angle.radians.is_finite() {
             vec![self.to]
         } else {
-            Flatten::flattened(&self.to_arc(), tolerance)
+            Flatten::flattened(&arc, tolerance)
         }
     }
 }

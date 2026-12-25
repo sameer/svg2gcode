@@ -127,12 +127,35 @@ fn cbs_approx_linear(cbs: &CubicBezierSegment, tolerance: f64) -> bool {
     // dist(B(t), baseline) <= 0.75 * max(||ctrl1 - x||, ||ctrl2 - y||)
     //                      <= 0.75 * ||ctrl1 - x||
     //                  AND <= 0.75 * ||ctrl2 - y||
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return false;
+    }
     let baseline = cbs.baseline();
     let limit = tolerance * (4.0 / 3.0);
+    if limit.is_infinite() {
+        // `tolerance > 0.75 * f64::MAX`: any finite cubic is within tolerance of its baseline.
+        return true;
+    }
     let limit_sq = limit * limit;
+    let base_sq = baseline.square_length();
+    if !base_sq.is_finite() || !limit_sq.is_finite() {
+        // Overflow-free projection onto the baseline via unit direction and `hypot`.
+        let base_vec = baseline.to_vector();
+        let base_len = base_vec.length();
+        let dist = |p: Point| {
+            if base_len == 0.0 {
+                (p - cbs.from).length()
+            } else {
+                let dir = base_vec / base_len;
+                let proj = (p - cbs.from).dot(dir).clamp(0.0, base_len);
+                (cbs.from + dir * proj - p).length()
+            }
+        };
+        return dist(cbs.ctrl1) <= limit && dist(cbs.ctrl2) <= limit;
+    }
 
     let dist_sq = |p: Point| {
-        if baseline.square_length() == 0.0 {
+        if base_sq == 0.0 {
             // Chord is actually a single point
             (p - cbs.from).square_length()
         } else {
@@ -217,10 +240,25 @@ impl FlattenWithArcs for CubicBezierSegment {
             .length()
             .max((self.ctrl2 - self.ctrl1).length())
             .max((self.to - self.ctrl2).length());
+        let coord_scale = self
+            .from
+            .x
+            .abs()
+            .max(self.from.y.abs())
+            .max(self.ctrl1.x.abs())
+            .max(self.ctrl1.y.abs())
+            .max(self.ctrl2.x.abs())
+            .max(self.ctrl2.y.abs())
+            .max(self.to.x.abs())
+            .max(self.to.y.abs());
         if !extent.is_finite() {
             return;
         }
-        let tolerance = tolerance.max(SQRT_EPSILON * extent);
+        // Floor tolerance at `√ε * extent` (caps subdivision at O(ε^-1/4)) and at
+        // `16ε * coord_scale` (absorbs coordinate ULP quantization noise in `split()`).
+        let tolerance = tolerance
+            .max(SQRT_EPSILON * extent)
+            .max(crate::geom::EVAL_ROUNDOFF_EPSILON * coord_scale);
         if cbs_approx_linear(self, tolerance) {
             if self.to != self.from {
                 acc.push(ArcOrLineSegment::Line(self.baseline()));
@@ -252,6 +290,12 @@ impl FlattenWithArcs for CubicBezierSegment {
                 acc.push(ArcOrLineSegment::Arc(svg_arc));
             } else {
                 let (left, right) = inner_bezier.split(0.5);
+                if left == inner_bezier || right == inner_bezier {
+                    if inner_bezier.to != inner_bezier.from {
+                        acc.push(ArcOrLineSegment::Line(inner_bezier.baseline()));
+                    }
+                    continue;
+                }
                 left.flatten_into(tolerance, acc);
                 right.flatten_into(tolerance, acc);
             }
@@ -279,6 +323,13 @@ impl FlattenWithArcs for SvgArc {
             return;
         }
         let arc = self.to_arc();
+        if arc.radii.x == 0.0 || arc.radii.y == 0.0 {
+            acc.push(ArcOrLineSegment::Line(LineSegment {
+                from: self.from,
+                to: self.to,
+            }));
+            return;
+        }
         if arc.is_circular() {
             acc.push(ArcOrLineSegment::Arc(*self));
             return;
@@ -333,10 +384,14 @@ fn distance_extrema_ts(elliptical: &Arc, target: Point) -> SmallVec<[f64; 4]> {
 /// `approx.from()` and `approx.to()`).
 fn arc_within_arc_tolerance(elliptical: &Arc, approx: &Arc, tolerance: f64) -> bool {
     let r = approx.radii.x.abs();
+    // Account for reflection when `rx` and `ry` have opposite signs: traversing `+dθ` then
+    // winds in the opposite geometric direction from `elliptical.sweep_angle`.
+    let expected_sign =
+        elliptical.sweep_angle.radians * elliptical.radii.x.signum() * elliptical.radii.y.signum();
     if !r.is_finite()
         || r * EPSILON_THREE_QUARTERS > tolerance
         || approx.sweep_angle.radians.abs() >= PI
-        || approx.sweep_angle.radians * elliptical.sweep_angle.radians <= 0.0
+        || approx.sweep_angle.radians * expected_sign <= 0.0
     {
         return false;
     }
@@ -398,50 +453,95 @@ impl FlattenWithArcs for Arc {
         {
             return;
         }
+        // Reduce start/sweep modulo 2π so `start + sweep` cannot overflow and splitting `>= π`
+        // terminates in at most 2 levels.
+        let arc = super::normalize_arc_angles(self);
+        let arc = &arc;
         let chord = LineSegment {
-            from: self.sample(0.0),
-            to: self.sample(1.0),
+            from: arc.sample(0.0),
+            to: arc.sample(1.0),
         };
-        if chord.from == chord.to {
+        if !chord.from.x.is_finite()
+            || !chord.from.y.is_finite()
+            || !chord.to.x.is_finite()
+            || !chord.to.y.is_finite()
+            || chord.from == chord.to
+        {
             return;
         }
 
         // Below `√ε`, `1 - cos(sweep) ≈ sweep²/2 < ε/2`, so the arc is indistinguishable from its chord.
         if tolerance <= 0.0
             || !tolerance.is_finite()
-            || self.sweep_angle.radians.abs() < SQRT_EPSILON
+            || arc.sweep_angle.radians.abs() < SQRT_EPSILON
         {
             acc.push(ArcOrLineSegment::Line(chord));
             return;
         }
         // Split sweeps >= π before attempting a single circular fit (both for tangent
         // conditioning and so the Weierstrass parameter s = tan(alpha / 2) stays in (-1, 1)).
-        if self.sweep_angle.radians.abs() >= PI {
-            let (left, right) = self.split(0.5);
+        if arc.sweep_angle.radians.abs() >= PI {
+            let (left, right) = arc.split(0.5);
             left.flatten_into(tolerance, acc);
             right.flatten_into(tolerance, acc);
             return;
         }
-        // Upper bound on distance from the elliptical arc to its chord.
-        // A circle with radius `max(|rx|, |ry|)` and the same sweep deviates at most by
-        // `r * (1 - cos(sweep / 2)) = 2 * r * sin^2(sweep / 4)` (half-angle form avoids
-        // catastrophic cancellation for small sweeps).
-        let max_radius = self.radii.x.abs().max(self.radii.y.abs());
-        let tolerance = tolerance.max(SQRT_EPSILON * max_radius);
-        let sin_quarter = (self.sweep_angle.radians * 0.25).sin();
-        let max_chord_error = 2.0 * max_radius * sin_quarter * sin_quarter;
+        if arc.is_circular() {
+            acc.push(ArcOrLineSegment::Arc(arc.to_svg_arc()));
+            return;
+        }
+        // Exact Hausdorff distance from the elliptical arc E(θ_m + δ) = C + u_m cos(δ) + v_m sin(δ)
+        // on [-α, α] (α = sweep / 2) to its chord (which is parallel to v_m):
+        // - If both endpoint tangents project forward onto the chord (`|u_m·v_m| |sin α| <= |v_m|² cos α`),
+        //   every point projects inside the finite chord, so the exact max distance is purely
+        //   perpendicular: `2 sin²(α/2) · |u_m × v_m| / |v_m| = 2 sin²(α/2) · |rx·ry| / |v_m|`.
+        // - Otherwise the arc overhangs a chord endpoint (near a skinny-ellipse tip), and we fall
+        //   back to the conservative radial bound `2 sin²(α/2) · |u_m|`.
+        let max_radius = arc.radii.x.abs().max(arc.radii.y.abs());
+        let coord_scale = arc.center.x.abs().max(arc.center.y.abs()).max(max_radius);
+        let tolerance = tolerance
+            .max(SQRT_EPSILON * max_radius)
+            .max(crate::geom::EVAL_ROUNDOFF_EPSILON * coord_scale);
+        let mid = arc.sample(0.5);
+        let (sin_m, cos_m) = (arc.start_angle.radians + 0.5 * arc.sweep_angle.radians).sin_cos();
+        let rx = arc.radii.x.abs();
+        let ry = arc.radii.y.abs();
+        let v_len = (rx * sin_m).hypot(ry * cos_m);
+        let (sin_half, cos_half) = (0.5 * arc.sweep_angle.radians).sin_cos();
+        let sin_quarter = (arc.sweep_angle.radians * 0.25).sin();
+        let sagitta_factor = 2.0 * sin_quarter * sin_quarter;
+
+        // Check `|u_m · v_m| · |sin α| <= |v_m|² · cos α` in overflow-free normalized form.
+        let no_overhang = if v_len > 0.0 && cos_half > 0.0 {
+            let ux_n = (rx / v_len) * cos_m;
+            let uy_n = (ry / v_len) * sin_m;
+            let vx_n = -(rx / v_len) * sin_m;
+            let vy_n = (ry / v_len) * cos_m;
+            let uv_norm = (ux_n * vx_n + uy_n * vy_n).abs();
+            uv_norm * sin_half.abs() <= cos_half
+        } else {
+            false
+        };
+        let chord_height = if no_overhang {
+            let (min_r, max_r) = if rx <= ry { (rx, ry) } else { (ry, rx) };
+            min_r * (max_r / v_len)
+        } else {
+            (rx * cos_m).hypot(ry * sin_m)
+        };
+        // Group `2.0 * sin²` first (<= 1.0 for |sweep| < π) so `chord_height` near `f64::MAX` cannot overflow.
+        let max_chord_error = chord_height * sagitta_factor;
         if max_chord_error < tolerance {
             acc.push(ArcOrLineSegment::Line(chord));
             return;
         }
         if let Some(svg_arc) =
-            arc_from_three_points(chord.from, self.sample(0.5), chord.to).filter(|approx_svg_arc| {
-                arc_within_arc_tolerance(self, &approx_svg_arc.to_arc(), tolerance)
+            arc_from_three_points(chord.from, mid, chord.to).filter(|approx_svg_arc| {
+                arc_within_arc_tolerance(arc, &approx_svg_arc.to_arc(), tolerance)
             })
         {
             acc.push(ArcOrLineSegment::Arc(svg_arc));
         } else {
-            let (left, right) = self.split(0.5);
+            let (left, right) = arc.split(0.5);
             left.flatten_into(tolerance, acc);
             right.flatten_into(tolerance, acc);
         }

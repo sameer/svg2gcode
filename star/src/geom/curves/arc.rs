@@ -248,32 +248,49 @@ impl SvgArc {
             };
         }
 
-        // F.6.6.3: Ensure radii are large enough, using normalized coordinates (ux, uy)
-        // to avoid premature O(r^4) overflow/underflow.
+        // F.6.6.3: Ensure radii are large enough, using `hypot` on normalized coordinates
+        // (ux, uy) to avoid premature O(r^4) and O(u^2) overflow/underflow.
         let ux = x1p / rx;
         let uy = y1p / ry;
-        let lambda = ux * ux + uy * uy;
-        let factor = if lambda >= 1.0 {
-            if lambda > 1.0 {
-                let scale = lambda.sqrt();
-                rx *= scale;
-                ry *= scale;
+        let scale = ux.hypot(uy);
+        if !scale.is_finite() {
+            return Arc {
+                center: self.from.lerp(self.to, 0.5),
+                radii: vector(0.0, 0.0),
+                start_angle: Angle::zero(),
+                sweep_angle: Angle::zero(),
+                x_rotation: self.x_rotation,
+            };
+        }
+        let (cxp, cyp) = if scale >= 1.0 {
+            if scale > 1.0 {
+                let new_rx = rx * scale;
+                let new_ry = ry * scale;
+                if !new_rx.is_finite() || !new_ry.is_finite() {
+                    return Arc {
+                        center: self.from.lerp(self.to, 0.5),
+                        radii: vector(0.0, 0.0),
+                        start_angle: Angle::zero(),
+                        sweep_angle: Angle::zero(),
+                        x_rotation: self.x_rotation,
+                    };
+                }
+                rx = new_rx;
+                ry = new_ry;
             }
-            0.0
-        } else if lambda > 0.0 {
+            (0.0, 0.0)
+        } else if scale > 0.0 {
+            let lambda = scale * scale;
             let sign = if self.flags.large_arc == self.flags.sweep {
                 -1.0
             } else {
                 1.0
             };
-            sign * ((1.0 - lambda) / lambda).sqrt()
+            let factor = sign * ((1.0 - lambda) / lambda).sqrt();
+            (factor * rx * uy, -factor * ry * ux)
         } else {
-            0.0
+            (0.0, 0.0)
         };
-
-        // Step 2: Compute (cx', cy')
-        let cxp = factor * rx * uy;
-        let cyp = -factor * ry * ux;
 
         // Step 3: Compute (cx, cy) from (cx', cy')
         let mid = self.from.lerp(self.to, 0.5);
