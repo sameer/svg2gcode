@@ -1,6 +1,7 @@
 use core::ops::Range;
 
 use crate::geom::{
+    POLY_ROUNDOFF_EPSILON,
     primitives::{Box2D, Point, Transform, Vector},
     traits::{BoundingBox, ParamCurve, Transformable},
 };
@@ -16,7 +17,7 @@ impl Line {
     /// Intersects two infinite lines; returns `None` if parallel or degenerate.
     pub fn intersection(&self, other: &Self) -> Option<Point> {
         let det = self.vector.cross(other.vector);
-        if det.abs() <= 1e-14 * self.vector.length() * other.vector.length() {
+        if det.abs() <= POLY_ROUNDOFF_EPSILON * self.vector.length() * other.vector.length() {
             return None;
         }
         let t = (other.point - self.point).cross(other.vector) / det;
@@ -163,20 +164,19 @@ mod tests {
         };
         assert_eq!(l1.intersection(&parallel), None);
 
-        // Non-parallel intersection: symmetric and zero distance to both lines
+        // Non-parallel intersection: symmetric, guaranteed Some for non-parallel, zero distance
+        let sin_angle =
+            l1.vector.cross(l2.vector).abs() / (l1.vector.length() * l2.vector.length());
         let i12 = l1.intersection(&l2);
         let i21 = l2.intersection(&l1);
         assert_eq!(i12.is_some(), i21.is_some());
-        if let (Some(p12), Some(p21)) = (i12, i21) {
+        if sin_angle > 1e-4 {
+            let p12 = i12.expect("non-parallel lines must intersect");
+            let p21 = i21.expect("non-parallel lines must intersect");
             let scale = p12.x.abs().max(p12.y.abs()).max(1.0);
-            let sin_angle =
-                l1.vector.cross(l2.vector).abs() / (l1.vector.length() * l2.vector.length());
-            // Well-conditioned angle: intersection lies on both lines and is symmetric.
-            if sin_angle > 1e-4 {
-                assert!((p12 - p21).length() <= 1e-8 * scale / sin_angle);
-                assert!(l1.distance_to_point(p12) <= 1e-8 * scale);
-                assert!(l2.distance_to_point(p12) <= 1e-8 * scale);
-            }
+            assert!((p12 - p21).length() <= 1e-8 * scale / sin_angle);
+            assert!(l1.distance_to_point(p12) <= 1e-8 * scale);
+            assert!(l2.distance_to_point(p12) <= 1e-8 * scale);
         }
 
         // Signed distance laws
@@ -213,6 +213,7 @@ mod tests {
 
         let closest = seg.closest_point(pt);
         let dist_closest = (closest - pt).length();
+        assert!((seg.length() - seg.square_length().sqrt()).abs() <= 1e-12 * seg.length().max(1.0));
         let scale = seg.length().max(dist_closest).max(1.0);
 
         // Optimality: closest is at least as close as any sampled point on the segment
@@ -247,5 +248,16 @@ mod tests {
             vector: vector(0.0, 0.0),
         };
         assert!((zero_dir.distance_to_point(point(6.0, 8.0)) - 5.0).abs() <= 1e-12);
+
+        // Near-parallel threshold scales with |v1| * |v2|, not |v1| + |v2|.
+        let l_base = super::Line {
+            point: Point::zero(),
+            vector: vector(100.0, 0.0),
+        };
+        let l_near = super::Line {
+            point: point(0.0, 1.0),
+            vector: vector(100.0, 1e-13),
+        };
+        assert_eq!(l_base.intersection(&l_near), None);
     }
 }

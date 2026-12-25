@@ -1,12 +1,12 @@
 use smallvec::{SmallVec, smallvec};
 
 use crate::{
-    geom::{
-        curves::LineSegment,
-        intersect::{Intersections, ROUNDOFF_EPSILON},
-    },
+    geom::{curves::LineSegment, intersect::Intersections},
     turtle::elements::DrawCommand,
 };
+
+/// Parameter tolerance for deduplicating and filtering endpoint intersections in `turtle::elements`.
+pub(super) const PARAM_EPSILON: f64 = 1e-6;
 
 impl Intersections<LineSegment> for DrawCommand {
     fn intersections(&self, line: &LineSegment) -> SmallVec<[(f64, f64); 3]> {
@@ -22,10 +22,20 @@ impl Intersections<LineSegment> for DrawCommand {
 impl Intersections<DrawCommand> for DrawCommand {
     fn intersections(&self, clip_cmd: &DrawCommand) -> SmallVec<[(f64, f64); 3]> {
         // Fast check
-        if !self
-            .bounding_box()
-            .intersects_with_margin(&clip_cmd.bounding_box(), ROUNDOFF_EPSILON)
-        {
+        let b1 = self.bounding_box();
+        let b2 = clip_cmd.bounding_box();
+        let coord_scale = b1
+            .min
+            .x
+            .abs()
+            .max(b1.max.x.abs())
+            .max(b1.min.y.abs())
+            .max(b1.max.y.abs())
+            .max(b2.min.x.abs())
+            .max(b2.max.x.abs())
+            .max(b2.min.y.abs())
+            .max(b2.max.y.abs());
+        if !b1.intersects_with_margin(&b2, 16.0 * f64::EPSILON * coord_scale) {
             return smallvec![];
         }
 
@@ -59,7 +69,6 @@ mod tests {
     use crate::{
         geom::{
             curves::LineSegment,
-            intersect::PARAM_EPSILON,
             primitives::{Box2D, Point, vector},
         },
         turtle::elements::test_generators::{coord, draw_command},

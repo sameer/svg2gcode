@@ -29,11 +29,13 @@ pub trait ParamCurve: Sized {
 
 /// Exact axis-aligned bounding box of a 2D geometric object.
 pub trait BoundingBox {
+    /// Returns the tightest axis-aligned [`Box2D`] enclosing `self`.
     fn bounding_box(&self) -> Box2D;
 }
 
 /// Applies a 2D affine [`Transform`] to produce a transformed value.
 pub trait Transformable {
+    /// Returns a new value obtained by applying `transform` to `self`.
     #[must_use]
     fn transformed(&self, transform: &Transform) -> Self;
 }

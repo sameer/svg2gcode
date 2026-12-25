@@ -8,7 +8,10 @@ use crate::geom::{
     traits::{BoundingBox, ParamCurve, Transformable},
 };
 
-/// A 2D cubic Bézier curve segment.
+/// A 2D cubic Bézier curve segment
+/// `B(t) = (1-t)³·from + 3t(1-t)²·ctrl1 + 3t²(1-t)·ctrl2 + t³·to`.
+///
+/// <https://en.wikipedia.org/wiki/B%C3%A9zier_curve>
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CubicBezierSegment {
     pub from: Point,
@@ -38,6 +41,7 @@ impl CubicBezierSegment {
             + t2 * t * self.to.y
     }
 
+    /// Straight chord connecting `from` to `to`.
     #[must_use]
     pub const fn baseline(&self) -> LineSegment {
         LineSegment {
@@ -76,6 +80,8 @@ impl CubicBezierSegment {
     }
 
     /// Returns all inflection parameters `t` in `(0, 1)` in ascending order.
+    ///
+    /// <https://en.wikipedia.org/wiki/Inflection_point>
     #[must_use]
     pub fn inflections(&self) -> SmallVec<[f64; 2]> {
         // B'(t) × B''(t) = 0 reduces to a quadratic in t.
@@ -129,6 +135,8 @@ impl ParamCurve for CubicBezierSegment {
     }
 
     /// Splits the curve at parameter `t` using de Casteljau's algorithm.
+    ///
+    /// <https://en.wikipedia.org/wiki/De_Casteljau%27s_algorithm>
     fn split(&self, t: f64) -> (Self, Self) {
         let ctrl1a = self.from.lerp(self.ctrl1, t);
         let ctrl2a = self.ctrl1.lerp(self.ctrl2, t);

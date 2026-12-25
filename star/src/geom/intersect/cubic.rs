@@ -7,11 +7,18 @@
 //!
 //! All curve pairs are normalized into `[-1, 1]²` prior to implicitization, eliminating
 //! coordinate-magnitude ULP loss, 2D subdivision, and recursion-budget heuristics.
+//!
+//! Further reading:
+//! - <https://en.wikipedia.org/wiki/B%C3%A9zout_matrix>
+//! - <https://en.wikipedia.org/wiki/Resultant>
+//! - <https://en.wikipedia.org/wiki/Implicitization>
 
 use smallvec::{SmallVec, smallvec};
 
-use super::{Intersections, PARAM_EPSILON, clean_intersections};
+use super::{Intersections, clean_intersections};
 use crate::geom::{
+    EPSILON_QUARTER, EPSILON_THREE_QUARTERS, EPSILON_TWO_THIRDS, EVAL_ROUNDOFF_EPSILON,
+    POLY_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{
         CubicBezierSegment, QuadraticBezierSegment,
         roots::{
@@ -23,22 +30,22 @@ use crate::geom::{
     traits::{BoundingBox, ParamCurve},
 };
 
-/// Parameter margin around `[0, 1]` for candidate roots before world-space Newton polishing.
-const CANDIDATE_PARAM_MARGIN: f64 = 1e-3;
+/// Parameter margin around `[0, 1]` for candidate roots before Newton polishing (`ε^(1/4)`).
+const CANDIDATE_PARAM_MARGIN: f64 = EPSILON_QUARTER;
 
 /// Relative threshold for detecting degenerate (collinear or coincident) Bézout determinants
-/// in normalized `[-1, 1]²` coordinates (`4096 * ε ≈ 9.1e-13`).
-const BEZOUT_DEGENERATE_TOL: f64 = 4096.0 * f64::EPSILON;
+/// in normalized `[-1, 1]²` coordinates (`ε^(3/4) ≈ 1.8e-12`).
+const BEZOUT_DEGENERATE_TOL: f64 = EPSILON_THREE_QUARTERS;
 
 /// Relative threshold below which a normalized cubic's `t^3` term is treated as quadratic
-/// (`4.5e4 * ε ≈ 1e-11`, matching `roots::NORMALIZED_ZERO_TOL`).
-const NEAR_QUADRATIC_TOL: f64 = 4.5e4 * f64::EPSILON;
+/// (`ε^(2/3) ≈ 2.9e-11`, matching `roots::NORMALIZED_ZERO_TOL`).
+const NEAR_QUADRATIC_TOL: f64 = EPSILON_TWO_THIRDS;
 
-/// Parameter step convergence floor for 2D Newton-Raphson polishing (`4 * ε ≈ 8.9e-16`).
+/// Parameter step convergence floor for 2D Newton-Raphson polishing (`4 * ε`).
 const NEWTON_STEP_TOL: f64 = 4.0 * f64::EPSILON;
 
-/// Minimum Jacobian determinant magnitude for 2D Newton-Raphson (`ε^1.5 ≈ 3.3e-24`).
-const NEWTON_MIN_DET: f64 = f64::EPSILON * 1.5e-8;
+/// Minimum Jacobian determinant magnitude for 2D Newton-Raphson (`ε^(3/2) ≈ 3.3e-24`).
+const NEWTON_MIN_DET: f64 = f64::EPSILON * SQRT_EPSILON;
 
 /// Affine normalization mapping a pair of curves into `[-1, 1]²` (preserving parameter values).
 struct Normalization {
@@ -59,7 +66,7 @@ impl Normalization {
             .max(b2.max.x.abs())
             .max(b2.min.y.abs())
             .max(b2.max.y.abs());
-        let pad = 16.0 * f64::EPSILON * coord_scale;
+        let pad = EVAL_ROUNDOFF_EPSILON * coord_scale;
         if !b1.intersects_with_margin(&b2, pad) {
             return None;
         }
@@ -242,7 +249,7 @@ fn intersect_collinear_with_curve<C1: ParamCurve, C2: ParamCurve>(
         _ => SmallVec::new(),
     };
 
-    let eps_sq = PARAM_EPSILON * PARAM_EPSILON;
+    let eps_sq = EPSILON_TWO_THIRDS * EPSILON_TWO_THIRDS;
     let mut results = SmallVec::<[(f64, f64); 3]>::new();
     for u_cand in u_roots {
         if !(-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&u_cand) {
@@ -314,7 +321,7 @@ fn implicit_quad_intersections<C2: ParamCurve>(
         .chain(&term2)
         .map(|v| v.abs())
         .fold(0.0_f64, f64::max);
-    let cancel_floor = 64.0 * f64::EPSILON * term_scale;
+    let cancel_floor = POLY_ROUNDOFF_EPSILON * term_scale;
     for c in &mut det {
         if c.abs() <= cancel_floor {
             *c = 0.0;
@@ -325,7 +332,7 @@ fn implicit_quad_intersections<C2: ParamCurve>(
         return smallvec![];
     }
 
-    let eps_sq = PARAM_EPSILON * PARAM_EPSILON;
+    let eps_sq = EPSILON_TWO_THIRDS * EPSILON_TWO_THIRDS;
     let mut results = SmallVec::<[(f64, f64); 3]>::new();
     for u_seed in solve_bernstein_on_unit_interval(&det) {
         let pt2 = norm2.sample(u_seed);
@@ -447,7 +454,7 @@ fn implicit_cubic_intersections(
         let term2 = bernstein_mul(&b_l20, &b_l20);
         let det = bernstein_sub(&term1, &term2);
 
-        let eps_sq = PARAM_EPSILON * PARAM_EPSILON;
+        let eps_sq = EPSILON_TWO_THIRDS * EPSILON_TWO_THIRDS;
         let mut results = SmallVec::<[(f64, f64); 3]>::new();
         for u_seed in solve_bernstein_on_unit_interval(&det) {
             let pt2 = n2.sample(u_seed);
@@ -517,7 +524,7 @@ fn implicit_cubic_intersections(
         .chain(&term2)
         .map(|v| v.abs())
         .fold(0.0_f64, f64::max);
-    let cancel_floor = 64.0 * f64::EPSILON * term_scale;
+    let cancel_floor = POLY_ROUNDOFF_EPSILON * term_scale;
     for c in &mut det {
         if c.abs() <= cancel_floor {
             *c = 0.0;
@@ -528,7 +535,7 @@ fn implicit_cubic_intersections(
         return smallvec![];
     }
 
-    let eps_sq = PARAM_EPSILON * PARAM_EPSILON;
+    let eps_sq = EPSILON_TWO_THIRDS * EPSILON_TWO_THIRDS;
     let mut results = SmallVec::<[(f64, f64); 3]>::new();
     for u_seed in solve_bernstein_on_unit_interval(&det) {
         let pt2 = n2.sample(u_seed);
@@ -555,17 +562,27 @@ impl Intersections<CubicBezierSegment> for CubicBezierSegment {
         let n1 = norm.map_cubic(self);
         let n2 = norm.map_cubic(rhs);
 
-        // Implicitize the better-conditioned cubic for symmetry and numerical stability.
-        let cond = |c: &CubicBezierSegment| -> f64 {
+        // If either cubic is collinear, prefer the exact collinear-line branch (matching
+        // `quad_quad_intersections`); otherwise implicitize the better-conditioned cubic.
+        let cond_and_collinear = |c: &CubicBezierSegment| -> (f64, bool) {
             let c1 = (c.ctrl1 - c.from) * 3.0;
             let c2 = (c.from - c.ctrl1) * 3.0 + (c.ctrl2 - c.ctrl1) * 3.0;
             let c3 = (c.to - c.from) + (c.ctrl1 - c.ctrl2) * 3.0;
-            c3.cross(c2)
+            let max_cross = c3
+                .cross(c2)
                 .abs()
                 .max(c3.cross(c1).abs())
-                .max(c2.cross(c1).abs())
+                .max(c2.cross(c1).abs());
+            let poly_scale = c3.length().max(c2.length()).max(c1.length());
+            (
+                max_cross,
+                max_cross
+                    <= BEZOUT_DEGENERATE_TOL * poly_scale * poly_scale.max(BEZOUT_DEGENERATE_TOL),
+            )
         };
-        if cond(&n2) > cond(&n1) {
+        let (cond1, col1) = cond_and_collinear(&n1);
+        let (cond2, col2) = cond_and_collinear(&n2);
+        if !col1 && (col2 || cond2 > cond1) {
             implicit_cubic_intersections(&n2, &n1)
                 .into_iter()
                 .map(|(u, t)| (t, u))

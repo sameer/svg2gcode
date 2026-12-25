@@ -3,12 +3,9 @@ use std::iter;
 use rstar::RTree;
 use smallvec::{SmallVec, smallvec};
 
-use super::FillRule;
+use super::{FillRule, intersect::PARAM_EPSILON};
 use crate::{
-    geom::{
-        intersect::{Intersections, PARAM_EPSILON},
-        primitives::Point,
-    },
+    geom::{intersect::Intersections, primitives::Point},
     turtle::elements::{DrawCommand, PointLocation, Shape, Stroke},
 };
 

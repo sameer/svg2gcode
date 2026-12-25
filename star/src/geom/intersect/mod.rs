@@ -6,6 +6,7 @@ mod cubic;
 use smallvec::{SmallVec, smallvec};
 
 use crate::geom::{
+    EPSILON_TWO_THIRDS, EVAL_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{
         CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc,
         roots::{solve_cubic, solve_quadratic},
@@ -14,12 +15,7 @@ use crate::geom::{
     traits::{BoundingBox, ParamCurve},
 };
 
-/// Used to exclude intersection endpoints and dedupe intersections.
-pub const PARAM_EPSILON: f64 = 1e-6;
-
-/// Semi-arbitrary floating-point error margin.
-pub(crate) const ROUNDOFF_EPSILON: f64 = 16.0 * f64::EPSILON;
-
+/// Computes exact parametric `(t, u) ∈ [0, 1]²` intersections between `self` and `Rhs`.
 pub trait Intersections<Rhs = Self> {
     /// Returns the tuple `(t, u)` of intersections with respect to `self` and `rhs`.
     fn intersections(&self, rhs: &Rhs) -> SmallVec<[(f64, f64); 3]>;
@@ -31,7 +27,7 @@ pub trait Intersections<Rhs = Self> {
     }
 }
 
-/// Clamps pairs to `[0, 1]` and deduplicates within [`PARAM_EPSILON`].
+/// Clamps pairs to `[0, 1]` and deduplicates within `√ε` (double-root parameter resolution).
 pub(super) fn clean_intersections(
     pairs: impl IntoIterator<Item = (f64, f64)>,
 ) -> SmallVec<[(f64, f64); 3]> {
@@ -39,7 +35,7 @@ pub(super) fn clean_intersections(
     for (t, u) in pairs {
         let (t, u) = (t.clamp(0.0, 1.0), u.clamp(0.0, 1.0));
         if !out.iter().any(|&(other_t, other_u)| {
-            (other_t - t).abs() < PARAM_EPSILON && (other_u - u).abs() < PARAM_EPSILON
+            (other_t - t).abs() < SQRT_EPSILON && (other_u - u).abs() < SQRT_EPSILON
         }) {
             out.push((t, u));
         }
@@ -75,7 +71,7 @@ impl Intersections<LineSegment> for LineSegment {
         // Parallel
         let line1 = self.to_line();
         let line2 = rhs.to_line();
-        let dist_tol = PARAM_EPSILON * self.square_length().max(rhs.square_length()).sqrt();
+        let dist_tol = EPSILON_TWO_THIRDS * self.square_length().max(rhs.square_length()).sqrt();
         if !(line1.distance_to_point(rhs.from) <= dist_tol
             && line1.distance_to_point(rhs.to) <= dist_tol
             && line2.distance_to_point(self.from) <= dist_tol
@@ -91,7 +87,7 @@ impl Intersections<LineSegment> for LineSegment {
         let arr @ [t_min, t_max] = [t_from.min(t_to), t_from.max(t_to)];
 
         // Disjoint collinear
-        if t_min > 1.0 + PARAM_EPSILON || t_max < -PARAM_EPSILON {
+        if t_min > 1.0 + SQRT_EPSILON || t_max < -SQRT_EPSILON {
             return smallvec![];
         }
         let arr @ [t_low, t_high] = arr.map(|t| t.clamp(0., 1.));
@@ -100,7 +96,7 @@ impl Intersections<LineSegment> for LineSegment {
             .map(|t| param_on(rhs, self.sample(t)))
             .map(|u| u.clamp(0.0, 1.0));
 
-        if t_high - t_low <= PARAM_EPSILON {
+        if t_high - t_low <= SQRT_EPSILON {
             // Single shared
             smallvec![(t_low, u_low)]
         } else {
@@ -119,7 +115,7 @@ fn filter_line_segment_roots(
 ) -> SmallVec<[(f64, f64); 3]> {
     let line_vec = line_seg.to_vector();
     let line_len_sq = line_vec.square_length();
-    let residual_tol = PARAM_EPSILON * world_extent;
+    let residual_tol = EPSILON_TWO_THIRDS * world_extent;
     let residual_tol_sq = residual_tol * residual_tol;
     clean_intersections(
         roots
@@ -127,7 +123,7 @@ fn filter_line_segment_roots(
             .filter(|t| (0.0..=1.0).contains(t))
             .filter_map(|t| {
                 let u = (curve.sample(t) - line_seg.from).dot(line_vec) / line_len_sq;
-                if (-PARAM_EPSILON..=1.0 + PARAM_EPSILON).contains(&u)
+                if (-SQRT_EPSILON..=1.0 + SQRT_EPSILON).contains(&u)
                     && (curve.sample(t) - line_seg.sample(u.clamp(0.0, 1.0))).square_length()
                         <= residual_tol_sq
                 {
@@ -154,7 +150,7 @@ impl Intersections<LineSegment> for CubicBezierSegment {
             .max(b2.max.x.abs())
             .max(b2.min.y.abs())
             .max(b2.max.y.abs());
-        if !b1.intersects_with_margin(&b2, ROUNDOFF_EPSILON * coord_scale) {
+        if !b1.intersects_with_margin(&b2, EVAL_ROUNDOFF_EPSILON * coord_scale) {
             return smallvec![];
         }
         let line_vec = line_seg.to_vector();
@@ -191,7 +187,7 @@ impl Intersections<LineSegment> for QuadraticBezierSegment {
             .max(b2.max.x.abs())
             .max(b2.min.y.abs())
             .max(b2.max.y.abs());
-        if !b1.intersects_with_margin(&b2, ROUNDOFF_EPSILON * coord_scale) {
+        if !b1.intersects_with_margin(&b2, EVAL_ROUNDOFF_EPSILON * coord_scale) {
             return smallvec![];
         }
         let line_vec = line_seg.to_vector();
@@ -280,10 +276,7 @@ mod tests {
 
         for (t, u) in quad.intersections(&cubic) {
             let dist = (quad.sample(t) - cubic.sample(u)).length();
-            assert!(
-                dist <= PARAM_EPSILON,
-                "false positive at ({t}, {u}): dist={dist}"
-            );
+            assert!(dist <= 1e-6, "false positive at ({t}, {u}): dist={dist}");
         }
     }
 
@@ -321,10 +314,7 @@ mod tests {
         };
         for (t, u) in cubic.intersections(&line) {
             let dist = (cubic.sample(t) - line.sample(u)).length();
-            assert!(
-                dist <= PARAM_EPSILON,
-                "bogus root at ({t}, {u}): dist={dist}"
-            );
+            assert!(dist <= 1e-6, "bogus root at ({t}, {u}): dist={dist}");
         }
     }
 

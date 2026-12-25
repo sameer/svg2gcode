@@ -4,49 +4,58 @@
 //! - **Degree 2 on `ℝ`** ([`solve_quadratic`]): Citardauq's cancellation-free quadratic formula
 //!   using Kahan 2-FMA [`diff_of_products`].
 //! - **Degrees 3–4 on `ℝ`** ([`solve_cubic`], [`solve_quartic`]): recursive Rolle's-theorem
-//!   partitioning at derivative extrema followed by safeguarded Newton-bisection (`rtsafe`).
+//!   partitioning at derivative extrema followed by safeguarded Newton–bisection (`rtsafe`).
 //! - **Degrees ≤ 9 on `[0, 1]` in Bernstein basis** ([`solve_bernstein_on_unit_interval`]):
-//!   Farouki–Rajan Bernstein arithmetic + iterative de Casteljau subdivision + Descartes'
-//!   variation-diminishing rule, avoiding power-basis ill-conditioning on Bézout resultants and
-//!   arc–Bézier polynomials.
+//!   Farouki–Rajan Bernstein arithmetic + iterative de Casteljau subdivision + Descartes' rule of
+//!   signs, avoiding power-basis ill-conditioning on Bézout resultants and arc–Bézier polynomials.
+//!
+//! Further reading:
+//! - <https://en.wikipedia.org/wiki/Quadratic_equation#Avoiding_loss_of_significance>
+//! - <https://en.wikipedia.org/wiki/Rolle%27s_theorem>
+//! - <https://en.wikipedia.org/wiki/Bernstein_polynomial>
+//! - <https://en.wikipedia.org/wiki/De_Casteljau%27s_algorithm>
+//! - <https://en.wikipedia.org/wiki/Descartes%27_rule_of_signs>
 
 use smallvec::SmallVec;
 
-use crate::geom::primitives::diff_of_products;
+use crate::geom::{
+    EPSILON_THREE_QUARTERS, EPSILON_TWO_THIRDS, POLY_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    primitives::diff_of_products,
+};
 
 /// Relative leading-coefficient threshold below which a normalized `O(1)` polynomial drops degree
-/// (`64 * ε ≈ 1.4e-14`).
-const DEGENERATE_COEFF_TOL: f64 = 64.0 * f64::EPSILON;
+/// (`64 * ε`, matching Higham's `γ_n` bound for degree-≤ 9 evaluation).
+const DEGENERATE_COEFF_TOL: f64 = POLY_ROUNDOFF_EPSILON;
 
 /// Residual floor for accepting a tangential (zero-derivative) or boundary root on a normalized
-/// `O(1)` polynomial (`4.5e4 * ε ≈ 1e-11`, comfortably above `O(deg * ε)` Horner/de Casteljau
-/// evaluation noise while staying far below `PARAM_EPSILON`).
-const NORMALIZED_ZERO_TOL: f64 = 4.5e4 * f64::EPSILON;
+/// `O(1)` polynomial (`ε^(2/3) ≈ 2.9e-11`).
+const NORMALIZED_ZERO_TOL: f64 = EPSILON_TWO_THIRDS;
 
-/// Tighter zero threshold (`64 * ε ≈ 1.4e-14`) for detecting a root landing directly on an
-/// exact de Casteljau dyadic split point.
-const SPLIT_ZERO_TOL: f64 = 64.0 * f64::EPSILON;
+/// Tighter zero threshold (`64 * ε`) for detecting a root landing directly on an exact de
+/// Casteljau dyadic split point.
+const SPLIT_ZERO_TOL: f64 = POLY_ROUNDOFF_EPSILON;
 
-/// Relative deduplication distance between distinct roots (`4.5e4 * ε ≈ 1e-11`).
-const ROOT_DEDUP_TOL: f64 = 4.5e4 * f64::EPSILON;
+/// Relative deduplication distance between distinct roots (`ε^(2/3) ≈ 2.9e-11`).
+const ROOT_DEDUP_TOL: f64 = EPSILON_TWO_THIRDS;
 
-/// Bracket convergence tolerance for `rtsafe` (`4 * ε ≈ 8.9e-16`, within 2 ULPs of the root).
+/// Bracket convergence tolerance for `rtsafe` (`4 * ε`, within 2 ULPs of the root).
 const BRACKET_REL_TOL: f64 = 4.0 * f64::EPSILON;
 
 /// Solves `a * t^2 + b * t + c = 0` for real roots using Citardauq's formula.
-pub(crate) fn solve_quadratic(a: f64, b: f64, c: f64) -> SmallVec<[f64; 2]> {
+pub(in crate::geom) fn solve_quadratic(a: f64, b: f64, c: f64) -> SmallVec<[f64; 2]> {
     let mut roots = SmallVec::new();
     let max_coeff = a.abs().max(b.abs()).max(c.abs());
     if max_coeff == 0.0 || !max_coeff.is_finite() {
         return roots;
     }
 
-    // Scale extreme coefficients by an exact power of 2 (bit-exact in IEEE 754) so
-    // `b^2 - 4*a*c` cannot overflow or underflow without introducing mantissa rounding.
-    let (a, b, c, max_coeff) = if (1e-100..=1e100).contains(&max_coeff) {
+    // Scale extreme coefficients by an exact power of 2 (bit-exact in IEEE 754) when the
+    // exponent exceeds half the square-safe range (`MAX_EXP / 4 = 256`), preventing
+    // `b^2 - 4*a*c` overflow/underflow without introducing mantissa rounding on normal inputs.
+    let exp = (((max_coeff.to_bits() >> 52) & 0x7ff) as i32 - 1023).clamp(-1022, 1022);
+    let (a, b, c, max_coeff) = if exp.abs() <= f64::MAX_EXP / 4 {
         (a, b, c, max_coeff)
     } else {
-        let exp = (((max_coeff.to_bits() >> 52) & 0x7ff) as i32 - 1023).clamp(-1022, 1022);
         let inv = f64::from_bits(((1023 - exp) as u64) << 52);
         (a * inv, b * inv, c * inv, max_coeff * inv)
     };
@@ -60,11 +69,11 @@ pub(crate) fn solve_quadratic(a: f64, b: f64, c: f64) -> SmallVec<[f64; 2]> {
 
     let disc = diff_of_products(b, b, 4.0 * a, c);
     if disc < 0.0 {
-        // Treat tiny negative roundoff (`~4096 * ε`) as a double root only if the residual vanishes.
-        if disc >= -(4096.0 * f64::EPSILON) * max_coeff * max_coeff {
+        // Treat tiny negative roundoff (`ε^(3/4)`) as a double root only if the residual vanishes.
+        if disc >= -EPSILON_THREE_QUARTERS * max_coeff * max_coeff {
             let r = -b / (2.0 * a);
             let res = ((a * r + b) * r + c).abs();
-            if res <= 1e-9 * max_coeff * (1.0 + r * r) {
+            if res <= SQRT_EPSILON * max_coeff * (1.0 + r * r) {
                 roots.push(r);
             }
         }
@@ -79,7 +88,7 @@ pub(crate) fn solve_quadratic(a: f64, b: f64, c: f64) -> SmallVec<[f64; 2]> {
     }
     if q != 0.0 {
         let t2 = c / q;
-        if t2.is_finite() && (roots.is_empty() || (t2 - t1).abs() > 4096.0 * f64::EPSILON) {
+        if t2.is_finite() && (roots.is_empty() || (t2 - t1).abs() > EPSILON_THREE_QUARTERS) {
             roots.push(t2);
         }
     }
@@ -103,7 +112,8 @@ fn solve_bracket(
     }
     let mut mid = f64::midpoint(lo, hi);
     let mut stalled = false;
-    for _ in 0..128 {
+    // Worst-case rtsafe count: at most one stalled Newton step per forced bisection over 53 bits.
+    for _ in 0..(2 * f64::MANTISSA_DIGITS) {
         let val = eval(mid);
         let width = hi - lo;
         if val == 0.0 || width <= BRACKET_REL_TOL * lo.abs().max(hi.abs()).max(1.0) {
@@ -142,7 +152,7 @@ fn bracket_ray(eval: impl Fn(f64) -> f64, start: f64, dir: f64) -> Option<(f64, 
     let v_start = eval(start);
     let mut step = start.abs().max(1.0);
     let mut prev = start;
-    for _ in 0..100 {
+    for _ in 0..f64::MAX_EXP {
         let next = start + dir * step;
         if !next.is_finite() {
             return None;
@@ -164,7 +174,12 @@ fn bracket_ray(eval: impl Fn(f64) -> f64, start: f64, dir: f64) -> Option<(f64, 
 /// Solves `a * t^3 + b * t^2 + c * t + d = 0` for real roots by partitioning `ℝ` into
 /// monotonic intervals at the derivative's roots and solving each sign change with
 /// bracketed Newton-bisection.
-pub(crate) fn solve_cubic(cubic: f64, quad: f64, linear: f64, constant: f64) -> SmallVec<[f64; 3]> {
+pub(in crate::geom) fn solve_cubic(
+    cubic: f64,
+    quad: f64,
+    linear: f64,
+    constant: f64,
+) -> SmallVec<[f64; 3]> {
     let max_coeff = cubic
         .abs()
         .max(quad.abs())
@@ -251,7 +266,7 @@ pub(crate) fn solve_cubic(cubic: f64, quad: f64, linear: f64, constant: f64) -> 
 /// Solves `c4 * t^4 + c3 * t^3 + c2 * t^2 + c1 * t + c0 = 0` for real roots by partitioning `ℝ`
 /// into monotonic intervals at the cubic derivative's roots and solving each sign change with
 /// bracketed Newton-bisection.
-pub(crate) fn solve_quartic(
+pub(in crate::geom) fn solve_quartic(
     quartic: f64,
     cubic: f64,
     quad: f64,
@@ -378,7 +393,7 @@ fn binom(n: usize, k: usize) -> f64 {
 }
 
 /// Evaluates a Bernstein polynomial of degree `coeffs.len() - 1 <= 9` at `t` via de Casteljau.
-pub(crate) fn eval_bernstein(coeffs: &[f64], t: f64) -> f64 {
+pub(in crate::geom) fn eval_bernstein(coeffs: &[f64], t: f64) -> f64 {
     let n = coeffs.len();
     if n == 0 {
         return 0.0;
@@ -451,7 +466,7 @@ fn split_bernstein_half(coeffs: &[f64]) -> (SmallVec<[f64; 10]>, SmallVec<[f64; 
 
 /// Multiplies two Bernstein polynomials of degrees `deg_a` and `deg_b` (`deg_a + deg_b <= 9`)
 /// in Bernstein basis (Farouki & Rajan 1988).
-pub(crate) fn bernstein_mul(lhs: &[f64], rhs: &[f64]) -> SmallVec<[f64; 10]> {
+pub(in crate::geom) fn bernstein_mul(lhs: &[f64], rhs: &[f64]) -> SmallVec<[f64; 10]> {
     if lhs.is_empty() || rhs.is_empty() {
         return SmallVec::new();
     }
@@ -477,7 +492,7 @@ pub(crate) fn bernstein_mul(lhs: &[f64], rhs: &[f64]) -> SmallVec<[f64; 10]> {
 }
 
 /// Degree-elevates a Bernstein polynomial to `target_deg` (`>= coeffs.len() - 1`).
-pub(crate) fn bernstein_elevate(coeffs: &[f64], target_deg: usize) -> SmallVec<[f64; 10]> {
+pub(in crate::geom) fn bernstein_elevate(coeffs: &[f64], target_deg: usize) -> SmallVec<[f64; 10]> {
     let mut cur: SmallVec<[f64; 10]> = SmallVec::from_slice(coeffs);
     if cur.is_empty() {
         return cur;
@@ -532,7 +547,7 @@ fn sign_variations(coeffs: &[f64]) -> usize {
 /// By the Lane-Riesenfeld / Farouki-Rajan variation-diminishing theorem, the sum of sign
 /// variations across all active subintervals never exceeds the degree (`<= 9`), giving
 /// guaranteed `O(deg * log(1/eps))` termination without recursion or heuristic budgets.
-pub(crate) fn solve_bernstein_on_unit_interval(coeffs: &[f64]) -> SmallVec<[f64; 9]> {
+pub(in crate::geom) fn solve_bernstein_on_unit_interval(coeffs: &[f64]) -> SmallVec<[f64; 9]> {
     let mut roots = SmallVec::<[f64; 9]>::new();
     if coeffs.len() < 2 {
         return roots;
@@ -548,11 +563,11 @@ pub(crate) fn solve_bernstein_on_unit_interval(coeffs: &[f64]) -> SmallVec<[f64;
     let deriv = |t: f64| eval_bernstein_deriv(&norm, t);
 
     let mut push_root = |r: f64| {
-        if r.is_finite() && (-1e-12..=1.0 + 1e-12).contains(&r) {
+        if r.is_finite() && (-EPSILON_THREE_QUARTERS..=1.0 + EPSILON_THREE_QUARTERS).contains(&r) {
             let clamped = r.clamp(0.0, 1.0);
             if !roots
                 .iter()
-                .any(|&existing| (existing - clamped).abs() <= 1e-9)
+                .any(|&existing| (existing - clamped).abs() <= SQRT_EPSILON)
             {
                 roots.push(clamped);
             }
@@ -620,7 +635,7 @@ pub(crate) fn solve_bernstein_on_unit_interval(coeffs: &[f64]) -> SmallVec<[f64;
                 let mut da = d_eval(a);
                 let dc = d_eval(c);
                 if (da > 0.0 && dc < 0.0) || (da < 0.0 && dc > 0.0) {
-                    for _ in 0..56 {
+                    for _ in 0..f64::MANTISSA_DIGITS {
                         let m = f64::midpoint(a, c);
                         if m <= a || m >= c {
                             break;
@@ -634,7 +649,7 @@ pub(crate) fn solve_bernstein_on_unit_interval(coeffs: &[f64]) -> SmallVec<[f64;
                         }
                     }
                     let ext = f64::midpoint(a, c);
-                    if eval(ext).abs() <= 10.0 * NORMALIZED_ZERO_TOL {
+                    if eval(ext).abs() <= SQRT_EPSILON {
                         push_root(ext);
                     }
                 }
@@ -644,9 +659,9 @@ pub(crate) fn solve_bernstein_on_unit_interval(coeffs: &[f64]) -> SmallVec<[f64;
             if max_sub <= NORMALIZED_ZERO_TOL {
                 continue;
             }
-            if hi - lo <= 1e-9 {
+            if hi - lo <= SQRT_EPSILON {
                 let mid = f64::midpoint(lo, hi);
-                if eval(mid).abs() <= 10.0 * NORMALIZED_ZERO_TOL {
+                if eval(mid).abs() <= NORMALIZED_ZERO_TOL {
                     push_root(mid);
                 }
                 continue;
@@ -655,7 +670,7 @@ pub(crate) fn solve_bernstein_on_unit_interval(coeffs: &[f64]) -> SmallVec<[f64;
             // Descartes' rule guarantees a unique odd-multiplicity root in (lo, hi).
             push_root(solve_bracket(eval, deriv, lo, hi));
             continue;
-        } else if hi - lo <= 1e-9 {
+        } else if hi - lo <= SQRT_EPSILON {
             let mid = f64::midpoint(lo, hi);
             let mut best_t = mid;
             let mut best_val = eval(mid).abs();
@@ -666,7 +681,7 @@ pub(crate) fn solve_bernstein_on_unit_interval(coeffs: &[f64]) -> SmallVec<[f64;
                     best_t = cand;
                 }
             }
-            if best_val <= 100.0 * NORMALIZED_ZERO_TOL {
+            if best_val <= SQRT_EPSILON {
                 push_root(best_t);
             }
             continue;
@@ -674,7 +689,7 @@ pub(crate) fn solve_bernstein_on_unit_interval(coeffs: &[f64]) -> SmallVec<[f64;
 
         let mid = f64::midpoint(lo, hi);
         if mid <= lo || mid >= hi {
-            if eval(lo).abs() <= 100.0 * NORMALIZED_ZERO_TOL {
+            if eval(lo).abs() <= SQRT_EPSILON {
                 push_root(lo);
             }
             continue;
@@ -1041,5 +1056,16 @@ mod tests {
         assert_eq!(eval_bernstein(&[], 0.5), 0.0);
         assert!(bernstein_mul(&[], &[1.0]).is_empty());
         assert!(bernstein_elevate(&[], 3).is_empty());
+
+        // Extreme exponents (above sqrt(f64::MAX) and below sqrt(f64::MIN_POSITIVE)) must not overflow/underflow.
+        for scale in [1e200_f64, 1e-200_f64] {
+            let mut roots = solve_quadratic(scale, -3.0 * scale, 2.0 * scale);
+            roots.sort_by(f64::total_cmp);
+            let [r0, r1] = *roots.as_slice() else {
+                panic!("expected 2 roots at scale {scale:e}, got {roots:?}");
+            };
+            assert!((r0 - 1.0).abs() <= 1e-12);
+            assert!((r1 - 2.0).abs() <= 1e-12);
+        }
     }
 }

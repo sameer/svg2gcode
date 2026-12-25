@@ -2,11 +2,11 @@
 //!
 //! # Layout
 //! - [`primitives`]: `Point`, `Vector`, `Angle`, `Box2D`, and row-vector affine [`primitives::Transform`],
-//!   with Kahan 2-FMA [`primitives::diff_of_products`] for cancellation-free 2×2 determinants.
+//!   with Kahan 2-FMA `diff_of_products` for cancellation-free 2×2 determinants.
 //! - [`traits`]: [`traits::ParamCurve`], [`traits::BoundingBox`], [`traits::Transformable`].
 //! - [`curves`]: `Line`, `LineSegment`, `QuadraticBezierSegment`, `CubicBezierSegment`, `Arc`, `SvgArc`,
 //!   Green's theorem [`curves::SignedArea`], and polynomial root solvers.
-//! - [`flatten`]: polyline and biarc flattening within a Hausdorff tolerance.
+//! - [`flatten`]: certified analytic polyline flattening and circular-arc flattening within a Hausdorff tolerance.
 //! - [`intersect`]: exact parametric `(t, u)` intersections via Bézout resultant implicitization
 //!   (Bézier–Bézier), degree-6/Weierstrass polynomial solving (arc–Bézier / arc–arc), and
 //!   closed-form line intersections.
@@ -18,6 +18,30 @@ pub mod primitives;
 #[cfg(test)]
 pub(crate) mod test_generators;
 pub mod traits;
+
+/// Flop-count roundoff bound for ~16 `f64` operations (Higham's `γ_n ≈ n·ε`).
+const EVAL_ROUNDOFF_EPSILON: f64 = 16.0 * f64::EPSILON;
+
+/// Flop-count roundoff bound for degree-≤ 9 polynomial / 3×3 determinant evaluation (`64·ε`).
+const POLY_ROUNDOFF_EPSILON: f64 = 64.0 * f64::EPSILON;
+
+/// Analytically derived fractional powers of machine epsilon (`ε = 2^-52`) for root-multiplicity
+/// and Newton conditioning thresholds.
+///
+/// `ε^(1/4) = 2^-13 ≈ 1.22e-4`: quartic-multiplicity root perturbation scale (pre-Newton
+/// candidate parameter margin around `[0, 1]`).
+const EPSILON_QUARTER: f64 = 1.0 / (2_u32.pow(13) as f64);
+
+/// `ε^(1/2) = 2^-26 ≈ 1.49e-8`: double-root / tangency parameter perturbation under `O(ε)` noise.
+const SQRT_EPSILON: f64 = 1.0 / (2_u32.pow(26) as f64);
+
+/// `ε^(2/3) ≈ 2^-35 ≈ 2.91e-11`: residual/tangency threshold at an extremum with `O(ε^(1/3))`
+/// location error.
+const EPSILON_TWO_THIRDS: f64 = SQRT_EPSILON / (2_u32.pow(9) as f64);
+
+/// `ε^(3/4) = 2^-39 ≈ 1.82e-12`: Newton convergence and degeneracy threshold for normalized
+/// `O(1)` polynomial systems.
+const EPSILON_THREE_QUARTERS: f64 = SQRT_EPSILON / (2_u32.pow(13) as f64);
 
 #[cfg(test)]
 mod scale_invariance_tests {

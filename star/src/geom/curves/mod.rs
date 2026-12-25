@@ -5,7 +5,7 @@ mod area;
 mod cubic;
 mod line;
 mod quadratic;
-pub(crate) mod roots;
+pub(in crate::geom) mod roots;
 
 pub use self::{
     arc::{Arc, ArcFlags, SvgArc},

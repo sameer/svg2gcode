@@ -3,15 +3,17 @@ use core::{
     ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign},
 };
 
-/// Computes `a * b - c * d` using Kahan's 2-FMA algorithm.
+/// Computes `a * b - c * d` without catastrophic cancellation using Kahan's 2-FMA algorithm.
+///
+/// <https://en.wikipedia.org/wiki/Multiply%E2%80%93accumulate_operation#Fused_multiply%E2%80%93add>
 #[inline]
-pub(crate) fn diff_of_products(a: f64, b: f64, c: f64, d: f64) -> f64 {
+pub(in crate::geom) fn diff_of_products(a: f64, b: f64, c: f64, d: f64) -> f64 {
     let cd = c * d;
     let err = (-c).mul_add(d, cd);
     a.mul_add(b, -cd) + err
 }
 
-/// A 2D point.
+/// A 2D point in Cartesian coordinates.
 #[must_use]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Point {
@@ -59,6 +61,7 @@ impl Point {
         }
     }
 
+    /// Linearly interpolates between `self` (`t = 0`) and `other` (`t = 1`).
     #[inline]
     pub const fn lerp(self, other: Self, t: f64) -> Self {
         let inv = 1.0 - t;
@@ -107,7 +110,7 @@ impl Sub<Point> for Point {
     }
 }
 
-/// A 2D vector.
+/// A 2D displacement vector.
 #[must_use]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Vector {
@@ -136,11 +139,13 @@ impl Vector {
         self.x * self.x + self.y * self.y
     }
 
+    /// Euclidean norm computed via `f64::hypot` to avoid overflow/underflow.
     #[inline]
     pub fn length(self) -> f64 {
         self.x.hypot(self.y)
     }
 
+    /// Unit vector in the direction of `self` (`NaN` if `self` is zero).
     #[inline]
     pub fn normalize(self) -> Self {
         let len = self.length();
@@ -155,6 +160,7 @@ impl Vector {
         self.x * other.x + self.y * other.y
     }
 
+    /// 2D scalar cross product `self.x * other.y - self.y * other.x` (via Kahan 2-FMA).
     #[inline]
     pub fn cross(self, other: Self) -> f64 {
         diff_of_products(self.x, other.y, self.y, other.x)

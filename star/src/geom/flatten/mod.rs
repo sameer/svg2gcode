@@ -4,14 +4,18 @@ mod arcs;
 
 pub use self::arcs::{ArcOrLineSegment, FlattenWithArcs};
 use crate::geom::{
+    EVAL_ROUNDOFF_EPSILON,
     curves::{Arc, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc},
     primitives::Point,
     traits::ParamCurve,
 };
 
 /// Flattens a 2D curve into a polyline (excluding the start point, ending at the end point)
-/// whose maximum deviation from the true curve is at most `tolerance`.
+/// whose Hausdorff distance from the true curve is at most `tolerance`.
+///
+/// <https://en.wikipedia.org/wiki/Hausdorff_distance>
 pub trait Flatten {
+    /// Returns polyline vertices approximating `self` within Hausdorff `tolerance`.
     #[must_use]
     fn flattened(&self, tolerance: f64) -> Vec<Point>;
 }
@@ -22,58 +26,207 @@ impl Flatten for LineSegment {
     }
 }
 
-/// Upper bound on uniform subdivision steps to guard against OOM on degenerate tolerances/coordinates.
-const MAX_FLATTEN_STEPS: usize = 1 << 20;
-
 fn finite_step_count(raw: f64) -> usize {
     if raw.is_finite() && raw >= 1.0 {
-        (raw.ceil() as usize).min(MAX_FLATTEN_STEPS)
+        raw.ceil() as usize
     } else {
         1
     }
 }
 
-impl Flatten for QuadraticBezierSegment {
-    /// Uses Wang's formula for uniform `t`-stepping within `tolerance`.
-    fn flattened(&self, tolerance: f64) -> Vec<Point> {
-        let second_deriv = (self.from - self.ctrl) + (self.to - self.ctrl);
-        let err = second_deriv.length();
-        let steps = if tolerance > 0.0 && err.is_finite() {
-            finite_step_count((err / (4.0 * tolerance)).sqrt())
-        } else {
-            1
-        };
+/// Raph Levien's closed-form approximation to `∫_0^x (1 + 4u²)^(-1/4) du`.
+#[inline]
+fn approx_parabola_integral(x: f64) -> f64 {
+    const D: f64 = 0.67;
+    const D4: f64 = D * D * D * D;
+    x / (1.0 - D + (D4 + 0.25 * x * x).sqrt().sqrt())
+}
 
-        let mut points = Vec::with_capacity(steps);
-        let inv_steps = 1.0 / (steps as f64);
-        for i in 1..steps {
-            let t = (i as f64) * inv_steps;
-            points.push(self.sample(t));
+/// Inverse of [`approx_parabola_integral`].
+#[inline]
+fn approx_parabola_inv_integral(x: f64) -> f64 {
+    const B: f64 = 0.39;
+    x * (1.0 - B + (B * B + 0.25 * x * x).sqrt())
+}
+
+/// Exact Hausdorff distance from the scaled parabola `(S*x, S*x²)` on `[a, b]` to its chord,
+/// or `f64::INFINITY` if the curve overhangs an endpoint of the finite chord.
+#[inline]
+fn parabola_chord_error(scale: f64, a: f64, b: f64) -> f64 {
+    let sum = a + b;
+    // Check that both endpoint tangents make acute angles with the chord so every point
+    // projects onto the finite chord segment (can only fail when a and b have opposite signs).
+    if a * b < 0.0 && (1.0 + 2.0 * a * sum < 0.0 || 1.0 + 2.0 * b * sum < 0.0) {
+        return f64::INFINITY;
+    }
+    let dx = (b - a).abs();
+    // Factor `dx` across both operands so large `|a|, |b|` cannot overflow `dx * dx`.
+    (scale * dx) * (dx / (4.0 * 1.0_f64.hypot(sum)))
+}
+
+struct ParabolaFit<'a> {
+    quad: &'a QuadraticBezierSegment,
+    scale: f64,
+    x0: f64,
+    inv_dx: f64,
+    tolerance: f64,
+}
+
+impl ParabolaFit<'_> {
+    /// Emits certified parabola sample points for `(a, b]` into `out`, splitting only when the
+    /// exact chord error exceeds `tolerance`. Termination is guaranteed in `f64` because an
+    /// overhanging apex split (`a * b < 0`) occurs at most once, every subsequent bisection
+    /// reduces error by 4×, and `a.min(b) < mid < a.max(b)` stops at 1 ULP.
+    fn emit_certified_span(&self, a: f64, b: f64, out: &mut Vec<Point>) {
+        if parabola_chord_error(self.scale, a, b) > self.tolerance {
+            let mid = if a * b < 0.0
+                && (1.0 + 2.0 * a * (a + b) < 0.0 || 1.0 + 2.0 * b * (a + b) < 0.0)
+            {
+                0.0
+            } else {
+                f64::midpoint(a, b)
+            };
+            if a.min(b) < mid && mid < a.max(b) {
+                self.emit_certified_span(a, mid, out);
+                self.emit_certified_span(mid, b, out);
+                return;
+            }
         }
-        points.push(self.to);
+        let t = ((b - self.x0) * self.inv_dx).clamp(0.0, 1.0);
+        out.push(self.quad.sample(t));
+    }
+}
+
+/// Flattens `q` into `out` (excluding `q.from`, ending at `q.to`) using Raph Levien's
+/// analytic parabola-integral flattening, certifying every chord against the exact parabola
+/// Hausdorff error bound.
+fn flatten_quad_into(q: &QuadraticBezierSegment, tolerance: f64, out: &mut Vec<Point>) {
+    let d0 = q.ctrl - q.from;
+    let d1 = q.to - q.ctrl;
+    let d2 = d1 - d0;
+    let d2_sq = d2.square_length();
+    if tolerance <= 0.0 || !tolerance.is_finite() || d2_sq == 0.0 || !d2_sq.is_finite() {
+        out.push(q.to);
+        return;
+    }
+
+    let d2_len = d2_sq.sqrt();
+    // Floor tolerance at the evaluation roundoff of `sample(t)` (~16 flops of `f64`).
+    let tol = tolerance.max(EVAL_ROUNDOFF_EPSILON * d2_len);
+    let cross = d0.cross(d2);
+    // Near-collinear foldback: perpendicular deviation is below roundoff, so avoid dividing
+    // by tiny `cross` and emit the exact reversal apex if it lies inside (0, 1).
+    if cross.abs() <= EVAL_ROUNDOFF_EPSILON * d0.length() * d2_len {
+        let t_apex = -d0.dot(d2) / d2_sq;
+        if t_apex > 0.0 && t_apex < 1.0 {
+            out.push(q.sample(t_apex));
+        }
+        out.push(q.to);
+        return;
+    }
+    let x0 = d0.dot(d2) / (2.0 * cross);
+    let x2 = d1.dot(d2) / (2.0 * cross);
+    // Scale relating physical coordinates to canonical parabola y = x^2: 4*(cross/d2_len)^2 / d2_len.
+    let perp = 2.0 * (cross / d2_len);
+    let scale = (perp * perp) / d2_len;
+
+    let a0 = approx_parabola_integral(x0);
+    let a2 = approx_parabola_integral(x2);
+    let da = a2 - a0;
+    let steps = finite_step_count(0.5 * da.abs() * (scale / tol).sqrt());
+
+    let fit = ParabolaFit {
+        quad: q,
+        scale,
+        x0,
+        inv_dx: 1.0 / (x2 - x0),
+        tolerance: tol,
+    };
+    let inv_steps = 1.0 / (steps as f64);
+    let mut prev_x = x0;
+    for i in 1..steps {
+        let u = a0 + da * (i as f64) * inv_steps;
+        let x = approx_parabola_inv_integral(u);
+        fit.emit_certified_span(prev_x, x, out);
+        prev_x = x;
+    }
+    fit.emit_certified_span(prev_x, x2, out);
+    if let Some(last) = out.last_mut() {
+        *last = q.to;
+    }
+}
+
+impl Flatten for QuadraticBezierSegment {
+    /// Uses Raph Levien's analytic parabola-integral flattening for near-optimal non-uniform
+    /// `t`-stepping within `tolerance`.
+    fn flattened(&self, tolerance: f64) -> Vec<Point> {
+        let mut points = Vec::new();
+        flatten_quad_into(self, tolerance, &mut points);
         points
     }
 }
 
 impl Flatten for CubicBezierSegment {
-    /// Uses Wang's formula for uniform `t`-stepping within `tolerance`.
+    /// Lowers the cubic to optimal midpoint quadratics within `0.2 * tolerance` (exact bound
+    /// `|p3 - 3*p2 + 3*p1 - p0| / (12 * sqrt(3) * k^3)`), then flattens each quadratic
+    /// analytically within the remaining `0.8 * tolerance` budget.
     fn flattened(&self, tolerance: f64) -> Vec<Point> {
-        let d1 = (self.from - self.ctrl1) + (self.ctrl2 - self.ctrl1);
-        let d2 = (self.ctrl1 - self.ctrl2) + (self.to - self.ctrl2);
-        let max_err = d1.length().max(d2.length());
-        let steps = if tolerance > 0.0 && max_err.is_finite() {
-            finite_step_count((0.75 * max_err / tolerance).sqrt())
-        } else {
-            1
-        };
-
-        let mut points = Vec::with_capacity(steps);
-        let inv_steps = 1.0 / (steps as f64);
-        for i in 1..steps {
-            let t = (i as f64) * inv_steps;
-            points.push(self.sample(t));
+        if tolerance <= 0.0 || !tolerance.is_finite() {
+            return vec![self.to];
         }
-        points.push(self.to);
+        // Adjacent-difference form cancels common translation offsets before multiplying.
+        let d0 = self.ctrl1 - self.from;
+        let d1 = self.ctrl2 - self.ctrl1;
+        let d2 = self.to - self.ctrl2;
+        let cubic_err_vec = (d2 - d1) - (d1 - d0);
+        let cubic_err = cubic_err_vec.length();
+        if !cubic_err.is_finite() {
+            return vec![self.to];
+        }
+
+        let extent = d0.length().max(d1.length()).max(d2.length());
+        let tol = tolerance.max(EVAL_ROUNDOFF_EPSILON * extent);
+
+        // Exact max deviation of a cubic from its midpoint quadratic is |D| / (12 * sqrt(3)).
+        const INV_12_SQRT_3: f64 = 1.0 / (12.0 * 1.732_050_807_568_877_2);
+        let base_quad_err = cubic_err * INV_12_SQRT_3;
+        let quad_tol = 0.1 * tol;
+        let num_quads = finite_step_count((base_quad_err / quad_tol).cbrt());
+        // Reclaim all unused tolerance budget from `ceil(num_quads)` for quadratic flattening.
+        let k = num_quads as f64;
+        let actual_quad_err = base_quad_err / (k * k * k);
+        let flat_tol = tol - actual_quad_err;
+
+        let mut points = Vec::new();
+        let inv_k = 1.0 / (num_quads as f64);
+        for i in 0..num_quads {
+            let t0 = (i as f64) * inv_k;
+            let t1 = if i + 1 == num_quads {
+                1.0
+            } else {
+                ((i + 1) as f64) * inv_k
+            };
+            let sub = if num_quads == 1 {
+                *self
+            } else {
+                self.split_range(t0..t1)
+            };
+            // Midpoint quadratic interpolating sub(0), sub(0.5), sub(1).
+            let ctrl = sub
+                .from
+                .lerp(sub.ctrl1, 1.5)
+                .lerp(sub.to.lerp(sub.ctrl2, 1.5), 0.5);
+            let q = QuadraticBezierSegment {
+                from: sub.from,
+                ctrl,
+                to: sub.to,
+            };
+            flatten_quad_into(&q, flat_tol, &mut points);
+        }
+        // Ensure exact final endpoint without rounding drift from sub-cubic splitting.
+        if let Some(last) = points.last_mut() {
+            *last = self.to;
+        }
         points
     }
 }
@@ -86,16 +239,13 @@ impl Flatten for Arc {
             return vec![self.to()];
         }
         let max_radius = self.radii.x.abs().max(self.radii.y.abs());
-        let steps = if tolerance > 0.0 && 2.0 * max_radius > tolerance && max_radius.is_finite() {
+        let tol = tolerance.max(EVAL_ROUNDOFF_EPSILON * max_radius);
+        let steps = if tolerance > 0.0 && 2.0 * max_radius > tol && max_radius.is_finite() {
             // Chord error of a circle of radius R with step angle dθ is
             //   R * (1 - cos(dθ/2)) = 2 * R * sin²(dθ/4) <= tolerance
             //   => dθ <= 4 * asin(sqrt(tolerance / (2 * R)))
             // Half-angle form avoids catastrophic cancellation in `1 - tol/R` as `tol/R -> 0`.
-            let max_step = 4.0
-                * (tolerance / (2.0 * max_radius))
-                    .sqrt()
-                    .clamp(0.0, 1.0)
-                    .asin();
+            let max_step = 4.0 * (tol / (2.0 * max_radius)).sqrt().clamp(0.0, 1.0).asin();
             if max_step > 0.0 {
                 finite_step_count(sweep.abs() / max_step)
             } else {
@@ -212,5 +362,19 @@ mod tests {
             flags: crate::geom::curves::ArcFlags::default(),
         };
         assert_eq!(Flatten::flattened(&straight, 0.01), vec![straight.to]);
+
+        // Analytic curvature-adaptive flattening must emit strictly fewer segments than uniform
+        // Wang stepping on an asymmetric parabola (guards `approx_parabola_{inv_,}integral`).
+        let asymmetric = super::QuadraticBezierSegment {
+            from: Point::new(0.0, 0.0),
+            ctrl: Point::new(0.5, 0.0),
+            to: Point::new(100.0, 100.0),
+        };
+        let pts = Flatten::flattened(&asymmetric, 1e-2);
+        assert!(
+            pts.len() < 40,
+            "expected analytic flattening to beat Wang (~60 steps), got {}",
+            pts.len()
+        );
     }
 }

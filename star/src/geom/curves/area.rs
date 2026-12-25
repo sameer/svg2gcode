@@ -1,12 +1,18 @@
 //! Signed area under 2D curve primitives via Green's theorem.
+//!
+//! <https://en.wikipedia.org/wiki/Green%27s_theorem#Area_calculation>
 
 use super::{Arc, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc};
 use crate::geom::primitives::Point;
 
 /// Computes the signed area contribution of a directed 2D curve segment under Green's theorem
-/// (`½ ∫ (x dy − y dx)`). Summing over a closed counter-clockwise loop yields positive area;
-/// clockwise yields negative area.
+/// (`½ ∫ (x dy − y dx)`), generalizing the shoelace formula to curved segments.
+/// Summing over a closed counter-clockwise loop yields positive area; clockwise yields negative.
+///
+/// <https://en.wikipedia.org/wiki/Green%27s_theorem#Area_calculation>
+/// <https://en.wikipedia.org/wiki/Shoelace_formula>
 pub trait SignedArea {
+    /// Returns `½ ∫ (x dy − y dx)` along this directed curve segment.
     #[must_use]
     fn signed_area(&self) -> f64;
 }

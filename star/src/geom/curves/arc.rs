@@ -4,6 +4,7 @@ use std::{
 };
 
 use crate::geom::{
+    EPSILON_THREE_QUARTERS, EVAL_ROUNDOFF_EPSILON,
     primitives::{Angle, Box2D, Point, Transform, Vector, diff_of_products, point, vector},
     traits::{BoundingBox, ParamCurve, Transformable},
 };
@@ -11,27 +12,39 @@ use crate::geom::{
 /// Flags distinguishing the four possible elliptical arcs between two endpoints.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ArcFlags {
+    /// If `true`, selects the arc spanning `≥ π` radians; otherwise `< π` radians.
     pub large_arc: bool,
+    /// If `true`, sweeps in the positive-angle direction; otherwise negative-angle.
     pub sweep: bool,
 }
 
 /// Center-parameterized 2D elliptical arc.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Arc {
+    /// Center of the supporting ellipse.
     pub center: Point,
+    /// Semi-axis radii `(rx, ry)` along the rotated local axes.
     pub radii: Vector,
+    /// Starting parametric angle on the unrotated ellipse.
     pub start_angle: Angle,
+    /// Signed angular sweep from `start_angle` (positive for CCW, negative for CW).
     pub sweep_angle: Angle,
+    /// Rotation of the ellipse's local X axis relative to the world X axis.
     pub x_rotation: Angle,
 }
 
 /// Endpoint-parameterized 2D elliptical arc following the SVG path specification.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct SvgArc {
+    /// Start endpoint (`t = 0`).
     pub from: Point,
+    /// End endpoint (`t = 1`).
     pub to: Point,
+    /// Semi-axis radii `(rx, ry)` (scaled up automatically if too small to span `from..to`).
     pub radii: Vector,
+    /// Rotation of the ellipse's local X axis relative to the world X axis.
     pub x_rotation: Angle,
+    /// Large-arc and sweep-direction flags selecting one of the four candidate arcs.
     pub flags: ArcFlags,
 }
 
@@ -88,7 +101,7 @@ impl Arc {
     pub const fn is_circular(&self) -> bool {
         let rx = self.radii.x.abs();
         let ry = self.radii.y.abs();
-        (rx - ry).abs() <= 16.0 * f64::EPSILON * rx
+        (rx - ry).abs() <= EVAL_ROUNDOFF_EPSILON * rx
     }
 }
 
@@ -237,16 +250,14 @@ impl SvgArc {
 
         // F.6.6.3: Ensure radii are large enough, using normalized coordinates (ux, uy)
         // to avoid premature O(r^4) overflow/underflow.
-        let mut ux = x1p / rx;
-        let mut uy = y1p / ry;
+        let ux = x1p / rx;
+        let uy = y1p / ry;
         let lambda = ux * ux + uy * uy;
         let factor = if lambda >= 1.0 {
             if lambda > 1.0 {
                 let scale = lambda.sqrt();
                 rx *= scale;
                 ry *= scale;
-                ux /= scale;
-                uy /= scale;
             }
             0.0
         } else if lambda > 0.0 {
@@ -367,7 +378,7 @@ impl Transformable for SvgArc {
             let diff = (J - K).hypot(2.0 * L);
 
             // Check if the image is (almost) a circle.
-            if diff <= 1e-12 * JK {
+            if diff <= EPSILON_THREE_QUARTERS * JK {
                 (Angle::zero(), Vector::splat(JK.sqrt()))
             } else {
                 let l1 = JK + 0.5 * diff;
@@ -465,6 +476,49 @@ mod tests {
             zero_r.bounding_box(),
             Box2D::new(point(1.0, 2.0), point(5.0, 6.0))
         );
+
+        let zero_ry = super::SvgArc {
+            radii: vector(3.0, 0.0),
+            ..zero_r
+        };
+        assert!(zero_ry.is_straight_line());
+
+        let same_ends = super::SvgArc {
+            to: point(1.0, 2.0),
+            radii: vector(3.0, 3.0),
+            ..zero_r
+        };
+        assert!(same_ends.is_straight_line());
+
+        let same_x_only = super::SvgArc {
+            to: point(1.0, 6.0),
+            radii: vector(3.0, 3.0),
+            ..zero_r
+        };
+        assert!(!same_x_only.is_straight_line());
+        assert!(same_x_only.to_arc().is_circular());
+
+        let elliptical = super::SvgArc {
+            to: point(1.0, 6.0),
+            radii: vector(3.0, 5.0),
+            ..zero_r
+        };
+        assert!(!elliptical.to_arc().is_circular());
+
+        // SVG F.6.6.3 radius upscaling when radii are too small to span `from..to` (lambda > 1).
+        let undersized = super::SvgArc {
+            from: point(0.0, 0.0),
+            to: point(10.0, 0.0),
+            radii: vector(1.0, 2.0),
+            x_rotation: Angle::zero(),
+            flags: super::ArcFlags::default(),
+        };
+        let upscaled = undersized.to_arc();
+        assert!((upscaled.radii.x - 5.0).abs() <= 1e-12);
+        assert!((upscaled.radii.y - 10.0).abs() <= 1e-12);
+        assert!((upscaled.center - point(5.0, 0.0)).length() <= 1e-12);
+        assert!((upscaled.from() - undersized.from).length() <= 1e-12);
+        assert!((upscaled.to() - undersized.to).length() <= 1e-12);
         let arc = zero_r.to_arc();
         assert_eq!(arc.center, point(3.0, 4.0));
         assert_eq!(arc.sweep_angle, Angle::zero());

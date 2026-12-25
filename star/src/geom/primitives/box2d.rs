@@ -1,7 +1,7 @@
 use super::vec::{Point, Vector};
 use crate::geom::traits::BoundingBox;
 
-/// An axis-aligned 2D bounding box.
+/// An axis-aligned 2D bounding box defined by inclusive `min` and `max` corners.
 #[must_use]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Box2D {
@@ -15,6 +15,7 @@ impl Box2D {
         Self { min, max }
     }
 
+    /// Returns the tightest bounding box enclosing `points`, or the zero box if empty.
     pub fn from_points(points: impl IntoIterator<Item = Point>) -> Self {
         let mut iter = points.into_iter();
         let Some(first) = iter.next() else {
@@ -49,11 +50,13 @@ impl Box2D {
         self.width() * self.height()
     }
 
+    /// Returns `true` if either `max.x <= min.x` or `max.y <= min.y`.
     #[inline]
     pub const fn is_empty(&self) -> bool {
         !(self.max.x > self.min.x && self.max.y > self.min.y)
     }
 
+    /// Expands the box outward by `width` on both X sides and `height` on both Y sides.
     #[inline]
     pub const fn inflate(&self, width: f64, height: f64) -> Self {
         Self {
@@ -62,16 +65,19 @@ impl Box2D {
         }
     }
 
+    /// Half-open point containment: `min.x <= pt.x < max.x && min.y <= pt.y < max.y`.
     #[inline]
     pub const fn contains(&self, pt: Point) -> bool {
         self.min.x <= pt.x && pt.x < self.max.x && self.min.y <= pt.y && pt.y < self.max.y
     }
 
+    /// Closed point containment: `min.x <= pt.x <= max.x && min.y <= pt.y <= max.y`.
     #[inline]
     pub const fn contains_inclusive(&self, pt: Point) -> bool {
         self.min.x <= pt.x && pt.x <= self.max.x && self.min.y <= pt.y && pt.y <= self.max.y
     }
 
+    /// Returns `true` if `other` lies completely inside `self` (inclusive of boundaries).
     #[inline]
     pub const fn contains_box(&self, other: &Self) -> bool {
         self.min.x <= other.min.x
@@ -182,7 +188,28 @@ mod tests {
         }
         assert_eq!(a.intersection(&u), Some(a));
 
-        // Point containment monotonicity under union
+        // Point containment: half-open bounds, single-axis outside, and monotonicity under union
+        if !a.is_empty() {
+            let center = a.min.lerp(a.max, 0.5);
+            if center.x > a.min.x && center.x < a.max.x && center.y > a.min.y && center.y < a.max.y
+            {
+                assert!(a.contains(center));
+            }
+            assert!(!a.contains(point(a.max.x, a.min.y)));
+            assert!(!a.contains(point(a.min.x, a.max.y)));
+            assert!(!a.contains(a.max));
+        }
+        assert!(!a.contains_inclusive(point(a.min.x - 1.0, a.min.y)));
+        assert!(!a.contains_inclusive(point(a.max.x + 1.0, a.min.y)));
+        assert!(!a.contains_inclusive(point(a.min.x, a.min.y - 1.0)));
+        assert!(!a.contains_inclusive(point(a.min.x, a.max.y + 1.0)));
+
+        // contains_box must reject protrusion on any individual side
+        assert!(!a.contains_box(&Box2D::new(point(a.min.x - 1.0, a.min.y), a.max)));
+        assert!(!a.contains_box(&Box2D::new(a.min, point(a.max.x + 1.0, a.max.y))));
+        assert!(!a.contains_box(&Box2D::new(point(a.min.x, a.min.y - 1.0), a.max)));
+        assert!(!a.contains_box(&Box2D::new(a.min, point(a.max.x, a.max.y + 1.0))));
+
         let p = tc.draw(point_in(BOUNDS));
         if a.contains(p) {
             assert!(a.contains_inclusive(p));

@@ -4,7 +4,7 @@ mod box2d;
 mod transform;
 mod vec;
 
-pub(crate) use self::vec::diff_of_products;
+pub(in crate::geom) use self::vec::diff_of_products;
 pub use self::{
     box2d::Box2D,
     transform::Transform,

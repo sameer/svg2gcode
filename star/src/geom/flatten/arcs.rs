@@ -5,6 +5,7 @@ use std::f64::consts::{PI, TAU};
 use smallvec::SmallVec;
 
 use crate::geom::{
+    EPSILON_THREE_QUARTERS, SQRT_EPSILON,
     curves::{
         Arc, ArcFlags, CubicBezierSegment, Line, LineSegment, SvgArc,
         roots::{solve_quadratic, solve_quartic},
@@ -13,9 +14,12 @@ use crate::geom::{
     traits::ParamCurve,
 };
 
+/// A single output primitive produced by [`FlattenWithArcs`].
 #[derive(Debug)]
 pub enum ArcOrLineSegment {
+    /// A circular [`SvgArc`] approximation segment.
     Arc(SvgArc),
+    /// A straight [`LineSegment`] approximation segment.
     Line(LineSegment),
 }
 
@@ -100,13 +104,19 @@ fn arc_from_endpoints_and_tangents(
     })
 }
 
+/// Approximates a 2D curve by a continuous sequence of circular arcs and line segments
+/// whose Hausdorff distance from the true curve is at most `tolerance`.
+///
+/// <https://en.wikipedia.org/wiki/Hausdorff_distance>
 pub trait FlattenWithArcs {
+    /// Returns a newly allocated sequence of circular arcs and line segments within `tolerance`.
     fn flattened(&self, tolerance: f64) -> Vec<ArcOrLineSegment> {
         let mut acc = vec![];
         self.flatten_into(tolerance, &mut acc);
         acc
     }
 
+    /// Appends circular arcs and line segments approximating `self` within `tolerance` into `acc`.
     fn flatten_into(&self, tolerance: f64, acc: &mut Vec<ArcOrLineSegment>);
 }
 
@@ -181,9 +191,9 @@ fn cubic_within_arc_tolerance(cbs: &CubicBezierSegment, svg_arc: &SvgArc, tolera
     }
 
     let r = arc.radii.x.abs();
-    // Reject near-straight arcs where `f64::EPSILON * r²` approaches the `2 * r * tolerance`
-    // band of `q·q` (so they are split and emitted as line segments instead).
-    if r * f64::EPSILON > 1e-4 * tolerance {
+    // Reject near-straight arcs where `r * ε^(3/4)` exceeds `tolerance` (leaving `ε^(1/4)`
+    // headroom above `r² * ε` roundoff in `q·q`, so they split and emit as line segments instead).
+    if r * EPSILON_THREE_QUARTERS > tolerance {
         return false;
     }
     let r_min = (r - tolerance).max(0.0);
@@ -325,7 +335,7 @@ fn distance_extrema_ts(elliptical: &Arc, target: Point) -> SmallVec<[f64; 4]> {
 fn arc_within_arc_tolerance(elliptical: &Arc, approx: &Arc, tolerance: f64) -> bool {
     let r = approx.radii.x.abs();
     if !r.is_finite()
-        || r * f64::EPSILON > 1e-4 * tolerance
+        || r * EPSILON_THREE_QUARTERS > tolerance
         || approx.sweep_angle.radians * elliptical.sweep_angle.radians <= 0.0
     {
         return false;
@@ -386,9 +396,10 @@ impl FlattenWithArcs for Arc {
             return;
         }
 
+        // Below `√ε`, `1 - cos(sweep) ≈ sweep²/2 < ε/2`, so the arc is indistinguishable from its chord.
         if !self.center.x.is_finite()
             || !self.center.y.is_finite()
-            || self.sweep_angle.radians.abs() < 1e-8
+            || self.sweep_angle.radians.abs() < SQRT_EPSILON
         {
             acc.push(ArcOrLineSegment::Line(chord));
             return;

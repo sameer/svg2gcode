@@ -53,17 +53,20 @@ impl Transform {
         Self::new(x, 0.0, 0.0, y, 0.0, 0.0)
     }
 
+    /// Counter-clockwise rotation by `angle` about the origin.
     #[inline]
     pub fn rotation(angle: Angle) -> Self {
         let (sin, cos) = angle.sin_cos();
         Self::new(cos, sin, -sin, cos, 0.0, 0.0)
     }
 
+    /// Horizontal shear (`x' = x + y * tan(angle)`).
     #[inline]
     pub fn skew_x(angle: Angle) -> Self {
         Self::new(1.0, 0.0, angle.radians.tan(), 1.0, 0.0, 0.0)
     }
 
+    /// Vertical shear (`y' = y + x * tan(angle)`).
     #[inline]
     pub fn skew_y(angle: Angle) -> Self {
         Self::new(1.0, angle.radians.tan(), 0.0, 1.0, 0.0, 0.0)
@@ -82,11 +85,13 @@ impl Transform {
         }
     }
 
+    /// Translates by `offset` *before* applying `self`.
     #[inline]
     pub const fn pre_translate(&self, offset: Vector) -> Self {
         Self::translation(offset.x, offset.y).then(self)
     }
 
+    /// Translates by `offset` *after* applying `self`.
     #[inline]
     pub const fn then_translate(&self, offset: Vector) -> Self {
         self.then(&Self::translation(offset.x, offset.y))
@@ -102,11 +107,13 @@ impl Transform {
         self.then(&Self::scale(sx, sy))
     }
 
+    /// Determinant `m11 * m22 - m12 * m21` of the 2×2 linear part (via Kahan 2-FMA).
     #[inline]
     pub fn determinant(&self) -> f64 {
         diff_of_products(self.m11, self.m22, self.m12, self.m21)
     }
 
+    /// Returns the inverse transform, or `None` if `self` is singular or non-finite.
     pub fn inverse(&self) -> Option<Self> {
         let det = self.determinant();
         if det == 0.0 || !det.is_finite() {
@@ -131,6 +138,7 @@ impl Transform {
         }
     }
 
+    /// Applies only the 2×2 linear part (ignoring translation).
     #[inline]
     pub const fn transform_vector(&self, v: Vector) -> Vector {
         Vector {
@@ -311,14 +319,23 @@ mod tests {
         assert!((ru.length() - u.length()).abs() <= 1e-11 * u.length().max(1.0));
         assert!((ru.dot(rv) - u.dot(v)).abs() <= 1e-11 * scale);
 
-        // Skew preserves area (det == 1) and fixes its axis
+        // Skew preserves area (det == 1), fixes its axis, and shears the orthogonal axis by tan(angle)
         let skew_angle = Angle::radians(tc.draw(coord(-FRAC_PI_2 + 0.1, FRAC_PI_2 - 0.1)));
         let sx = Transform::skew_x(skew_angle);
         let sy = Transform::skew_y(skew_angle);
+        let tan_a = skew_angle.radians.tan();
         assert!((sx.determinant() - 1.0).abs() <= 1e-12);
         assert!((sy.determinant() - 1.0).abs() <= 1e-12);
         assert_eq!(sx.transform_vector(vector(u.x, 0.0)), vector(u.x, 0.0));
         assert_eq!(sy.transform_vector(vector(0.0, u.y)), vector(0.0, u.y));
+        assert!(
+            (sx.transform_vector(vector(0.0, u.y)) - vector(u.y * tan_a, u.y)).length()
+                <= 1e-12 * (u.y.abs() * tan_a.abs()).max(1.0)
+        );
+        assert!(
+            (sy.transform_vector(vector(u.x, 0.0)) - vector(u.x, u.x * tan_a)).length()
+                <= 1e-12 * (u.x.abs() * tan_a.abs()).max(1.0)
+        );
     }
 
     #[test]

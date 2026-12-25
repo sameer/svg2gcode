@@ -7,10 +7,11 @@ use rstar::{
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 
+use super::intersect::PARAM_EPSILON;
 use crate::{
     geom::{
         curves::{LineSegment, SignedArea},
-        intersect::{Intersections, PARAM_EPSILON},
+        intersect::Intersections,
         primitives::{Point, Vector},
     },
     turtle::elements::{DrawCommand, FillRule, PointLocation, Shape, Stroke},

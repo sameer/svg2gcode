@@ -6,7 +6,9 @@ use crate::geom::{
     traits::{BoundingBox, ParamCurve, Transformable},
 };
 
-/// A 2D quadratic Bézier curve segment.
+/// A 2D quadratic Bézier curve segment `B(t) = (1-t)²·from + 2t(1-t)·ctrl + t²·to`.
+///
+/// <https://en.wikipedia.org/wiki/B%C3%A9zier_curve>
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct QuadraticBezierSegment {
     pub from: Point,
@@ -55,6 +57,8 @@ impl ParamCurve for QuadraticBezierSegment {
     }
 
     /// Splits the curve at parameter `t` using de Casteljau's algorithm.
+    ///
+    /// <https://en.wikipedia.org/wiki/De_Casteljau%27s_algorithm>
     fn split(&self, t: f64) -> (Self, Self) {
         let ctrl1 = self.from.lerp(self.ctrl, t);
         let ctrl2 = self.ctrl.lerp(self.to, t);
