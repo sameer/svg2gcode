@@ -905,4 +905,125 @@ mod tests {
             }
         }
     }
+
+    /// Independent black-box completeness oracle: densely samples both curves on a uniform
+    /// parameter grid, finds every polyline segment crossing, certifies it to `< 1e-10` via an
+    /// independent 2D Newton polish using only `sample`/`derivative`, and asserts that the exact
+    /// algebraic solver finds every single certified transverse crossing (catching dropped roots
+    /// on multi-crossing pairs).
+    #[hegel::test]
+    fn dense_polyline_oracle_finds_all_transverse_crossings(tc: hegel::TestCase) {
+        use crate::geom::primitives::Box2D;
+
+        const BOUNDS: Box2D = Box2D::new(Point::new(-30.0, -30.0), Point::new(30.0, 30.0));
+        const GRID: usize = 48;
+
+        let c1 = TestCurve::draw(&tc, BOUNDS);
+        let c2 = TestCurve::draw(&tc, BOUNDS);
+        tc.event(c1.pair_label(&c2));
+
+        // Coincident curves (identical or reversed) have infinitely many intersections;
+        // `Intersections` intentionally returns `[]` for them.
+        let same_fwd = [0.1, 0.37, 0.63, 0.9]
+            .into_iter()
+            .all(|t| (c1.sample(t) - c2.sample(t)).length() < 1e-9);
+        let same_rev = [0.1, 0.37, 0.63, 0.9]
+            .into_iter()
+            .all(|t| (c1.sample(t) - c2.sample(1.0 - t)).length() < 1e-9);
+        if same_fwd || same_rev {
+            return;
+        }
+
+        let actual = c1.intersections(&c2);
+        let pts1: Vec<(f64, Point)> = (0..=GRID)
+            .map(|i| {
+                let t = i as f64 / GRID as f64;
+                (t, c1.sample(t))
+            })
+            .collect();
+        let pts2: Vec<(f64, Point)> = (0..=GRID)
+            .map(|j| {
+                let u = j as f64 / GRID as f64;
+                (u, c2.sample(u))
+            })
+            .collect();
+
+        let mut certified_count = 0usize;
+        for &[(t0, a0), (t1, a1)] in pts1.array_windows::<2>() {
+            let box1 = Box2D::from_points([a0, a1]);
+            for &[(u0, b0), (u1, b1)] in pts2.array_windows::<2>() {
+                let box2 = Box2D::from_points([b0, b1]);
+                if !box1.intersects(&box2) {
+                    continue;
+                }
+                let d1 = a1 - a0;
+                let d2 = b1 - b0;
+                let denom = d1.cross(d2);
+                if denom.abs() <= 1e-12 * d1.length() * d2.length() {
+                    continue;
+                }
+                let diff = b0 - a0;
+                let alpha = diff.cross(d2) / denom;
+                let beta = diff.cross(d1) / denom;
+                if !(0.0..=1.0).contains(&alpha) || !(0.0..=1.0).contains(&beta) {
+                    continue;
+                }
+
+                // Independently polish (t, u) with 2D Newton using only curve sample + derivative.
+                let mut t = t0 + alpha * (t1 - t0);
+                let mut u = u0 + beta * (u1 - u0);
+                for _ in 0..12 {
+                    let f = c1.sample(t) - c2.sample(u);
+                    if f.square_length() < 1e-24 {
+                        break;
+                    }
+                    let j1 = c1.derivative(t);
+                    let j2 = -c2.derivative(u);
+                    let det = j1.cross(j2);
+                    if det.abs() < 1e-18 {
+                        break;
+                    }
+                    let dt = -f.cross(j2) / det;
+                    let du = -j1.cross(f) / det;
+                    t += dt;
+                    u += du;
+                    if !t.is_finite()
+                        || !u.is_finite()
+                        || t < -0.1
+                        || t > 1.1
+                        || u < -0.1
+                        || u > 1.1
+                    {
+                        break;
+                    }
+                }
+
+                if !(1e-4..=1.0 - 1e-4).contains(&t) || !(1e-4..=1.0 - 1e-4).contains(&u) {
+                    continue;
+                }
+                let residual = (c1.sample(t) - c2.sample(u)).length();
+                if residual >= 1e-10 {
+                    continue;
+                }
+                let v1 = c1.derivative(t);
+                let v2 = c2.derivative(u);
+                let l1 = v1.length();
+                let l2 = v2.length();
+                if l1 < 1e-3 || l2 < 1e-3 || v1.cross(v2).abs() <= 1e-3 * l1 * l2 {
+                    continue;
+                }
+
+                certified_count += 1;
+                assert!(
+                    actual
+                        .iter()
+                        .any(|&(at, au)| (at - t).abs() <= 1e-3 && (au - u).abs() <= 1e-3),
+                    "exact solver missed certified transverse crossing ({t}, {u}) (residual={residual:e}) for {c1:?} × {c2:?}; actual={actual:?}"
+                );
+            }
+        }
+        if certified_count >= 2 {
+            tc.event("oracle/multi_crossing");
+        }
+    }
 }

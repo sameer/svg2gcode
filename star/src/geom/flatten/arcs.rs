@@ -5,17 +5,17 @@ use std::f64::consts::{PI, TAU};
 use smallvec::SmallVec;
 
 use crate::geom::{
-    EPSILON_THREE_QUARTERS, SQRT_EPSILON,
+    EPSILON_THREE_QUARTERS, POLY_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{
-        Arc, ArcFlags, CubicBezierSegment, Line, LineSegment, SvgArc,
+        Arc, ArcFlags, CubicBezierSegment, LineSegment, SvgArc,
         roots::{solve_quadratic, solve_quartic},
     },
-    primitives::{Angle, Point, Vector, vector},
+    primitives::{Angle, Point, Vector, diff_of_products, vector},
     traits::ParamCurve,
 };
 
 /// A single output primitive produced by [`FlattenWithArcs`].
-#[derive(Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum ArcOrLineSegment {
     /// A circular [`SvgArc`] approximation segment.
     Arc(SvgArc),
@@ -54,51 +54,40 @@ fn point_to_arc_dist(p: Point, arc: &Arc) -> f64 {
         .min(calc_dist(t_raw - full_rev))
 }
 
-fn arc_from_endpoints_and_tangents(
-    from: Point,
-    from_tangent: Vector,
-    to: Point,
-    to_tangent: Vector,
-) -> Option<SvgArc> {
-    // The arc center must be perpendicular to the tangent at each endpoint.
-    // Intersect the two normal lines to find it.
-    let center = Line {
-        point: from,
-        vector: from_tangent.perp(),
-    }
-    .intersection(&Line {
-        point: to,
-        vector: to_tangent.perp(),
-    })?;
-
-    let from_vec = from - center;
-    let to_vec = to - center;
-    let radius = from_vec.length();
-    let to_radius = to_vec.length();
-    if radius == 0.0 || !radius.is_finite() || to_radius == 0.0 || !to_radius.is_finite() {
+/// Constructs the unique circular [`SvgArc`] passing through `from`, `mid`, and `to`
+/// (3-point circumcircle), or `None` if the three points are collinear or degenerate.
+fn arc_from_three_points(from: Point, mid: Point, to: Point) -> Option<SvgArc> {
+    let u = mid - from;
+    let v = to - from;
+    let cross = u.cross(v);
+    let u_len = u.length();
+    let v_len = v.length();
+    if cross.abs() <= POLY_ROUNDOFF_EPSILON * u_len * v_len {
         return None;
     }
 
-    // Use the 2D determinant + dot product to identify winding direction.
-    // See https://www.w3.org/TR/SVG/paths.html#PathDataEllipticalArcCommands
-    let flags = {
-        let from_center = from_vec / radius;
-        let to_center = to_vec / to_radius;
+    let d = 2.0 * cross;
+    let u_sq = u.square_length();
+    let v_sq = v.square_length();
+    let center_offset = vector(
+        diff_of_products(u_sq, v.y, v_sq, u.y) / d,
+        diff_of_products(v_sq, u.x, u_sq, v.x) / d,
+    );
+    let radius = center_offset.length();
+    if radius == 0.0 || !radius.is_finite() {
+        return None;
+    }
 
-        let det = from_center.cross(to_center);
-        let dot = from_center.dot(to_center);
-        let atan2 = det.atan2(dot);
-        ArcFlags {
-            large_arc: atan2.abs() >= PI,
-            sweep: atan2.is_sign_positive(),
-        }
+    // By the inscribed angle theorem, `mid` lies on the major arc iff `(from - mid)·(to - mid) > 0`.
+    let flags = ArcFlags {
+        large_arc: (from - mid).dot(to - mid) > 0.0,
+        sweep: cross > 0.0,
     };
 
     Some(SvgArc {
         from,
         to,
         radii: Vector::splat(radius),
-        // This is a circular arc
         x_rotation: Angle::zero(),
         flags,
     })
@@ -226,9 +215,30 @@ impl FlattenWithArcs for CubicBezierSegment {
     ///
     /// <https://sci-hub.st/https://doi.org/10.1109/CGIV.2012.20>
     fn flatten_into(&self, tolerance: f64, acc: &mut Vec<ArcOrLineSegment>) {
-        if cbs_is_degenerate(self) {
+        let is_finite = |p: Point| p.x.is_finite() && p.y.is_finite();
+        if !is_finite(self.from)
+            || !is_finite(self.ctrl1)
+            || !is_finite(self.ctrl2)
+            || !is_finite(self.to)
+            || cbs_is_degenerate(self)
+        {
             return;
-        } else if cbs_approx_linear(self, tolerance) {
+        }
+        if tolerance <= 0.0 || !tolerance.is_finite() {
+            if self.to != self.from {
+                acc.push(ArcOrLineSegment::Line(self.baseline()));
+            }
+            return;
+        }
+        let extent = (self.ctrl1 - self.from)
+            .length()
+            .max((self.ctrl2 - self.ctrl1).length())
+            .max((self.to - self.ctrl2).length());
+        if !extent.is_finite() {
+            return;
+        }
+        let tolerance = tolerance.max(SQRT_EPSILON * extent);
+        if cbs_approx_linear(self, tolerance) {
             if self.to != self.from {
                 acc.push(ArcOrLineSegment::Line(self.baseline()));
             }
@@ -252,13 +262,9 @@ impl FlattenWithArcs for CubicBezierSegment {
                 continue;
             }
 
-            if let Some(svg_arc) = arc_from_endpoints_and_tangents(
-                inner_bezier.from,
-                inner_bezier.derivative(0.0),
-                inner_bezier.to,
-                inner_bezier.derivative(1.0),
-            )
-            .filter(|svg_arc| cubic_within_arc_tolerance(&inner_bezier, svg_arc, tolerance))
+            if let Some(svg_arc) =
+                arc_from_three_points(inner_bezier.from, inner_bezier.sample(0.5), inner_bezier.to)
+                    .filter(|svg_arc| cubic_within_arc_tolerance(&inner_bezier, svg_arc, tolerance))
             {
                 acc.push(ArcOrLineSegment::Arc(svg_arc));
             } else {
@@ -272,7 +278,15 @@ impl FlattenWithArcs for CubicBezierSegment {
 
 impl FlattenWithArcs for SvgArc {
     fn flatten_into(&self, tolerance: f64, acc: &mut Vec<ArcOrLineSegment>) {
-        if self.to == self.from {
+        if !self.from.x.is_finite()
+            || !self.from.y.is_finite()
+            || !self.to.x.is_finite()
+            || !self.to.y.is_finite()
+            || !self.radii.x.is_finite()
+            || !self.radii.y.is_finite()
+            || !self.x_rotation.radians.is_finite()
+            || self.to == self.from
+        {
             return;
         } else if self.is_straight_line() {
             acc.push(ArcOrLineSegment::Line(LineSegment {
@@ -280,12 +294,14 @@ impl FlattenWithArcs for SvgArc {
                 to: self.to,
             }));
             return;
-        } else if self.to_arc().is_circular() {
+        }
+        let arc = self.to_arc();
+        if arc.is_circular() {
             acc.push(ArcOrLineSegment::Arc(*self));
             return;
         }
 
-        self.to_arc().flatten_into(tolerance, acc);
+        arc.flatten_into(tolerance, acc);
     }
 }
 
@@ -336,6 +352,7 @@ fn arc_within_arc_tolerance(elliptical: &Arc, approx: &Arc, tolerance: f64) -> b
     let r = approx.radii.x.abs();
     if !r.is_finite()
         || r * EPSILON_THREE_QUARTERS > tolerance
+        || approx.sweep_angle.radians.abs() >= PI
         || approx.sweep_angle.radians * elliptical.sweep_angle.radians <= 0.0
     {
         return false;
@@ -388,6 +405,16 @@ fn arc_within_arc_tolerance(elliptical: &Arc, approx: &Arc, tolerance: f64) -> b
 
 impl FlattenWithArcs for Arc {
     fn flatten_into(&self, tolerance: f64, acc: &mut Vec<ArcOrLineSegment>) {
+        if !self.center.x.is_finite()
+            || !self.center.y.is_finite()
+            || !self.radii.x.is_finite()
+            || !self.radii.y.is_finite()
+            || !self.start_angle.radians.is_finite()
+            || !self.sweep_angle.radians.is_finite()
+            || !self.x_rotation.radians.is_finite()
+        {
+            return;
+        }
         let chord = LineSegment {
             from: self.sample(0.0),
             to: self.sample(1.0),
@@ -397,8 +424,8 @@ impl FlattenWithArcs for Arc {
         }
 
         // Below `√ε`, `1 - cos(sweep) ≈ sweep²/2 < ε/2`, so the arc is indistinguishable from its chord.
-        if !self.center.x.is_finite()
-            || !self.center.y.is_finite()
+        if tolerance <= 0.0
+            || !tolerance.is_finite()
             || self.sweep_angle.radians.abs() < SQRT_EPSILON
         {
             acc.push(ArcOrLineSegment::Line(chord));
@@ -417,21 +444,18 @@ impl FlattenWithArcs for Arc {
         // `r * (1 - cos(sweep / 2)) = 2 * r * sin^2(sweep / 4)` (half-angle form avoids
         // catastrophic cancellation for small sweeps).
         let max_radius = self.radii.x.abs().max(self.radii.y.abs());
+        let tolerance = tolerance.max(SQRT_EPSILON * max_radius);
         let sin_quarter = (self.sweep_angle.radians * 0.25).sin();
         let max_chord_error = 2.0 * max_radius * sin_quarter * sin_quarter;
         if max_chord_error < tolerance {
             acc.push(ArcOrLineSegment::Line(chord));
             return;
         }
-        if let Some(svg_arc) = arc_from_endpoints_and_tangents(
-            chord.from,
-            self.sample_tangent(0.0),
-            chord.to,
-            self.sample_tangent(1.0),
-        )
-        .filter(|approx_svg_arc| {
-            arc_within_arc_tolerance(self, &approx_svg_arc.to_arc(), tolerance)
-        }) {
+        if let Some(svg_arc) =
+            arc_from_three_points(chord.from, self.sample(0.5), chord.to).filter(|approx_svg_arc| {
+                arc_within_arc_tolerance(self, &approx_svg_arc.to_arc(), tolerance)
+            })
+        {
             acc.push(ArcOrLineSegment::Arc(svg_arc));
         } else {
             let (left, right) = self.split(0.5);
@@ -456,14 +480,22 @@ mod tests {
 
     const BOUNDS: Box2D = Box2D::new(Point::new(-100.0, -100.0), Point::new(100.0, 100.0));
 
-    /// Approximate one-sided Hausdorff distance. Take evenly spaced samples of `curve`,
-    /// find the closest point on any flattened segment and return the maximum deviation.
+    use super::super::tests::point_to_curve_dist;
+
+    /// Two-sided Hausdorff distance between `curve` and the flattened arc/line `segments`.
     fn approx_max_deviation(curve: &impl ParamCurve, segments: &[ArcOrLineSegment]) -> f64 {
         const MAX_SAMPLES: usize = 200;
-        (0..=MAX_SAMPLES)
+        let ref_pts: Vec<(f64, Point)> = (0..=MAX_SAMPLES)
             .map(|step| {
-                let sample_t = step as f64 / MAX_SAMPLES as f64;
-                let sample_point = curve.sample(sample_t);
+                let t = step as f64 / MAX_SAMPLES as f64;
+                (t, curve.sample(t))
+            })
+            .collect();
+
+        // Forward direction: curve -> emitted segments.
+        let forward = ref_pts
+            .iter()
+            .map(|&(_, sample_point)| {
                 segments
                     .iter()
                     .map(|segment| match segment {
@@ -491,7 +523,33 @@ mod tests {
                     })
                     .fold(f64::INFINITY, f64::min)
             })
-            .fold(0.0_f64, f64::max)
+            .fold(0.0_f64, f64::max);
+
+        // Reverse direction: emitted segments -> curve (catches flipped large_arc/sweep flags
+        // and any stray bulge outside tolerance).
+        let stride = (segments.len() / MAX_SAMPLES).max(1);
+        let mut reverse = 0.0_f64;
+        for (idx, segment) in segments.iter().enumerate() {
+            if idx % stride != 0 {
+                continue;
+            }
+            match segment {
+                ArcOrLineSegment::Arc(svg_arc) => {
+                    let arc = svg_arc.to_arc();
+                    for t in [0.25, 0.5, 0.75] {
+                        reverse = reverse.max(point_to_curve_dist(curve, &ref_pts, arc.sample(t)));
+                    }
+                }
+                ArcOrLineSegment::Line(line) => {
+                    reverse = reverse.max(point_to_curve_dist(
+                        curve,
+                        &ref_pts,
+                        line.from.lerp(line.to, 0.5),
+                    ));
+                }
+            }
+        }
+        forward.max(reverse)
     }
 
     #[hegel::test]

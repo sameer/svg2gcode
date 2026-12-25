@@ -4,7 +4,7 @@ mod arcs;
 
 pub use self::arcs::{ArcOrLineSegment, FlattenWithArcs};
 use crate::geom::{
-    EVAL_ROUNDOFF_EPSILON,
+    EVAL_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{Arc, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc},
     primitives::Point,
     traits::ParamCurve,
@@ -111,8 +111,9 @@ fn flatten_quad_into(q: &QuadraticBezierSegment, tolerance: f64, out: &mut Vec<P
     }
 
     let d2_len = d2_sq.sqrt();
-    // Floor tolerance at the evaluation roundoff of `sample(t)` (~16 flops of `f64`).
-    let tol = tolerance.max(EVAL_ROUNDOFF_EPSILON * d2_len);
+    // Floor tolerance at `√ε` of curve extent so chord step counts `O(√(extent / tol))` remain
+    // bounded (`O(ε^(-1/4))`) even for sub-ULP tolerances.
+    let tol = tolerance.max(SQRT_EPSILON * d2_len);
     let cross = d0.cross(d2);
     // Near-collinear foldback: perpendicular deviation is below roundoff, so avoid dividing
     // by tiny `cross` and emit the exact reversal apex if it lies inside (0, 1).
@@ -143,12 +144,15 @@ fn flatten_quad_into(q: &QuadraticBezierSegment, tolerance: f64, out: &mut Vec<P
         tolerance: tol,
     };
     let inv_steps = 1.0 / (steps as f64);
+    let (x_min, x_max) = if x0 <= x2 { (x0, x2) } else { (x2, x0) };
     let mut prev_x = x0;
     for i in 1..steps {
         let u = a0 + da * (i as f64) * inv_steps;
-        let x = approx_parabola_inv_integral(u);
-        fit.emit_certified_span(prev_x, x, out);
-        prev_x = x;
+        let x = approx_parabola_inv_integral(u).clamp(x_min, x_max);
+        if (x - prev_x) * (x2 - x0) > 0.0 {
+            fit.emit_certified_span(prev_x, x, out);
+            prev_x = x;
+        }
     }
     fit.emit_certified_span(prev_x, x2, out);
     if let Some(last) = out.last_mut() {
@@ -167,9 +171,9 @@ impl Flatten for QuadraticBezierSegment {
 }
 
 impl Flatten for CubicBezierSegment {
-    /// Lowers the cubic to optimal midpoint quadratics within `0.2 * tolerance` (exact bound
+    /// Lowers the cubic to optimal midpoint quadratics within `0.1 * tolerance` (exact bound
     /// `|p3 - 3*p2 + 3*p1 - p0| / (12 * sqrt(3) * k^3)`), then flattens each quadratic
-    /// analytically within the remaining `0.8 * tolerance` budget.
+    /// analytically within the remaining tolerance budget.
     fn flattened(&self, tolerance: f64) -> Vec<Point> {
         if tolerance <= 0.0 || !tolerance.is_finite() {
             return vec![self.to];
@@ -185,7 +189,7 @@ impl Flatten for CubicBezierSegment {
         }
 
         let extent = d0.length().max(d1.length()).max(d2.length());
-        let tol = tolerance.max(EVAL_ROUNDOFF_EPSILON * extent);
+        let tol = tolerance.max(SQRT_EPSILON * extent);
 
         // Exact max deviation of a cubic from its midpoint quadratic is |D| / (12 * sqrt(3)).
         const INV_12_SQRT_3: f64 = 1.0 / (12.0 * 1.732_050_807_568_877_2);
@@ -239,7 +243,7 @@ impl Flatten for Arc {
             return vec![self.to()];
         }
         let max_radius = self.radii.x.abs().max(self.radii.y.abs());
-        let tol = tolerance.max(EVAL_ROUNDOFF_EPSILON * max_radius);
+        let tol = tolerance.max(SQRT_EPSILON * max_radius);
         let steps = if tolerance > 0.0 && 2.0 * max_radius > tol && max_radius.is_finite() {
             // Chord error of a circle of radius R with step angle dθ is
             //   R * (1 - cos(dθ/2)) = 2 * R * sin²(dθ/4) <= tolerance
@@ -290,13 +294,73 @@ mod tests {
 
     const BOUNDS: Box2D = Box2D::new(Point::new(-100.0, -100.0), Point::new(100.0, 100.0));
 
+    /// Exact point-to-curve distance via nearest reference chords + golden-section refinement.
+    pub(super) fn point_to_curve_dist(
+        curve: &impl ParamCurve,
+        ref_pts: &[(f64, Point)],
+        query: Point,
+    ) -> f64 {
+        let mut best_idx = 0usize;
+        let mut best_sq = f64::INFINITY;
+        for (idx, &[(..), (..)]) in ref_pts.array_windows::<2>().enumerate() {
+            if let Some(&[(_, p0), (_, p1)]) = ref_pts.get(idx..idx + 2) {
+                let seg = LineSegment { from: p0, to: p1 };
+                let d_sq = (seg.closest_point(query) - query).square_length();
+                if d_sq < best_sq {
+                    best_sq = d_sq;
+                    best_idx = idx;
+                }
+            }
+        }
+        const INV_PHI: f64 = 0.618_033_988_749_894_9;
+        let mut min_sq = f64::INFINITY;
+        let start = best_idx.saturating_sub(1);
+        let end = (best_idx + 1).min(ref_pts.len().saturating_sub(2));
+        for idx in start..=end {
+            let Some(&[(mut lo, _), (mut hi, _)]) = ref_pts.get(idx..idx + 2) else {
+                continue;
+            };
+            let mut left = hi - INV_PHI * (hi - lo);
+            let mut right = lo + INV_PHI * (hi - lo);
+            let mut f_left = (curve.sample(left) - query).square_length();
+            let mut f_right = (curve.sample(right) - query).square_length();
+            for _ in 0..40 {
+                if f_left < f_right {
+                    hi = right;
+                    right = left;
+                    f_right = f_left;
+                    left = hi - INV_PHI * (hi - lo);
+                    f_left = (curve.sample(left) - query).square_length();
+                } else {
+                    lo = left;
+                    left = right;
+                    f_left = f_right;
+                    right = lo + INV_PHI * (hi - lo);
+                    f_right = (curve.sample(right) - query).square_length();
+                }
+            }
+            let mid_sq = (curve.sample(f64::midpoint(lo, hi)) - query).square_length();
+            min_sq = min_sq.min(f_left).min(f_right).min(mid_sq);
+        }
+        min_sq.sqrt()
+    }
+
+    /// Two-sided Hausdorff distance between `curve` and the flattened polyline `pts`.
     fn max_polyline_deviation(curve: &impl ParamCurve, pts: &[Point]) -> f64 {
-        const SAMPLES: usize = 200;
+        const MIN_SAMPLES: usize = 200;
+        const MAX_REVERSE_CHECKS: usize = 64;
+        let ref_samples = pts.len().clamp(MIN_SAMPLES, 1000);
+        let ref_pts: Vec<(f64, Point)> = (0..=ref_samples)
+            .map(|step| {
+                let t = step as f64 / ref_samples as f64;
+                (t, curve.sample(t))
+            })
+            .collect();
         let from = curve.sample(0.0);
+
+        // Forward direction: curve -> polyline.
         let mut max_dist = 0.0_f64;
-        for step in 0..=SAMPLES {
-            let t = step as f64 / SAMPLES as f64;
-            let p = curve.sample(t);
+        for &(_, p) in &ref_pts {
             let mut prev = from;
             let mut min_dist = f64::INFINITY;
             for &next in pts {
@@ -308,6 +372,19 @@ mod tests {
                 prev = next;
             }
             max_dist = max_dist.max(min_dist);
+        }
+
+        // Reverse direction: polyline -> curve (checks vertices and segment midpoints).
+        let stride = (pts.len() / MAX_REVERSE_CHECKS).max(1);
+        let mut prev = from;
+        for (idx, &next) in pts.iter().enumerate() {
+            if idx % stride == 0 {
+                let mid = prev.lerp(next, 0.5);
+                max_dist = max_dist
+                    .max(point_to_curve_dist(curve, &ref_pts, next))
+                    .max(point_to_curve_dist(curve, &ref_pts, mid));
+            }
+            prev = next;
         }
         max_dist
     }

@@ -236,4 +236,119 @@ mod scale_invariance_tests {
         check_flatten_scaling(&arc.to_arc(), &s_arc.to_arc(), scale, tol);
         check_arc_flatten_scaling(&arc, &s_arc, s_arc.from, s_arc.to, scale, tol);
     }
+
+    #[test]
+    fn adversarial_inputs_terminate_without_panicking() {
+        use std::hint::black_box;
+
+        use super::{
+            curves::{
+                Arc, ArcFlags, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc,
+            },
+            intersect::Intersections,
+            primitives::{Angle, Vector, point, vector},
+        };
+
+        let bad_tols = [0.0, -1.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let valid_cubic = CubicBezierSegment {
+            from: point(0.0, 0.0),
+            ctrl1: point(1.0, 3.0),
+            ctrl2: point(4.0, -2.0),
+            to: point(5.0, 1.0),
+        };
+        let valid_quad = QuadraticBezierSegment {
+            from: point(0.0, 0.0),
+            ctrl: point(2.0, 4.0),
+            to: point(5.0, 0.0),
+        };
+        let valid_svg_arc = SvgArc {
+            from: point(0.0, 0.0),
+            to: point(10.0, 0.0),
+            radii: vector(8.0, 3.0),
+            x_rotation: Angle::radians(0.4),
+            flags: ArcFlags::default(),
+        };
+        let valid_arc = valid_svg_arc.to_arc();
+
+        for tol in bad_tols {
+            let _ = black_box(Flatten::flattened(&valid_quad, tol));
+            let _ = black_box(Flatten::flattened(&valid_cubic, tol));
+            let _ = black_box(Flatten::flattened(&valid_arc, tol));
+            let _ = black_box(Flatten::flattened(&valid_svg_arc, tol));
+            let _ = black_box(FlattenWithArcs::flattened(&valid_cubic, tol));
+            let _ = black_box(FlattenWithArcs::flattened(&valid_arc, tol));
+            let _ = black_box(FlattenWithArcs::flattened(&valid_svg_arc, tol));
+        }
+
+        // Sub-ULP tolerances on huge coordinates must terminate cleanly without exploding.
+        let huge_cubic = valid_cubic.transformed(&Transform::scale(1e12, 1e12));
+        let huge_arc = valid_svg_arc.transformed(&Transform::scale(1e12, 1e12));
+        assert!(Flatten::flattened(&huge_cubic, 1e-6).len() < 50_000);
+        assert!(Flatten::flattened(&huge_arc, 1e-6).len() < 50_000);
+        assert!(FlattenWithArcs::flattened(&huge_cubic, 1e-6).len() < 50_000);
+        assert!(FlattenWithArcs::flattened(&huge_arc, 1e-6).len() < 50_000);
+
+        // Non-finite coordinates across all public operations.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let p_bad = point(bad, 1.0);
+            let line = LineSegment {
+                from: p_bad,
+                to: point(1.0, 2.0),
+            };
+            let quad = QuadraticBezierSegment {
+                from: p_bad,
+                ctrl: point(1.0, 2.0),
+                to: point(3.0, 0.0),
+            };
+            let cubic = CubicBezierSegment {
+                from: p_bad,
+                ctrl1: point(1.0, 2.0),
+                ctrl2: point(2.0, -1.0),
+                to: point(3.0, 0.0),
+            };
+            let svg_arc = SvgArc {
+                from: p_bad,
+                to: point(3.0, 0.0),
+                radii: Vector::splat(bad),
+                x_rotation: Angle::radians(bad),
+                flags: ArcFlags::default(),
+            };
+            let arc = Arc {
+                center: p_bad,
+                radii: vector(bad, 2.0),
+                start_angle: Angle::radians(bad),
+                sweep_angle: Angle::radians(bad),
+                x_rotation: Angle::radians(bad),
+            };
+
+            let _ = black_box(Flatten::flattened(&quad, 0.01));
+            let _ = black_box(Flatten::flattened(&cubic, 0.01));
+            let _ = black_box(Flatten::flattened(&arc, 0.01));
+            let _ = black_box(Flatten::flattened(&svg_arc, 0.01));
+            let _ = black_box(FlattenWithArcs::flattened(&cubic, 0.01));
+            let _ = black_box(FlattenWithArcs::flattened(&arc, 0.01));
+            let _ = black_box(FlattenWithArcs::flattened(&svg_arc, 0.01));
+
+            let _ = black_box(line.bounding_box());
+            let _ = black_box(quad.bounding_box());
+            let _ = black_box(cubic.bounding_box());
+            let _ = black_box(svg_arc.bounding_box());
+            let _ = black_box(line.signed_area());
+            let _ = black_box(quad.signed_area());
+            let _ = black_box(cubic.signed_area());
+            let _ = black_box(svg_arc.signed_area());
+            let _ = black_box(svg_arc.to_arc());
+
+            let _ = black_box(line.intersections(&line));
+            let _ = black_box(quad.intersections(&quad));
+            let _ = black_box(cubic.intersections(&cubic));
+            let _ = black_box(cubic.intersections(&line));
+            let _ = black_box(svg_arc.intersections(&svg_arc));
+            let _ = black_box(svg_arc.intersections(&cubic));
+            let _ = black_box(svg_arc.intersections(&line));
+
+            let tf = Transform::new(bad, 0.0, 0.0, 1.0, 0.0, 0.0);
+            assert!(tf.inverse().is_none());
+        }
+    }
 }
