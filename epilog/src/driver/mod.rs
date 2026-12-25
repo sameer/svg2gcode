@@ -23,6 +23,7 @@ pub struct EpilogDriver<W: Write> {
     current_power: Option<u8>,
     current_speed: Option<u8>,
     current_freq: Option<u16>,
+    current_air_assist: Option<bool>,
     /// Raster scan direction flips after each non-blank line.
     left_to_right: bool,
     /// 3D raster power level, used when writing 3D lines.
@@ -43,6 +44,7 @@ impl<W: Write> EpilogDriver<W> {
             current_power: None,
             current_speed: None,
             current_freq: None,
+            current_air_assist: None,
             left_to_right: true,
             raster_power: 0,
             row_scratch: Vec::new(),
@@ -69,6 +71,8 @@ impl<W: Write> EpilogDriver<W> {
             write!(self.writer, "{}", PclCommand::AutoFocus(true))?;
         }
         write!(self.writer, "{}", PclCommand::Dpi(self.dpi))?;
+        // Epilog Mini firmware hangs on GO if job DPI or PCL raster speed is 0.
+        write!(self.writer, "{}", PclCommand::Speed(100))?;
         Ok(())
     }
 
@@ -81,6 +85,7 @@ impl<W: Write> EpilogDriver<W> {
             self.current_power = None;
             self.current_speed = None;
             self.current_freq = None;
+            self.current_air_assist = None;
         }
         Ok(())
     }
@@ -114,7 +119,10 @@ impl<W: Write> EpilogDriver<W> {
             write!(self.writer, ";{};", HpglCommand::PenUp)?;
             self.is_pen_down = false;
         }
-        write!(self.writer, "{};", HpglCommand::AirAssist(air_assist))?;
+        if self.current_air_assist != air_assist {
+            write!(self.writer, "{};", HpglCommand::AirAssist(air_assist))?;
+            self.current_air_assist = air_assist;
+        }
         if self.current_freq != Some(freq) {
             write!(self.writer, "{};", HpglCommand::Frequency(freq))?;
             self.current_freq = Some(freq);

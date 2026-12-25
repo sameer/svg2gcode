@@ -5,8 +5,8 @@ use svg2star::lower::ConversionConfig;
 
 /// Valid Epilog laser power percentages.
 const POWER_RANGE: std::ops::RangeInclusive<u8> = 0..=100;
-/// Valid Epilog laser speed percentages.
-const SPEED_RANGE: std::ops::RangeInclusive<u8> = 0..=100;
+/// Valid Epilog laser speed percentages (1-100; 0 is rejected by firmware).
+const SPEED_RANGE: std::ops::RangeInclusive<u8> = 1..=100;
 /// Valid Epilog Legend vector pulse frequencies in Hz.
 const FREQ_RANGE: std::ops::RangeInclusive<u16> = 10..=5000;
 /// Discrete resolutions accepted by the Epilog Legend Mini firmware (`*t#R`).
@@ -182,7 +182,7 @@ mod tests {
             .map(|_| RasterConfig {
                 selector_filter: tc.draw(gs::booleans()).then(|| ".r".to_string()),
                 power: tc.draw(gs::integers::<u8>().min_value(0).max_value(100)),
-                speed: tc.draw(gs::integers::<u8>().min_value(0).max_value(100)),
+                speed: tc.draw(gs::integers::<u8>().min_value(1).max_value(100)),
                 air_assist: tc.draw(gs::booleans()).then(|| tc.draw(gs::booleans())),
             })
             .collect();
@@ -191,7 +191,7 @@ mod tests {
             .map(|_| VectorConfig {
                 selector_filter: tc.draw(gs::booleans()).then(|| ".v".to_string()),
                 power: tc.draw(gs::integers::<u8>().min_value(0).max_value(100)),
-                speed: tc.draw(gs::integers::<u8>().min_value(0).max_value(100)),
+                speed: tc.draw(gs::integers::<u8>().min_value(1).max_value(100)),
                 frequency: tc.draw(gs::integers::<u16>().min_value(10).max_value(5000)),
                 air_assist: tc.draw(gs::booleans()).then(|| tc.draw(gs::booleans())),
             })

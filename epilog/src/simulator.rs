@@ -128,6 +128,11 @@ struct ParserState<'a> {
     data: &'a [u8],
     pos: usize,
     mode: Mode,
+    seen_job_start: bool,
+    /// Job-level DPI (`*t#R`), persisted across raster blocks.
+    job_dpi: u32,
+    /// Job-level raster speed (`&z#S`), persisted across raster blocks.
+    job_raster_speed: u8,
     raster: RasterAccum,
     row_x: u32,
     row_y: u32,
@@ -146,6 +151,9 @@ impl<'a> ParserState<'a> {
             data,
             pos: 0,
             mode: Mode::Pcl,
+            seen_job_start: false,
+            job_dpi: 0,
+            job_raster_speed: 0,
             raster: RasterAccum::default(),
             row_x: 0,
             row_y: 0,
@@ -343,10 +351,21 @@ impl<'a> ParserState<'a> {
                             .map_or_else(String::new, |b| String::from_utf8_lossy(b).into_owned());
                         self.pos += len;
                         self.skip_to_eol();
+                        self.seen_job_start = true;
                         events.push(LaserEvent::JobStart { title });
                     } else if self.remaining().starts_with(b"@PJL EOJ") {
                         self.pos += 8;
                         self.skip_to_eol();
+                        if self.seen_job_start {
+                            if self.job_dpi == 0 {
+                                return Err(self.err("job missing non-zero PCL DPI (*t#R)"));
+                            }
+                            if self.job_raster_speed == 0 {
+                                return Err(
+                                    self.err("job missing non-zero PCL raster speed (&z#S)")
+                                );
+                            }
+                        }
                         events.push(LaserEvent::JobEnd);
                     }
                 } else if self.remaining().starts_with(b"1B") {
@@ -447,6 +466,7 @@ impl<'a> ParserState<'a> {
             (b'&', 'z', b'S') => {
                 if (0..=100).contains(&value) {
                     self.raster.speed = value as u8;
+                    self.job_raster_speed = value as u8;
                 }
             }
             (b'&', 'z', b'A') => match value {
@@ -459,6 +479,7 @@ impl<'a> ParserState<'a> {
             (b'*', 't', b'R') => {
                 if matches!(value, 75 | 150 | 200 | 300 | 400 | 600 | 800 | 1200) {
                     self.raster.dpi = value as u32;
+                    self.job_dpi = value as u32;
                 }
             }
             // *r group
