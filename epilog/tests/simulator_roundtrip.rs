@@ -19,7 +19,7 @@ fn driver_vector_roundtrip(tc: TestCase) {
     let dpi = tc.draw(gs::sampled_from(&SUPPORTED_DPIS));
     let autofocus = tc.draw(gs::booleans());
     let power = tc.draw(gs::integers::<u8>().min_value(0).max_value(100));
-    let speed = tc.draw(gs::integers::<u8>().min_value(0).max_value(100));
+    let speed = tc.draw(gs::integers::<u8>().min_value(1).max_value(100));
     let freq = tc.draw(gs::integers::<u16>().min_value(10).max_value(5000));
     let air_assist = draw_tristate(&tc);
     let title_bytes =
@@ -88,7 +88,7 @@ fn driver_raster_roundtrip(tc: TestCase) {
     let dpi = tc.draw(gs::sampled_from(&SUPPORTED_DPIS));
     let is_3d = tc.draw(gs::booleans());
     let power = tc.draw(gs::integers::<u8>().min_value(0).max_value(100));
-    let speed = tc.draw(gs::integers::<u8>().min_value(0).max_value(100));
+    let speed = tc.draw(gs::integers::<u8>().min_value(1).max_value(100));
     let bottom_up = tc.draw(gs::booleans());
     let air_assist = draw_tristate(&tc);
     let x_base = tc.draw(gs::integers::<u32>().min_value(0).max_value(28_800));
@@ -214,7 +214,6 @@ fn hpgl_exit_before_raster() {
     d.end_job().unwrap();
     let data = d.into_inner();
 
-    // The first *r1A belongs to the dummy raster from begin_job.
     // The real raster starts after we exit HP-GL mode.
     let pos_0b = data
         .windows(4)
@@ -572,7 +571,7 @@ fn driver_state_machine(tc: TestCase) {
         match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
             0 => {
                 let power = tc.draw(gs::integers::<u8>().min_value(0).max_value(100));
-                let speed = tc.draw(gs::integers::<u8>().min_value(0).max_value(100));
+                let speed = tc.draw(gs::integers::<u8>().min_value(1).max_value(100));
                 let freq = tc.draw(gs::integers::<u16>().min_value(10).max_value(5000));
                 let air = draw_tristate(&tc);
                 driver.set_vector_settings(power, speed, freq, air).unwrap();
@@ -607,7 +606,7 @@ fn driver_state_machine(tc: TestCase) {
 
                 let is_3d = tc.draw(gs::booleans());
                 let power = tc.draw(gs::integers::<u8>().min_value(0).max_value(100));
-                let speed = tc.draw(gs::integers::<u8>().min_value(0).max_value(100));
+                let speed = tc.draw(gs::integers::<u8>().min_value(1).max_value(100));
                 let bottom_up = tc.draw(gs::booleans());
                 latched_bottom_up |= bottom_up;
                 let air = draw_tristate(&tc);
@@ -972,4 +971,67 @@ fn svg_pipeline_black_box_implications(tc: TestCase) {
             _ => {}
         }
     }
+}
+
+#[test]
+fn simulator_rejects_vector_only_job_without_pcl_raster_speed() {
+    let prn = concat!(
+        "\x1B%-12345X@PJL JOB NAME=hang_test\r\n",
+        "\x1BE@PJL ENTER LANGUAGE=PCL\r\n",
+        "\x1B&y1A\x1B*t150R",
+        "\x1B%1BIN;WA2;XR200;YP18;ZS80;PU77,77;PD1423,77;PU;",
+        "\x1BE\x1B%-12345X@PJL EOJ \r\n\0\0\0\0\0\0\0\0"
+    );
+    let err = Simulator::parse(prn.as_bytes()).expect_err("must reject missing &z#S raster speed");
+    assert!(
+        err.message.contains("raster speed"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn simulator_rejects_zero_pcl_raster_speed() {
+    let prn = concat!(
+        "\x1B%-12345X@PJL JOB NAME=zero_speed\r\n",
+        "\x1BE@PJL ENTER LANGUAGE=PCL\r\n",
+        "\x1B*t150R\x1B&z0S",
+        "\x1B%1BIN;XR200;YP18;ZS80;PU77,77;PD1423,77;PU;",
+        "\x1BE\x1B%-12345X@PJL EOJ \r\n\0\0\0\0\0\0\0\0"
+    );
+    let err = Simulator::parse(prn.as_bytes()).expect_err("must reject 0% raster speed");
+    assert!(
+        err.message.contains("raster speed"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn driver_vector_only_job_sets_nonzero_pcl_raster_speed() {
+    let mut driver = EpilogDriver::new(Vec::new(), 150);
+    driver.begin_job("vec_only", true).unwrap();
+    // Machine default (None) is already active after IN;, so no WA2; is needed.
+    driver.set_vector_settings(18, 80, 200, None).unwrap();
+    driver.move_to(77, 77).unwrap();
+    driver.line_to(1423, 77).unwrap();
+    // Switching to Some(true) emits WA1; once; repeating it does not re-emit WA1;.
+    driver.set_vector_settings(18, 80, 200, Some(true)).unwrap();
+    driver.move_to(0, 0).unwrap();
+    driver.line_to(50, 50).unwrap();
+    driver.set_vector_settings(18, 80, 200, Some(true)).unwrap();
+    driver.move_to(50, 50).unwrap();
+    driver.line_to(100, 100).unwrap();
+    // Switching back to None emits WA2; once.
+    driver.set_vector_settings(18, 80, 200, None).unwrap();
+    driver.move_to(100, 100).unwrap();
+    driver.line_to(150, 150).unwrap();
+    driver.end_job().unwrap();
+
+    let data = driver.into_inner();
+    assert!(
+        data.windows(7).any(|w| w == b"\x1B&z100S"),
+        "expected \\x1B&z100S in PCL preamble"
+    );
+    assert_eq!(data.windows(4).filter(|w| *w == b"WA1;").count(), 1);
+    assert_eq!(data.windows(4).filter(|w| *w == b"WA2;").count(), 1);
+    Simulator::parse(&data).expect("vector-only job from EpilogDriver must pass simulator");
 }
