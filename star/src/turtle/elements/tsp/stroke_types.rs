@@ -1,8 +1,8 @@
-use lyon_geom::Point;
 use rstar::{RTree, primitives::GeomWithData};
 use smallvec::SmallVec;
 
 use super::index::{IndexedVec, StrokeIndex};
+use crate::geom::primitives::Point;
 
 #[derive(Debug, Clone, Copy)]
 pub struct StrokePointData {
@@ -13,7 +13,7 @@ pub struct StrokePointData {
 impl StrokePointData {
     /// Builds an R-tree containing stroke start/end points.
     pub fn new_tree(
-        stroke_points: &IndexedVec<StrokeIndex, (Point<f64>, Point<f64>)>,
+        stroke_points: &IndexedVec<StrokeIndex, (Point, Point)>,
     ) -> RTree<GeomWithData<[f64; 2], Self>> {
         RTree::bulk_load(
             stroke_points
@@ -56,7 +56,7 @@ impl StrokeKNearestNeighbors {
 
     /// Precomputes [`Self::K`] nearest candidate neighbors for each stroke.
     pub fn k_nearest_neighbors(
-        stroke_points: &IndexedVec<StrokeIndex, (Point<f64>, Point<f64>)>,
+        stroke_points: &IndexedVec<StrokeIndex, (Point, Point)>,
         point_tree: &RTree<GeomWithData<[f64; 2], StrokePointData>>,
     ) -> IndexedVec<StrokeIndex, Self> {
         stroke_points.map_enumerated(|stroke_index, &(start, end)| Self {
@@ -67,7 +67,7 @@ impl StrokeKNearestNeighbors {
 
     /// Excludes `excluded_index` and duplicate endpoints so a stroke's neighbors are unique and do not include itself.
     fn k_nearest_excluding(
-        query_point: Point<f64>,
+        query_point: Point,
         excluded_index: StrokeIndex,
         point_tree: &RTree<GeomWithData<[f64; 2], StrokePointData>>,
     ) -> SmallVec<[StrokeIndex; Self::K]> {

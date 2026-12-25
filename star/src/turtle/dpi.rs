@@ -1,6 +1,5 @@
 use std::fmt::Debug;
 
-use lyon_geom::Transform;
 use uom::si::{
     f64::Length,
     length::{inch, millimeter},
@@ -10,6 +9,7 @@ use super::{
     Turtle,
     elements::{Shape, Stroke},
 };
+use crate::geom::primitives::Transform;
 
 /// Wrapper turtle that converts from user units to millimeters at a given DPI
 #[derive(Debug)]
@@ -31,17 +31,17 @@ impl<T: Turtle> DpiConvertingTurtle<T> {
         Length::new::<inch>(value / self.dpi).get::<millimeter>()
     }
 
-    fn transform(&self) -> Transform<f64> {
+    fn transform(&self) -> Transform {
         let factor = self.to_mm(1.0);
         Transform::scale(factor, factor)
     }
 
     #[cfg(feature = "image")]
-    fn box_to_mm(&self, b: lyon_geom::Box2D<f64>) -> lyon_geom::Box2D<f64> {
+    fn box_to_mm(&self, b: crate::geom::primitives::Box2D) -> crate::geom::primitives::Box2D {
         let factor = self.to_mm(1.0);
-        lyon_geom::Box2D::new(
-            lyon_geom::point(b.min.x * factor, b.min.y * factor),
-            lyon_geom::point(b.max.x * factor, b.max.y * factor),
+        crate::geom::primitives::Box2D::new(
+            crate::geom::primitives::point(b.min.x * factor, b.min.y * factor),
+            crate::geom::primitives::point(b.max.x * factor, b.max.y * factor),
         )
     }
 

@@ -3,6 +3,8 @@
 #[cfg(test)]
 use {hegel as _, serde_json as _};
 
+pub mod geom;
+
 /// Lowers an SVG to an intermediate representation that's easier to work when generating machine code.
 pub mod lower;
 

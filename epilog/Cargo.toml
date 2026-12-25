@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 svg2star = { path = "../star", version = "0.5.0", features = ["image", "serde"] }
-lyon_geom.workspace = true
 roxmltree.workspace = true
 log.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }

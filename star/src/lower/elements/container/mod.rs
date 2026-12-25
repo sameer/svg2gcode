@@ -2,14 +2,13 @@
 
 use std::str::FromStr;
 
-use euclid::default::Transform2D;
 use log::warn;
-use lyon_geom::{Box2D, Point, vector};
 use roxmltree::Node;
 use smallvec::SmallVec;
 use svgtypes::{AspectRatio, ViewBox};
 
 use crate::{
+    geom::primitives::{Box2D, Point, Transform, vector},
     lower::{
         ConversionVisitor,
         style::{CssRules, calculate_presentation_attr},
@@ -112,7 +111,7 @@ impl<'a, 'input> ContainerElement<'a, 'input> {
     pub fn enter<T: Turtle>(
         &self,
         visitor: &mut ConversionVisitor<'a, 'input, T>,
-        flattened_transform: &mut Transform2D<f64>,
+        flattened_transform: &mut Transform,
     ) {
         match self.kind {
             Kind::Svg => enter_svg(self.node, visitor, flattened_transform),
@@ -139,7 +138,7 @@ impl<'a, 'input> ContainerElement<'a, 'input> {
 fn enter_svg<'a, 'input, T: Turtle>(
     node: Node<'a, 'input>,
     visitor: &mut ConversionVisitor<'a, 'input, T>,
-    flattened_transform: &mut Transform2D<f64>,
+    flattened_transform: &mut Transform,
 ) {
     let view_box = parse_view_box(node);
     let preserve_aspect_ratio = node
@@ -197,7 +196,7 @@ fn enter_svg<'a, 'input, T: Turtle>(
     if visitor.coordinate_system == CoordinateSystem::YUp && node.parent_element().is_none() {
         // Part 2 of converting from SVG (Y-down) to output (Y-up) coordinates:
         // shift the origin from the top-left to the bottom-left of the viewport.
-        *flattened_transform = flattened_transform.then(&Transform2D::translation(
+        *flattened_transform = flattened_transform.then(&Transform::translation(
             0.,
             -(viewport_size[1] + viewport_pos[1].unwrap_or(0.)),
         ));
@@ -223,7 +222,7 @@ fn enter_use(
     node: Node,
     viewport: &ViewportState,
     use_state: &mut UseState,
-    flattened_transform: &mut Transform2D<f64>,
+    flattened_transform: &mut Transform,
 ) {
     if node.has_attribute("viewBox") {
         warn!("View box is not supported on a {}", node.tag_name().name());
@@ -231,7 +230,7 @@ fn enter_use(
     // Per SVG spec, <use> x/y translate is appended to the element's transform
     // https://www.w3.org/TR/SVG2/struct.html#UseLayout
     let [x, y] = ["x", "y"].map(|a| viewport.length_attr_to_user_units(node, a).unwrap_or(0.));
-    *flattened_transform = flattened_transform.then(&Transform2D::translation(x, y));
+    *flattened_transform = flattened_transform.then(&Transform::translation(x, y));
     use_state.push(
         node.id(),
         ["width", "height"].map(|a| viewport.length_attr_to_user_units(node, a)),
@@ -241,7 +240,7 @@ fn enter_use(
 fn enter_symbol<'a, 'input, T: Turtle>(
     node: Node<'a, 'input>,
     visitor: &mut ConversionVisitor<'a, 'input, T>,
-    flattened_transform: &mut Transform2D<f64>,
+    flattened_transform: &mut Transform,
 ) {
     let view_box = parse_view_box(node);
     let preserve_aspect_ratio = node
@@ -277,7 +276,7 @@ fn push_viewport_bounds_and_clip<'a, 'input, T: Turtle>(
     node: Node<'a, 'input>,
     view_box_opt: Option<ViewBox>,
     viewport_size_opt: [f64; 2],
-    flattened_transform: &Transform2D<f64>,
+    flattened_transform: &Transform,
 ) {
     let local_box = if let Some(vb) = view_box_opt {
         Box2D::new(Point::new(vb.x, vb.y), Point::new(vb.x + vb.w, vb.y + vb.h))

@@ -1,8 +1,11 @@
 use std::cmp::Ordering;
 
-use svg2star::turtle::{
-    Turtle,
-    elements::{DrawCommand, RasterImage, Shape, Stroke},
+use svg2star::{
+    geom::flatten::Flatten,
+    turtle::{
+        Turtle,
+        elements::{DrawCommand, RasterImage, Shape, Stroke},
+    },
 };
 
 use crate::{Dot, DotBox, mm_to_dots};
@@ -76,16 +79,21 @@ impl Turtle for VectorSnippetTurtle {
                     self.stroke_cmds.push(FlattenedVectorCommand::LineTo(x, y));
                 }
                 DrawCommand::Arc(svg_arc) => {
-                    self.stroke_cmds
-                        .extend(svg_arc.to_arc().flattened(self.tolerance).map(|to| {
-                            let x = mm_to_dots(to.x, dpi) as i32;
-                            let y = mm_to_dots(to.y, dpi) as i32;
-                            FlattenedVectorCommand::LineTo(x, y)
-                        }));
+                    self.stroke_cmds.extend(
+                        svg_arc
+                            .to_arc()
+                            .flattened(self.tolerance)
+                            .into_iter()
+                            .map(|to| {
+                                let x = mm_to_dots(to.x, dpi) as i32;
+                                let y = mm_to_dots(to.y, dpi) as i32;
+                                FlattenedVectorCommand::LineTo(x, y)
+                            }),
+                    );
                 }
                 DrawCommand::CubicBezier(cbs) => {
                     self.stroke_cmds
-                        .extend(cbs.flattened(self.tolerance).map(|to| {
+                        .extend(cbs.flattened(self.tolerance).into_iter().map(|to| {
                             let x = mm_to_dots(to.x, dpi) as i32;
                             let y = mm_to_dots(to.y, dpi) as i32;
                             FlattenedVectorCommand::LineTo(x, y)
@@ -93,7 +101,7 @@ impl Turtle for VectorSnippetTurtle {
                 }
                 DrawCommand::QuadraticBezier(qbs) => {
                     self.stroke_cmds
-                        .extend(qbs.flattened(self.tolerance).map(|to| {
+                        .extend(qbs.flattened(self.tolerance).into_iter().map(|to| {
                             let x = mm_to_dots(to.x, dpi) as i32;
                             let y = mm_to_dots(to.y, dpi) as i32;
                             FlattenedVectorCommand::LineTo(x, y)
@@ -138,18 +146,21 @@ impl Turtle for VectorSnippetTurtle {
                                 svg_arc
                                     .to_arc()
                                     .flattened(tolerance)
+                                    .into_iter()
                                     .map(|pt| (self.mm_to_dots(pt.x), self.mm_to_dots(pt.y))),
                             );
                         }
                         DrawCommand::CubicBezier(cbs) => {
                             points.extend(
                                 cbs.flattened(tolerance)
+                                    .into_iter()
                                     .map(|pt| (self.mm_to_dots(pt.x), self.mm_to_dots(pt.y))),
                             );
                         }
                         DrawCommand::QuadraticBezier(qbs) => {
                             points.extend(
                                 qbs.flattened(tolerance)
+                                    .into_iter()
                                     .map(|pt| (self.mm_to_dots(pt.x), self.mm_to_dots(pt.y))),
                             );
                         }

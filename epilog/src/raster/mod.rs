@@ -6,11 +6,13 @@ mod resizer;
 use std::collections::BTreeMap;
 
 pub use group::{RasterElement, RasterGroup, group_raster_elements};
-use lyon_geom::Box2D;
 use resizer::RowResizer;
-use svg2star::turtle::{
-    Turtle,
-    elements::{RasterImage, Shape, Stroke},
+use svg2star::{
+    geom::primitives::Box2D,
+    turtle::{
+        Turtle,
+        elements::{RasterImage, Shape, Stroke},
+    },
 };
 
 use crate::{EpilogConfig, EpilogDriver, RasterConfig, mm_to_dots};
@@ -211,7 +213,7 @@ fn draw_3d_group<W: std::io::Write>(
         })
         .collect::<Vec<_>>();
 
-    let mut combined_dims: Option<Box2D<f64>> = None;
+    let mut combined_dims: Option<Box2D> = None;
     for img in &group.images {
         combined_dims = match combined_dims {
             Some(dims) => Some(dims.union(&img.dimensions)),

@@ -329,19 +329,21 @@ fn issue_105_optimize_path_order_does_not_shrink_output() {
 
 mod hegel_tests {
     use hegel::{TestCase, generators as gs};
-    use lyon_geom::{
-        ArcFlags, CubicBezierSegment, LineSegment, Point, QuadraticBezierSegment, SvgArc, point,
-        vector,
-    };
     use rust_decimal::Decimal;
-    use svg2star::turtle::{
-        Turtle,
-        elements::{DrawCommand, Stroke},
+    use svg2star::{
+        geom::{
+            curves::{ArcFlags, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc},
+            primitives::{Angle, Point, point, vector},
+        },
+        turtle::{
+            Turtle,
+            elements::{DrawCommand, Stroke},
+        },
     };
 
     use super::*;
 
-    fn draw_point(tc: &TestCase, near: Option<Point<f64>>, tol: f64) -> Point<f64> {
+    fn draw_point(tc: &TestCase, near: Option<Point>, tol: f64) -> Point {
         if let Some(p) = near
             && tc.draw(gs::booleans())
         {
@@ -356,7 +358,7 @@ mod hegel_tests {
         point(x, y)
     }
 
-    fn draw_stroke(tc: &TestCase, near: Option<Point<f64>>, tol: f64) -> (Stroke, Point<f64>) {
+    fn draw_stroke(tc: &TestCase, near: Option<Point>, tol: f64) -> (Stroke, Point) {
         let start = draw_point(tc, near, tol);
         let mut cur = start;
         let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
@@ -386,7 +388,7 @@ mod hegel_tests {
                             f64::from(tc.draw(gs::integers::<u16>().min_value(1).max_value(200)))
                                 * 0.05,
                         ),
-                        x_rotation: lyon_geom::Angle::zero(),
+                        x_rotation: Angle::zero(),
                         flags: ArcFlags {
                             large_arc: tc.draw(gs::booleans()),
                             sweep: tc.draw(gs::booleans()),

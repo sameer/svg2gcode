@@ -12,10 +12,10 @@ use std::{
 use clap as _;
 use env_logger as _;
 use log as _;
-use lyon_geom::{Box2D, Point};
 use roxmltree::Document;
 use serde_json as _;
 use svg2star::{
+    geom::primitives::{Box2D, Point},
     lower::{ConversionConfig, ConversionOptions, svg_to_turtle},
     turtle::{CoordinateSystem, elements::RasterImage},
 };

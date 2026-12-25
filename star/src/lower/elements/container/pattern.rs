@@ -1,12 +1,11 @@
 use std::str::FromStr;
 
-use euclid::default::Transform2D;
 use log::warn;
-use lyon_geom::Box2D;
 use roxmltree::Node;
 use svgtypes::{AspectRatio, PathSegment};
 
 use crate::{
+    geom::primitives::{Box2D, Transform},
     lower::{
         ConversionVisitor, TemplatedExpansion,
         transform::{get_viewport_transform, parse_transform_list},
@@ -110,10 +109,10 @@ impl<'a, 'input> PatternElement<'a, 'input> {
             return;
         }
 
-        let pattern_origin_transform = Transform2D::translation(x.unwrap_or(0.), y.unwrap_or(0.));
+        let pattern_origin_transform = Transform::translation(x.unwrap_or(0.), y.unwrap_or(0.));
 
-        let pattern_transform = pattern_attr("patternTransform")
-            .map_or_else(Transform2D::identity, parse_transform_list);
+        let pattern_transform =
+            pattern_attr("patternTransform").map_or_else(Transform::identity, parse_transform_list);
 
         let view_box =
             parse_view_box(pattern_node).or_else(|| href_pattern_node.and_then(parse_view_box));
@@ -135,11 +134,11 @@ impl<'a, 'input> PatternElement<'a, 'input> {
                         return;
                     };
                     (
-                        Transform2D::scale(local_bbox.width(), local_bbox.height()),
+                        Transform::scale(local_bbox.width(), local_bbox.height()),
                         [1., 1.],
                     )
                 }
-                (None, Some("userSpaceOnUse") | None) => (Transform2D::identity(), [width, height]),
+                (None, Some("userSpaceOnUse") | None) => (Transform::identity(), [width, height]),
                 (None, Some(other)) => {
                     warn!("Invalid patternContentUnits attribute value: {other}");
                     return;
@@ -184,7 +183,7 @@ impl<'a, 'input> PatternElement<'a, 'input> {
                 // TODO: use a fast container checks to verify that some point in the pattern bbox is even
                 // in the container. This is probably wasteful for a shape with holes.
                 let offset_transform =
-                    Transform2D::translation(f64::from(col) * width, f64::from(row) * height);
+                    Transform::translation(f64::from(col) * width, f64::from(row) * height);
                 let combined = content_transform
                     .then(&pattern_origin_transform)
                     .then(&offset_transform)
