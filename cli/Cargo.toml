@@ -1,6 +1,6 @@
 [package]
 name = "svg2gcode-cli"
-version = "0.0.19"
+version = "0.0.20"
 description = "Command line interface for svg2gcode"
 authors.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-svg2gcode = { path = "../g_code", version = "0.4.0", features = ["serde"] }
+svg2gcode = { path = "../g_code", version = "0.5.0", features = ["serde"] }
 env_logger = "0.11"
 log.workspace = true
 g-code.workspace = true

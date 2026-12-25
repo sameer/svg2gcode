@@ -50,7 +50,7 @@ pub trait Turtle: Debug {
     fn stroke(&mut self, stroke: Stroke);
 
     #[cfg(feature = "image")]
-    fn image(&mut self, image: self::elements::RasterImage);
+    fn image(&mut self, _image: self::elements::RasterImage) {}
     fn fill(&mut self, shape: Shape);
 }
 
