@@ -42,28 +42,36 @@ fn point_to_arc_dist(p: Point, arc: &Arc) -> f64 {
 fn arc_from_three_points(from: Point, mid: Point, to: Point) -> Option<SvgArc> {
     let u = mid - from;
     let v = to - from;
-    let cross = u.cross(v);
     let u_len = u.length();
     let v_len = v.length();
-    if cross.abs() <= POLY_ROUNDOFF_EPSILON * u_len * v_len {
+    let scale = u_len.max(v_len);
+    if scale == 0.0 || !scale.is_finite() {
+        return None;
+    }
+    // Normalize by `scale` so `u_sq`, `v_sq`, `cross`, and `dot` never overflow or underflow.
+    let inv_scale = 1.0 / scale;
+    let un = u * inv_scale;
+    let vn = v * inv_scale;
+    let cross = un.cross(vn);
+    if cross.abs() <= POLY_ROUNDOFF_EPSILON * (u_len * inv_scale) * (v_len * inv_scale) {
         return None;
     }
 
     let d = 2.0 * cross;
-    let u_sq = u.square_length();
-    let v_sq = v.square_length();
-    let center_offset = vector(
-        diff_of_products(u_sq, v.y, v_sq, u.y) / d,
-        diff_of_products(v_sq, u.x, u_sq, v.x) / d,
+    let u_sq = un.square_length();
+    let v_sq = vn.square_length();
+    let center_offset_n = vector(
+        diff_of_products(u_sq, vn.y, v_sq, un.y) / d,
+        diff_of_products(v_sq, un.x, u_sq, vn.x) / d,
     );
-    let radius = center_offset.length();
+    let radius = center_offset_n.length() * scale;
     if radius == 0.0 || !radius.is_finite() {
         return None;
     }
 
     // By the inscribed angle theorem, `mid` lies on the major arc iff `(from - mid)·(to - mid) > 0`.
     let flags = ArcFlags {
-        large_arc: (from - mid).dot(to - mid) > 0.0,
+        large_arc: (-un).dot(vn - un) > 0.0,
         sweep: cross > 0.0,
     };
 
@@ -174,10 +182,29 @@ fn cubic_within_arc_tolerance(cbs: &CubicBezierSegment, svg_arc: &SvgArc, tolera
         return false;
     }
 
-    let q0 = cbs.from - arc.center;
-    let q1 = cbs.ctrl1 - arc.center;
-    let q2 = cbs.ctrl2 - arc.center;
-    let q3 = cbs.to - arc.center;
+    let r = arc.radii.x.abs();
+    // Reject near-straight arcs where `r * ε^(3/4)` exceeds `tolerance` (leaving `ε^(1/4)`
+    // headroom above `r² * ε` roundoff in `q·q`, so they split and emit as line segments instead).
+    if r == 0.0 || !r.is_finite() || r * EPSILON_THREE_QUARTERS > tolerance {
+        return false;
+    }
+    // Normalize vectors by `r` so `q_i · q_j` and `q_0 × q_i` are O(1) and never overflow/underflow.
+    let inv_r = 1.0 / r;
+    let q0 = (cbs.from - arc.center) * inv_r;
+    let q1 = (cbs.ctrl1 - arc.center) * inv_r;
+    let q2 = (cbs.ctrl2 - arc.center) * inv_r;
+    let q3 = (cbs.to - arc.center) * inv_r;
+    if !q0.x.is_finite()
+        || !q0.y.is_finite()
+        || !q1.x.is_finite()
+        || !q1.y.is_finite()
+        || !q2.x.is_finite()
+        || !q2.y.is_finite()
+        || !q3.x.is_finite()
+        || !q3.y.is_finite()
+    {
+        return false;
+    }
 
     let sign = if sweep >= 0.0 { 1.0 } else { -1.0 };
     let in_sector = |q: Vector| sign * q0.cross(q) >= 0.0 && sign * q.cross(q3) >= 0.0;
@@ -185,14 +212,9 @@ fn cubic_within_arc_tolerance(cbs: &CubicBezierSegment, svg_arc: &SvgArc, tolera
         return false;
     }
 
-    let r = arc.radii.x.abs();
-    // Reject near-straight arcs where `r * ε^(3/4)` exceeds `tolerance` (leaving `ε^(1/4)`
-    // headroom above `r² * ε` roundoff in `q·q`, so they split and emit as line segments instead).
-    if r * EPSILON_THREE_QUARTERS > tolerance {
-        return false;
-    }
-    let r_min = (r - tolerance).max(0.0);
-    let r_max = r + tolerance;
+    let rel_tol = tolerance * inv_r;
+    let r_min = (1.0 - rel_tol).max(0.0);
+    let r_max = 1.0 + rel_tol;
     let min_sq = r_min * r_min;
     let max_sq = r_max * r_max;
 
