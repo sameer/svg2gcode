@@ -418,14 +418,19 @@ fn arc_within_arc_tolerance(elliptical: &Arc, approx: &Arc, tolerance: f64) -> b
         return false;
     }
 
+    let exceeds_tol = |p: Point| {
+        let dist = point_to_arc_dist(p, approx);
+        !dist.is_finite() || dist >= tolerance
+    };
+
     // Check midpoint first (catches complementary-arc orientation flips in O(1)).
-    if point_to_arc_dist(elliptical.sample(0.5), approx) >= tolerance {
+    if exceeds_tol(elliptical.sample(0.5)) {
         return false;
     }
 
     for target in [approx.center, approx.from(), approx.to()] {
         for t in distance_extrema_ts(elliptical, target) {
-            if point_to_arc_dist(elliptical.sample(t), approx) >= tolerance {
+            if exceeds_tol(elliptical.sample(t)) {
                 return false;
             }
         }
@@ -453,9 +458,7 @@ fn arc_within_arc_tolerance(elliptical: &Arc, approx: &Arc, tolerance: f64) -> b
         let c_sin = v_m.cross(ray);
         for s in solve_quadratic(c0 - c_cos, 2.0 * c_sin, c0 + c_cos) {
             let t = 0.5 + (2.0 * s.atan()) / sweep;
-            if (0.0..=1.0).contains(&t)
-                && point_to_arc_dist(elliptical.sample(t), approx) >= tolerance
-            {
+            if (0.0..=1.0).contains(&t) && exceeds_tol(elliptical.sample(t)) {
                 return false;
             }
         }
