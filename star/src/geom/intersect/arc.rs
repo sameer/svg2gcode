@@ -8,7 +8,7 @@ use super::{Intersections, PARAM_EPSILON, ROUNDOFF_EPSILON};
 use crate::geom::{
     curves::{
         Arc, CubicBezierSegment, LineSegment, SvgArc,
-        roots::{solve_poly_on_unit_interval, solve_quartic},
+        roots::{bernstein_mul, solve_bernstein_on_unit_interval, solve_quartic},
     },
     primitives::{Angle, Point, Transform, vector},
     traits::{ParamCurve, Transformable},
@@ -231,33 +231,34 @@ impl Intersections<CubicBezierSegment> for SvgArc {
         let to_canonical = CanonicalArcTransform::new_arc_to_unit(&arc);
         let b = cbs.transformed(&to_canonical.to_canonical);
 
-        // Express canonical Bézier b(u) = p0 + p1*u + p2*u^2 + p3*u^3 and solve |b(u)|^2 - 1 = 0.
-        let p0 = b.from.to_vector();
-        let p1 = (b.ctrl1 - b.from) * 3.0;
-        let p2 = (b.from - b.ctrl1) * 3.0 + (b.ctrl2 - b.ctrl1) * 3.0;
-        let p3 = (b.to - b.from) + (b.ctrl1 - b.ctrl2) * 3.0;
-        let coeffs = [
-            p0.dot(p0) - 1.0,
-            2.0 * p0.dot(p1),
-            p1.dot(p1) + 2.0 * p0.dot(p2),
-            2.0 * (p0.dot(p3) + p1.dot(p2)),
-            p2.dot(p2) + 2.0 * p1.dot(p3),
-            2.0 * p2.dot(p3),
-            p3.dot(p3),
-        ];
+        // Express |b(u)|^2 - 1 = b_x(u)^2 + b_y(u)^2 - 1 directly in degree-6 Bernstein basis
+        // to avoid power-basis cancellation on large-extent or high-aspect-ratio Béziers.
+        let bx = [b.from.x, b.ctrl1.x, b.ctrl2.x, b.to.x];
+        let by = [b.from.y, b.ctrl1.y, b.ctrl2.y, b.to.y];
+        let bx2 = bernstein_mul(&bx, &bx);
+        let by2 = bernstein_mul(&by, &by);
+        let coeffs: SmallVec<[f64; 7]> = bx2
+            .iter()
+            .zip(&by2)
+            .map(|(&x2, &y2)| x2 + y2 - 1.0)
+            .collect();
 
         let mut results: SmallVec<[(f64, f64); 3]> = SmallVec::new();
-        for u_seed in solve_poly_on_unit_interval(&coeffs) {
+        for u_seed in solve_bernstein_on_unit_interval(&coeffs) {
             let u = to_canonical.refine_bezier_intersection(cbs, u_seed);
-            let pt = cbs.sample(u);
-            if let Some(t_arc) = to_canonical.world_point_to_arc_t(pt)
-                && (pt - arc.sample(t_arc)).square_length() <= PARAM_EPSILON * PARAM_EPSILON
-                && !results.iter().any(|&(existing_t, existing_u)| {
-                    (existing_t - t_arc).abs() < PARAM_EPSILON
-                        && (existing_u - u).abs() < PARAM_EPSILON
-                })
-            {
-                results.push((t_arc, u));
+            let canon_pt = b.sample(u);
+            if let Some(t_arc) = to_canonical.canonical_point_to_arc_t(canon_pt) {
+                let (sin_a, cos_a) =
+                    (arc.start_angle.radians + t_arc * arc.sweep_angle.radians).sin_cos();
+                let canon_arc_pt = Point::new(cos_a, sin_a);
+                if (canon_pt - canon_arc_pt).square_length() <= PARAM_EPSILON * PARAM_EPSILON
+                    && !results.iter().any(|&(existing_t, existing_u)| {
+                        (existing_t - t_arc).abs() < PARAM_EPSILON
+                            && (existing_u - u).abs() < PARAM_EPSILON
+                    })
+                {
+                    results.push((t_arc, u));
+                }
             }
         }
 
@@ -318,7 +319,8 @@ fn intersect_circles(circle1: &Arc, circle2: &Arc) -> SmallVec<[(f64, f64); 3]> 
     let baseline = center2 - center1;
     // |C1C2|^2
     let center_dist_sq = baseline.square_length();
-    if center_dist_sq <= ROUNDOFF_EPSILON {
+    let r_scale = r1.max(r2);
+    if center_dist_sq <= ROUNDOFF_EPSILON * r_scale * r_scale {
         // Circles are concentric or identical
         return smallvec![];
     }
@@ -327,11 +329,14 @@ fn intersect_circles(circle1: &Arc, circle2: &Arc) -> SmallVec<[(f64, f64); 3]> 
     let r2_sq = r2.powi(2);
     let center_dist = center_dist_sq.sqrt();
 
+    // Use `4.5e4 * ε ≈ 1e-11` for tangency margin (matching `solve_quartic`), since
+    // near-semicircle `SvgArc::to_arc()` center reconstruction has O(sqrt(eps)) drift.
+    let tangent_margin = 4.5e4 * f64::EPSILON * (r1 + r2);
     if
     // |C1C2| = r1 + r2 when externally tangent
     // |C1C2| < r1 + r2 maybe secant
     // |C1C2| > r1 + r2 when externally disjoint
-    center_dist - r1 - r2 > ROUNDOFF_EPSILON * (r1 + r2)
+    center_dist - r1 - r2 > tangent_margin
         // if r1 >= r2
         //  |C1C2| = r1 - r2 when internally tangent
         //  |C1C2| < r1 - r2 when internally disjoint
@@ -340,15 +345,15 @@ fn intersect_circles(circle1: &Arc, circle2: &Arc) -> SmallVec<[(f64, f64); 3]> 
         //  |C1C2| = r2 - r1 ""
         //  |C1C2| < r2 - r1 ""
         //  |C1C2| > r2 - r1 ""
-        || center_dist - (r1 - r2).abs() < -ROUNDOFF_EPSILON * (r1 + r2)
+        || center_dist - (r1 - r2).abs() < -tangent_margin
     {
         return smallvec![];
     }
 
     // d
     let chord_midpoint_dist_from_c1 = (center_dist_sq + r1_sq - r2_sq) / (2.0 * center_dist);
-    // f^2
-    let half_chord_sq = r1_sq - chord_midpoint_dist_from_c1.powi(2);
+    // f^2 = r1^2 - d^2 = (r1 - d)(r1 + d) (factored to avoid cancellation near tangency)
+    let half_chord_sq = (r1 - chord_midpoint_dist_from_c1) * (r1 + chord_midpoint_dist_from_c1);
     // f
     let half_chord_len = half_chord_sq.max(0.0).sqrt();
     // C1C2 / |C1C2|
@@ -395,8 +400,7 @@ fn intersect_circles(circle1: &Arc, circle2: &Arc) -> SmallVec<[(f64, f64); 3]> 
 fn refine_arc_arc(arc1: &Arc, arc2: &Arc, mut t: f64, mut u: f64) -> Option<(f64, f64)> {
     // Helpful math:
     // The overall goal is to find (t, u) such that F1(t) = F2(u), where F is the arc sampling function.
-    // We are given an approximation done with cubic bezier curves to be refined, because
-    // F1(t) does not equal F2(u).
+    // We are given a seed from the exact Weierstrass quartic to polish to machine precision.
     //
     // Geometrically, F' is the tangent function of the arc.
     // Drawing lines from F1(t) and F2(u) with tangent slope respectively, they have an intersection X,
@@ -425,7 +429,7 @@ fn refine_arc_arc(arc1: &Arc, arc2: &Arc, mut t: f64, mut u: f64) -> Option<(f64
         .max(arc1.center.y.abs())
         .max(arc2.center.x.abs())
         .max(arc2.center.y.abs());
-    let linear_tolerance = (coord_scale * ROUNDOFF_EPSILON).max(NEWTON_EPSILON);
+    let linear_tolerance = coord_scale * 4.5e3 * f64::EPSILON;
     let tolerance_sq = linear_tolerance.powi(2);
 
     for _ in 0..NEWTON_MAX_ITERATIONS {
@@ -440,34 +444,18 @@ fn refine_arc_arc(arc1: &Arc, arc2: &Arc, mut t: f64, mut u: f64) -> Option<(f64
         let f2_prime = arc2.derivative(u);
         let cross = f1_prime.cross(f2_prime);
 
-        if cross.abs() < NEWTON_EPSILON {
+        let deriv_scale_sq = f1_prime.square_length().max(f2_prime.square_length());
+        if cross.abs() < NEWTON_EPSILON * deriv_scale_sq {
             break; // Tangent or parallel contact
         }
 
         let dt = error.cross(f2_prime) / cross;
         let du = error.cross(f1_prime) / cross;
 
-        // Backtracking line search so high-curvature ellipses don't overshoot.
-        let err_sq = error.square_length();
-        let mut alpha = 1.0;
-        let mut improved = false;
-        for _ in 0..6 {
-            let next_t = (t + alpha * dt).clamp(0.0, 1.0);
-            let next_u = (u + alpha * du).clamp(0.0, 1.0);
-            let next_err_sq = (arc2.sample(next_u) - arc1.sample(next_t)).square_length();
-            if next_err_sq < err_sq {
-                t = next_t;
-                u = next_u;
-                improved = true;
-                break;
-            }
-            alpha *= 0.5;
-        }
-        if !improved {
-            break;
-        }
+        t = (t + dt).clamp(0.0, 1.0);
+        u = (u + du).clamp(0.0, 1.0);
 
-        if (alpha * dt).abs() < NEWTON_EPSILON && (alpha * du).abs() < NEWTON_EPSILON {
+        if dt.abs() < NEWTON_EPSILON && du.abs() < NEWTON_EPSILON {
             break;
         }
     }
@@ -535,10 +523,22 @@ impl Intersections<SvgArc> for SvgArc {
                 candidate_t2.push(t2.clamp(0.0, 1.0));
             }
         }
-        // Check the s = ±∞ point (alpha = ±π) for full-turn arcs.
-        if sweep2.abs() >= TAU - 1e-6 {
-            candidate_t2.push(0.0);
-            candidate_t2.push(1.0);
+        // Check the s = ±∞ Weierstrass pole (alpha = ±π) for full-turn arcs only when
+        // q4 drops below `solve_quartic`'s leading-coefficient threshold (`64 * ε`, so
+        // `solve_quartic` returns ≤ 3 roots). The pole is a single point on the ellipse, so
+        // seed only the closer of the two seam endpoints (0.0 or 1.0).
+        let q_max = q4
+            .abs()
+            .max(q3.abs())
+            .max(q2.abs())
+            .max(q1.abs())
+            .max(q0.abs());
+        if sweep2.abs() >= TAU - 1e-6 && q4.abs() <= 64.0 * f64::EPSILON * q_max {
+            let p0 = to_canonical1.to_canonical.transform_point(arc2.sample(0.0));
+            let p1 = to_canonical1.to_canonical.transform_point(arc2.sample(1.0));
+            let err0 = (p0.to_vector().square_length() - 1.0).abs();
+            let err1 = (p1.to_vector().square_length() - 1.0).abs();
+            candidate_t2.push(if err0 <= err1 { 0.0 } else { 1.0 });
         }
 
         let mut results: SmallVec<[(f64, f64); 3]> = SmallVec::new();
@@ -618,6 +618,17 @@ mod tests {
         };
         assert_eq!(flat_arc.intersections(&crossing).len(), 1);
         assert!(flat_arc.intersections(&outside).is_empty());
+
+        // Zero-sweep / degenerate arc has no intersections
+        let zero_sweep = SvgArc {
+            from: point(5.0, 0.0),
+            to: point(5.0, 0.0),
+            radii: vector(5.0, 3.0),
+            x_rotation: Angle::zero(),
+            flags: ArcFlags::default(),
+        };
+        assert!(unit_top_arc.intersections(&zero_sweep).is_empty());
+        assert!(zero_sweep.intersections(&unit_top_arc).is_empty());
     }
 
     #[test]
@@ -644,5 +655,117 @@ mod tests {
                 "false positive at ({t}, {u}): dist={dist}"
             );
         }
+    }
+
+    #[hegel::test]
+    fn tangent_circle_and_ellipse_arcs_are_sound_and_found(tc: hegel::TestCase) {
+        use core::f64::consts::{PI, TAU};
+
+        use hegel::generators as gs;
+
+        use crate::geom::{
+            primitives::{Box2D, Point},
+            test_generators::{affine_transform, coord, point_in},
+            traits::Transformable,
+        };
+
+        const BOUNDS: Box2D = Box2D::new(Point::new(-20.0, -20.0), Point::new(20.0, 20.0));
+
+        let center1 = tc.draw(point_in(BOUNDS));
+        let r1 = tc.draw(coord(1.5, 15.0));
+        let phi = tc.draw(coord(0.0, TAU));
+        let (sin_p, cos_p) = phi.sin_cos();
+        let dir = vector(cos_p, sin_p);
+        let tangent_pt = center1 + dir * r1;
+
+        let external = tc.draw(gs::booleans());
+        let (center2, r2, contact_angle2) = if external {
+            tc.event("tangent/circle_external");
+            let r2 = tc.draw(coord(1.5, 15.0));
+            (center1 + dir * (r1 + r2), r2, phi + PI)
+        } else {
+            tc.event("tangent/circle_internal");
+            let r2 = r1 * tc.draw(coord(0.2, 0.75));
+            (center1 + dir * (r1 - r2), r2, phi)
+        };
+
+        let mk_arc = |center: Point, r: f64, contact_angle: f64| -> SvgArc {
+            // Keep sweep away from the antipodal semicircle singularity (±π) so `SvgArc::to_arc()`
+            // preserves the exact tangent center to machine precision, while covering both small
+            // and large arcs.
+            let (before, after) = if tc.draw(gs::booleans()) {
+                (tc.draw(coord(0.3, 1.3)), tc.draw(coord(0.3, 1.3)))
+            } else {
+                (tc.draw(coord(1.8, 2.7)), tc.draw(coord(1.8, 2.7)))
+            };
+            let cw = tc.draw(gs::booleans());
+            let (start, sweep) = if cw {
+                (contact_angle - before, before + after)
+            } else {
+                (contact_angle + after, -(before + after))
+            };
+            Arc {
+                center,
+                radii: vector(r, r),
+                start_angle: Angle::radians(start),
+                sweep_angle: Angle::radians(sweep),
+                x_rotation: Angle::zero(),
+            }
+            .to_svg_arc()
+        };
+
+        let c1 = mk_arc(center1, r1, phi);
+        let c2 = mk_arc(center2, r2, contact_angle2);
+
+        // 1. Circle × Circle exact tangency (external & internal).
+        let circle_isects = c1.intersections(&c2);
+        let c1_arc = c1.to_arc();
+        let c2_arc = c2.to_arc();
+        for &(t, u) in &circle_isects {
+            let err = (c1_arc.sample(t) - c2_arc.sample(u)).length();
+            assert!(
+                err <= 1e-5 * (r1 + r2),
+                "unsound circle-circle tangency ({t}, {u}): err={err}"
+            );
+        }
+        assert!(
+            circle_isects
+                .iter()
+                .any(|&(t, _)| (c1_arc.sample(t) - tangent_pt).length() <= 1e-4 * (r1 + r2)),
+            "missed circle-circle tangency at {tangent_pt:?} (external={external}): got {circle_isects:?}"
+        );
+
+        // 2. Affine image of tangent circles -> tangent ellipses with arbitrary aspect ratio & rotation.
+        let aff = tc.draw(affine_transform(3.0, 30.0));
+        let e1 = c1.transformed(&aff);
+        let e2 = c2.transformed(&aff);
+        let e_tangent = aff.transform_point(tangent_pt);
+        let e1_arc = e1.to_arc();
+        let e2_arc = e2.to_arc();
+        let scale = e1_arc
+            .radii
+            .x
+            .abs()
+            .max(e1_arc.radii.y.abs())
+            .max(e2_arc.radii.x.abs())
+            .max(e2_arc.radii.y.abs())
+            .max(1.0);
+
+        tc.event("tangent/ellipse_affine");
+        let ellipse_isects = e1.intersections(&e2);
+        for &(t, u) in &ellipse_isects {
+            let err = (e1_arc.sample(t) - e2_arc.sample(u)).length();
+            assert!(
+                err <= 1e-4 * scale,
+                "unsound ellipse-ellipse tangency ({t}, {u}): err={err}"
+            );
+        }
+        // Double-root tangency has O(sqrt(eps)) conditioning in f64; verify contact is found.
+        assert!(
+            ellipse_isects
+                .iter()
+                .any(|&(t, _)| (e1_arc.sample(t) - e_tangent).length() <= 1e-2 * scale),
+            "missed ellipse-ellipse tangency at {e_tangent:?}: got {ellipse_isects:?}"
+        );
     }
 }

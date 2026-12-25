@@ -188,12 +188,16 @@ impl BoundingBox for CubicBezierSegment {
         let mut min_y = self.from.y.min(self.to.y);
         let mut max_y = self.from.y.max(self.to.y);
 
-        // Derivative in one coordinate (divided by 3):
-        //   (−p0 + 3p1 − 3p2 + p3)·t² + 2(p0 − 2p1 + p2)·t + (p1 − p0) = 0
-        let ax = -self.from.x + 3.0 * self.ctrl1.x - 3.0 * self.ctrl2.x + self.to.x;
-        let bx = 2.0 * (self.from.x - 2.0 * self.ctrl1.x + self.ctrl2.x);
-        let cx = self.ctrl1.x - self.from.x;
-        for t in solve_quadratic(ax, bx, cx) {
+        // Derivative in one coordinate (divided by 3), written in adjacent differences
+        // so large common translation offsets cancel before multiplying:
+        //   d0 = p1 - p0, d1 = p2 - p1, d2 = p3 - p2
+        //   ((d2 - d1) - (d1 - d0))·t² + 2(d1 - d0)·t + d0 = 0
+        let d0x = self.ctrl1.x - self.from.x;
+        let d1x = self.ctrl2.x - self.ctrl1.x;
+        let d2x = self.to.x - self.ctrl2.x;
+        let ax = (d2x - d1x) - (d1x - d0x);
+        let bx = 2.0 * (d1x - d0x);
+        for t in solve_quadratic(ax, bx, d0x) {
             if t > 0.0 && t < 1.0 {
                 let x = self.x(t);
                 min_x = min_x.min(x);
@@ -201,10 +205,12 @@ impl BoundingBox for CubicBezierSegment {
             }
         }
 
-        let ay = -self.from.y + 3.0 * self.ctrl1.y - 3.0 * self.ctrl2.y + self.to.y;
-        let by = 2.0 * (self.from.y - 2.0 * self.ctrl1.y + self.ctrl2.y);
-        let cy = self.ctrl1.y - self.from.y;
-        for t in solve_quadratic(ay, by, cy) {
+        let d0y = self.ctrl1.y - self.from.y;
+        let d1y = self.ctrl2.y - self.ctrl1.y;
+        let d2y = self.to.y - self.ctrl2.y;
+        let ay = (d2y - d1y) - (d1y - d0y);
+        let by = 2.0 * (d1y - d0y);
+        for t in solve_quadratic(ay, by, d0y) {
             if t > 0.0 && t < 1.0 {
                 let y = self.y(t);
                 min_y = min_y.min(y);

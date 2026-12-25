@@ -68,17 +68,18 @@ impl Intersections<LineSegment> for LineSegment {
         }
 
         // Degenerate
-        if self.square_length() <= f64::EPSILON || rhs.square_length() <= f64::EPSILON {
+        if self.square_length() == 0.0 || rhs.square_length() == 0.0 {
             return smallvec![];
         }
 
         // Parallel
         let line1 = self.to_line();
         let line2 = rhs.to_line();
-        if !(line1.distance_to_point(rhs.from) <= PARAM_EPSILON
-            && line1.distance_to_point(rhs.to) <= PARAM_EPSILON
-            && line2.distance_to_point(self.from) <= PARAM_EPSILON
-            && line2.distance_to_point(self.to) <= PARAM_EPSILON)
+        let dist_tol = PARAM_EPSILON * self.square_length().max(rhs.square_length()).sqrt();
+        if !(line1.distance_to_point(rhs.from) <= dist_tol
+            && line1.distance_to_point(rhs.to) <= dist_tol
+            && line2.distance_to_point(self.from) <= dist_tol
+            && line2.distance_to_point(self.to) <= dist_tol)
         {
             return smallvec![];
         }
@@ -113,10 +114,13 @@ impl Intersections<LineSegment> for LineSegment {
 fn filter_line_segment_roots(
     curve: &impl ParamCurve,
     line_seg: &LineSegment,
+    world_extent: f64,
     roots: impl IntoIterator<Item = f64>,
 ) -> SmallVec<[(f64, f64); 3]> {
     let line_vec = line_seg.to_vector();
     let line_len_sq = line_vec.square_length();
+    let residual_tol = PARAM_EPSILON * world_extent;
+    let residual_tol_sq = residual_tol * residual_tol;
     clean_intersections(
         roots
             .into_iter()
@@ -125,7 +129,7 @@ fn filter_line_segment_roots(
                 let u = (curve.sample(t) - line_seg.from).dot(line_vec) / line_len_sq;
                 if (-PARAM_EPSILON..=1.0 + PARAM_EPSILON).contains(&u)
                     && (curve.sample(t) - line_seg.sample(u.clamp(0.0, 1.0))).square_length()
-                        <= PARAM_EPSILON * PARAM_EPSILON
+                        <= residual_tol_sq
                 {
                     Some((t, u))
                 } else {
@@ -137,10 +141,20 @@ fn filter_line_segment_roots(
 
 impl Intersections<LineSegment> for CubicBezierSegment {
     fn intersections(&self, line_seg: &LineSegment) -> SmallVec<[(f64, f64); 3]> {
-        if !self
-            .fast_bounding_box()
-            .intersects_with_margin(&line_seg.bounding_box(), ROUNDOFF_EPSILON)
-        {
+        let b1 = self.fast_bounding_box();
+        let b2 = line_seg.bounding_box();
+        let coord_scale = b1
+            .min
+            .x
+            .abs()
+            .max(b1.max.x.abs())
+            .max(b1.min.y.abs())
+            .max(b1.max.y.abs())
+            .max(b2.min.x.abs())
+            .max(b2.max.x.abs())
+            .max(b2.min.y.abs())
+            .max(b2.max.y.abs());
+        if !b1.intersects_with_margin(&b2, ROUNDOFF_EPSILON * coord_scale) {
             return smallvec![];
         }
         let line_vec = line_seg.to_vector();
@@ -156,16 +170,28 @@ impl Intersections<LineSegment> for CubicBezierSegment {
         let b = 3.0 * (d0 - 2.0 * d1 + d2);
         let c = 3.0 * (d1 - d0);
 
-        filter_line_segment_roots(self, line_seg, solve_cubic(a, b, c, d0))
+        let union = b1.union(&b2);
+        let extent = union.width().max(union.height());
+        filter_line_segment_roots(self, line_seg, extent, solve_cubic(a, b, c, d0))
     }
 }
 
 impl Intersections<LineSegment> for QuadraticBezierSegment {
     fn intersections(&self, line_seg: &LineSegment) -> SmallVec<[(f64, f64); 3]> {
-        if !self
-            .bounding_box()
-            .intersects_with_margin(&line_seg.bounding_box(), ROUNDOFF_EPSILON)
-        {
+        let b1 = self.bounding_box();
+        let b2 = line_seg.bounding_box();
+        let coord_scale = b1
+            .min
+            .x
+            .abs()
+            .max(b1.max.x.abs())
+            .max(b1.min.y.abs())
+            .max(b1.max.y.abs())
+            .max(b2.min.x.abs())
+            .max(b2.max.x.abs())
+            .max(b2.min.y.abs())
+            .max(b2.max.y.abs());
+        if !b1.intersects_with_margin(&b2, ROUNDOFF_EPSILON * coord_scale) {
             return smallvec![];
         }
         let line_vec = line_seg.to_vector();
@@ -180,7 +206,9 @@ impl Intersections<LineSegment> for QuadraticBezierSegment {
         let a = d0 - 2.0 * d1 + d2;
         let b = 2.0 * (d1 - d0);
 
-        filter_line_segment_roots(self, line_seg, solve_quadratic(a, b, d0))
+        let union = b1.union(&b2);
+        let extent = union.width().max(union.height());
+        filter_line_segment_roots(self, line_seg, extent, solve_quadratic(a, b, d0))
     }
 }
 
@@ -322,6 +350,27 @@ mod tests {
         assert!((u - 0.5).abs() < 1e-10, "u={u}");
     }
 
+    #[test]
+    fn degenerate_zero_length_line_has_no_intersections() {
+        let zero_line = LineSegment {
+            from: point(1.0, 1.0),
+            to: point(1.0, 1.0),
+        };
+        let line = LineSegment {
+            from: point(0.0, 0.0),
+            to: point(2.0, 2.0),
+        };
+        let quad = QuadraticBezierSegment {
+            from: point(0.0, 0.0),
+            ctrl: point(1.0, 2.0),
+            to: point(2.0, 0.0),
+        };
+        let cubic = quad.to_cubic();
+        assert!(!line.intersects(&zero_line));
+        assert!(!quad.intersects(&zero_line));
+        assert!(!cubic.intersects(&zero_line));
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum TestCurve {
         Line(LineSegment),
@@ -372,6 +421,60 @@ mod tests {
                 Self::Quad(c) => c.derivative(t),
                 Self::Cubic(c) => c.derivative(t),
                 Self::Arc(c) => c.to_arc().derivative(t),
+            }
+        }
+
+        fn bounding_box(&self) -> crate::geom::primitives::Box2D {
+            match self {
+                Self::Line(c) => c.bounding_box(),
+                Self::Quad(c) => c.bounding_box(),
+                Self::Cubic(c) => c.bounding_box(),
+                Self::Arc(c) => c.bounding_box(),
+            }
+        }
+
+        fn reversed(&self) -> Self {
+            match self {
+                Self::Line(c) => Self::Line(c.reversed()),
+                Self::Quad(c) => Self::Quad(c.reversed()),
+                Self::Cubic(c) => Self::Cubic(c.reversed()),
+                Self::Arc(c) => Self::Arc(c.reversed()),
+            }
+        }
+
+        fn split(&self, s: f64) -> (Self, Self) {
+            match self {
+                Self::Line(c) => {
+                    let (a, b) = c.split(s);
+                    (Self::Line(a), Self::Line(b))
+                }
+                Self::Quad(c) => {
+                    let (a, b) = c.split(s);
+                    (Self::Quad(a), Self::Quad(b))
+                }
+                Self::Cubic(c) => {
+                    let (a, b) = c.split(s);
+                    (Self::Cubic(a), Self::Cubic(b))
+                }
+                Self::Arc(c) => {
+                    let (a, b) = c.to_arc().split(s);
+                    (Self::Arc(a.to_svg_arc()), Self::Arc(b.to_svg_arc()))
+                }
+            }
+        }
+
+        const fn bezout_bound(&self, other: &Self) -> usize {
+            let (a, b) = if self.kind_rank() <= other.kind_rank() {
+                (self.kind_rank(), other.kind_rank())
+            } else {
+                (other.kind_rank(), self.kind_rank())
+            };
+            match (a, b) {
+                (0, 0 | 1 | 3) => 2,
+                (0, 2) => 3,
+                (1, 1 | 3) | (3, 3) => 4,
+                (1, 2) | (2, 3) => 6,
+                _ => 9,
             }
         }
 
@@ -444,7 +547,7 @@ mod tests {
 
         use crate::geom::{
             primitives::{Angle, Box2D, Transform, vector},
-            test_generators::coord,
+            test_generators::{affine_transform, coord},
         };
 
         const BOUNDS: Box2D = Box2D::new(Point::new(-30.0, -30.0), Point::new(30.0, 30.0));
@@ -464,8 +567,32 @@ mod tests {
         let tx = tc.draw(coord(-offset_bound, offset_bound));
         let ty = tc.draw(coord(-offset_bound, offset_bound));
         let rigid = Transform::rotation(angle).then_translate(vector(tx, ty));
+        let aff = tc.draw(affine_transform(3.0, 50.0));
+        let split_s = tc.draw(coord(0.1, 0.9));
 
         let orig = c1.intersections(&c2);
+        if let (TestCurve::Line(l1), TestCurve::Line(l2)) = (c1, c2) {
+            assert_eq!(l1.intersects(&l2), !orig.is_empty());
+        }
+        // 1. Bézout degree bound implication.
+        assert!(
+            orig.len() <= c1.bezout_bound(&c2),
+            "intersections {} exceeded Bézout bound {} for {c1:?} × {c2:?}: {orig:?}",
+            orig.len(),
+            c1.bezout_bound(&c2)
+        );
+        // 2. Disjoint bounding boxes imply empty intersections.
+        if !c1
+            .bounding_box()
+            .intersects_with_margin(&c2.bounding_box(), 1e-5)
+        {
+            tc.event("isects/disjoint_bbox");
+            assert!(
+                orig.is_empty(),
+                "disjoint bboxes produced intersections {orig:?} for {c1:?} × {c2:?}"
+            );
+        }
+
         match orig.len() {
             0 => tc.event("isects/0"),
             1 => tc.event("isects/1"),
@@ -477,8 +604,17 @@ mod tests {
         let tc1 = c1.transformed(&rigid);
         let tc2 = c2.transformed(&rigid);
         let moved = tc1.intersections(&tc2);
+        let swapped = c2.intersections(&c1);
+        let rev_c1 = c1.reversed().intersections(&c2);
+        let (c1_left, c1_right) = c1.split(split_s);
+        let left_isects = c1_left.intersections(&c2);
+        let right_isects = c1_right.intersections(&c2);
+        let ac1 = c1.transformed(&aff);
+        let ac2 = c2.transformed(&aff);
+        let aff_isects = ac1.intersections(&ac2);
 
-        // Every well-conditioned interior transverse crossing must be preserved in both directions.
+        // Every well-conditioned interior transverse crossing must be preserved across
+        // rigid transforms, symmetry, reversal, split locality, and general affine transforms.
         let is_transverse_interior = |a: &TestCurve, b: &TestCurve, t: f64, u: f64| -> bool {
             if !(1e-3..=1.0 - 1e-3).contains(&t) || !(1e-3..=1.0 - 1e-3).contains(&u) {
                 return false;
@@ -498,6 +634,45 @@ mod tests {
                         .iter()
                         .any(|&(mt, mu)| (mt - t).abs() <= 1e-4 && (mu - u).abs() <= 1e-4),
                     "rigid transform dropped transverse crossing ({t}, {u}): orig={orig:?}, moved={moved:?}"
+                );
+                assert!(
+                    swapped
+                        .iter()
+                        .any(|&(su, st)| (st - t).abs() <= 1e-4 && (su - u).abs() <= 1e-4),
+                    "symmetry dropped transverse crossing ({t}, {u}): orig={orig:?}, swapped={swapped:?}"
+                );
+                assert!(
+                    rev_c1
+                        .iter()
+                        .any(|&(rt, ru)| (rt - (1.0 - t)).abs() <= 1e-4 && (ru - u).abs() <= 1e-4),
+                    "reversal dropped transverse crossing ({t}, {u}): orig={orig:?}, rev={rev_c1:?}"
+                );
+                if t < split_s - 2e-3 {
+                    let expected_t = t / split_s;
+                    assert!(
+                        left_isects.iter().any(|&(lt, lu)| {
+                            (lt - expected_t).abs() <= 1e-3 && (lu - u).abs() <= 1e-3
+                        }),
+                        "split(left, s={split_s}) dropped crossing ({t}, {u}): left={left_isects:?}"
+                    );
+                } else if t > split_s + 2e-3 {
+                    let expected_t = (t - split_s) / (1.0 - split_s);
+                    assert!(
+                        right_isects.iter().any(|&(rt, ru)| {
+                            (rt - expected_t).abs() <= 1e-3 && (ru - u).abs() <= 1e-3
+                        }),
+                        "split(right, s={split_s}) dropped crossing ({t}, {u}): right={right_isects:?}"
+                    );
+                }
+                // General affine transform may reparameterize SvgArc, so match by mapped world point.
+                let expected_pt = aff.transform_point(c1.sample(t));
+                let pt_scale = expected_pt.x.abs().max(expected_pt.y.abs()).max(1.0);
+                assert!(
+                    aff_isects.iter().any(|&(at, au)| {
+                        (ac1.sample(at) - expected_pt).length() <= 1e-3 * pt_scale
+                            && (ac2.sample(au) - expected_pt).length() <= 1e-3 * pt_scale
+                    }),
+                    "affine transform dropped crossing ({t}, {u}) -> {expected_pt:?}: aff={aff_isects:?}"
                 );
             }
         }
@@ -624,6 +799,15 @@ mod tests {
         let c2_rotated = c2.transformed(&place_c2);
         let residual = crossing_pt - c2_rotated.sample(u0);
         let c2_planted = c2_rotated.transformed(&Transform::translation(residual.x, residual.y));
+        // If `c2_planted` is a >1000:1 skinny SvgArc whose endpoint-parameterized roundtrip still
+        // drifted slightly from `crossing_pt`, translate `c1` onto `c2_planted(u0)` instead.
+        let drift = c2_planted.sample(u0) - crossing_pt;
+        let (c1, crossing_pt) = if drift.length() > 1e-7 {
+            let shifted = c1.transformed(&Transform::translation(drift.x, drift.y));
+            (shifted, c2_planted.sample(u0))
+        } else {
+            (c1, crossing_pt)
+        };
 
         let isects = c1.intersections(&c2_planted);
         tc.event_value("planted/total_intersections", isects.len() as f64);
@@ -637,5 +821,98 @@ mod tests {
             c2_planted.sample(u0),
             (c2_planted.sample(u0) - crossing_pt).length()
         );
+    }
+
+    #[hegel::test]
+    fn intersections_are_scale_invariant(tc: hegel::TestCase) {
+        use crate::geom::{
+            primitives::{Box2D, Transform},
+            test_generators::coord,
+        };
+
+        const BOUNDS: Box2D = Box2D::new(Point::new(-30.0, -30.0), Point::new(30.0, 30.0));
+
+        let exp = tc.draw(coord(-6.0, 6.0));
+        let scale = 10.0_f64.powf(exp);
+        if exp < -2.0 {
+            tc.event("scale/micro");
+        } else if exp > 2.0 {
+            tc.event("scale/macro");
+        } else {
+            tc.event("scale/unit");
+        }
+        let scale_tf = Transform::scale(scale, scale);
+
+        let c1 = TestCurve::draw(&tc, BOUNDS);
+        let c2 = TestCurve::draw(&tc, BOUNDS);
+        tc.event(c1.pair_label(&c2));
+
+        let sc1 = c1.transformed(&scale_tf);
+        let sc2 = c2.transformed(&scale_tf);
+
+        let orig = c1.intersections(&c2);
+        let scaled = sc1.intersections(&sc2);
+
+        assert!(
+            scaled.len() <= c1.bezout_bound(&c2),
+            "scaled (s={scale:e}) intersections {} exceeded Bézout bound {} for {c1:?} × {c2:?}: {scaled:?}",
+            scaled.len(),
+            c1.bezout_bound(&c2)
+        );
+
+        let bbox = c1.bounding_box().union(&c2.bounding_box());
+        let world_scale = bbox
+            .min
+            .x
+            .abs()
+            .max(bbox.min.y.abs())
+            .max(bbox.max.x.abs())
+            .max(bbox.max.y.abs())
+            .max(1.0);
+
+        for &(t, u) in &scaled {
+            assert!(
+                (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u),
+                "scaled (s={scale:e}) intersection out of [0, 1]: ({t}, {u})"
+            );
+            let dist = (sc1.sample(t) - sc2.sample(u)).length();
+            assert!(
+                dist <= 1e-3 * scale * world_scale,
+                "scaled (s={scale:e}) intersection ({t}, {u}) residual {dist:e} > {:e} for {c1:?} × {c2:?}",
+                1e-3 * scale * world_scale
+            );
+        }
+
+        let is_transverse_interior = |a: &TestCurve, b: &TestCurve, t: f64, u: f64| -> bool {
+            if !(1e-3..=1.0 - 1e-3).contains(&t) || !(1e-3..=1.0 - 1e-3).contains(&u) {
+                return false;
+            }
+            let d1 = a.derivative(t);
+            let d2 = b.derivative(u);
+            let l1 = d1.length();
+            let l2 = d2.length();
+            l1 >= 0.05 && l2 >= 0.05 && d1.cross(d2).abs() > 0.05 * l1 * l2
+        };
+
+        for &(t, u) in &orig {
+            if is_transverse_interior(&c1, &c2, t, u) {
+                tc.event("scale_isects/transverse_checked");
+                assert!(
+                    scaled
+                        .iter()
+                        .any(|&(st, su)| (st - t).abs() <= 1e-4 && (su - u).abs() <= 1e-4),
+                    "scaling by {scale:e} dropped transverse crossing ({t}, {u}) for {c1:?} × {c2:?}: orig={orig:?}, scaled={scaled:?}"
+                );
+            }
+        }
+        for &(t, u) in &scaled {
+            if is_transverse_interior(&c1, &c2, t, u) {
+                assert!(
+                    orig.iter()
+                        .any(|&(ot, ou)| (ot - t).abs() <= 1e-4 && (ou - u).abs() <= 1e-4),
+                    "scaling by {scale:e} introduced spurious transverse crossing ({t}, {u}) for {c1:?} × {c2:?}: orig={orig:?}, scaled={scaled:?}"
+                );
+            }
+        }
     }
 }

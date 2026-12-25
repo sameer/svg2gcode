@@ -102,8 +102,8 @@ impl BoundingBox for QuadraticBezierSegment {
         let mut min_y = self.from.y.min(self.to.y);
         let mut max_y = self.from.y.max(self.to.y);
 
-        // Derivative in x: 2 * ((ctrl - from) + t * (from - 2*ctrl + to)) = 0
-        let denom_x = self.from.x - 2.0 * self.ctrl.x + self.to.x;
+        // Derivative in x: 2 * ((ctrl - from) + t * ((from - ctrl) + (to - ctrl))) = 0
+        let denom_x = (self.from.x - self.ctrl.x) + (self.to.x - self.ctrl.x);
         if denom_x != 0.0 {
             let t = (self.from.x - self.ctrl.x) / denom_x;
             if t > 0.0 && t < 1.0 {
@@ -113,7 +113,7 @@ impl BoundingBox for QuadraticBezierSegment {
             }
         }
 
-        let denom_y = self.from.y - 2.0 * self.ctrl.y + self.to.y;
+        let denom_y = (self.from.y - self.ctrl.y) + (self.to.y - self.ctrl.y);
         if denom_y != 0.0 {
             let t = (self.from.y - self.ctrl.y) / denom_y;
             if t > 0.0 && t < 1.0 {

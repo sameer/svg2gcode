@@ -437,8 +437,18 @@ mod tests {
             assert!((vector(c, s) * v.length() - v).length() <= 1e-11 * v.length());
         }
 
-        // Angle degrees <-> radians roundtrip
+        // Angle degrees <-> radians roundtrip & constants
         let deg = tc.draw(coord(-720.0, 720.0));
         assert!((Angle::degrees(deg).to_degrees() - deg).abs() <= 1e-11);
+        assert!((Angle::frac_pi_2().to_degrees() - 90.0).abs() <= 1e-12);
+
+        // Point/Vector array conversions and AddAssign/SubAssign laws
+        assert_eq!(p0.to_array(), [p0.x, p0.y]);
+        assert_eq!(super::Vector::from([vx, vy]), v);
+        let mut acc = super::Vector::zero();
+        acc += v;
+        assert_eq!(acc, v);
+        acc -= v;
+        assert_eq!(acc, super::Vector::zero());
     }
 }

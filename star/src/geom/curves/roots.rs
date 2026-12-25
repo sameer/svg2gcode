@@ -3,12 +3,12 @@
 //! Three solver families are provided, chosen by domain and degree:
 //! - **Degree 2 on `ℝ`** ([`solve_quadratic`]): Citardauq's cancellation-free quadratic formula
 //!   using Kahan 2-FMA [`diff_of_products`].
-//! - **Degrees 3–4 on `ℝ` and ≤ 6 on `[0, 1]`** ([`solve_cubic`], [`solve_quartic`],
-//!   [`solve_poly_on_unit_interval`]): recursive Rolle's-theorem partitioning at derivative
-//!   extrema followed by safeguarded Newton-bisection (`rtsafe`).
+//! - **Degrees 3–4 on `ℝ`** ([`solve_cubic`], [`solve_quartic`]): recursive Rolle's-theorem
+//!   partitioning at derivative extrema followed by safeguarded Newton-bisection (`rtsafe`).
 //! - **Degrees ≤ 9 on `[0, 1]` in Bernstein basis** ([`solve_bernstein_on_unit_interval`]):
 //!   Farouki–Rajan Bernstein arithmetic + iterative de Casteljau subdivision + Descartes'
-//!   variation-diminishing rule, avoiding power-basis ill-conditioning on Bézout resultants.
+//!   variation-diminishing rule, avoiding power-basis ill-conditioning on Bézout resultants and
+//!   arc–Bézier polynomials.
 
 use smallvec::SmallVec;
 
@@ -37,9 +37,19 @@ const BRACKET_REL_TOL: f64 = 4.0 * f64::EPSILON;
 pub(crate) fn solve_quadratic(a: f64, b: f64, c: f64) -> SmallVec<[f64; 2]> {
     let mut roots = SmallVec::new();
     let max_coeff = a.abs().max(b.abs()).max(c.abs());
-    if max_coeff == 0.0 {
+    if max_coeff == 0.0 || !max_coeff.is_finite() {
         return roots;
     }
+
+    // Scale extreme coefficients by an exact power of 2 (bit-exact in IEEE 754) so
+    // `b^2 - 4*a*c` cannot overflow or underflow without introducing mantissa rounding.
+    let (a, b, c, max_coeff) = if (1e-100..=1e100).contains(&max_coeff) {
+        (a, b, c, max_coeff)
+    } else {
+        let exp = (((max_coeff.to_bits() >> 52) & 0x7ff) as i32 - 1023).clamp(-1022, 1022);
+        let inv = f64::from_bits(((1023 - exp) as u64) << 52);
+        (a * inv, b * inv, c * inv, max_coeff * inv)
+    };
 
     if a.abs() <= DEGENERATE_COEFF_TOL * max_coeff {
         if b.abs() > DEGENERATE_COEFF_TOL * max_coeff {
@@ -345,121 +355,6 @@ pub(crate) fn solve_quartic(
     roots
 }
 
-/// Evaluates `coeffs[0] + coeffs[1]*t + ... + coeffs[n]*t^n` via Horner's method.
-fn eval_poly(coeffs: &[f64], t: f64) -> f64 {
-    coeffs.iter().rev().fold(0.0, |acc, &c| acc * t + c)
-}
-
-/// Evaluates the derivative of `coeffs` at `t` via Horner's method.
-fn eval_poly_deriv(coeffs: &[f64], t: f64) -> f64 {
-    coeffs
-        .iter()
-        .enumerate()
-        .skip(1)
-        .rev()
-        .fold(0.0, |acc, (k, &c)| acc * t + (k as f64) * c)
-}
-
-/// Solves `coeffs[0] + coeffs[1]*t + ... + coeffs[n]*t^n = 0` for all real roots in `[0, 1]`
-/// using recursive Rolle's-theorem monotonic partitioning and bracketed Newton-bisection.
-pub(crate) fn solve_poly_on_unit_interval(coeffs: &[f64]) -> SmallVec<[f64; 6]> {
-    let max_coeff = coeffs.iter().map(|c| c.abs()).fold(0.0_f64, f64::max);
-    if max_coeff == 0.0 {
-        return SmallVec::new();
-    }
-
-    // Normalize and trim leading near-zero terms.
-    let mut norm: SmallVec<[f64; 7]> = coeffs.iter().map(|&c| c / max_coeff).collect();
-    while norm.len() > 1
-        && norm
-            .last()
-            .is_some_and(|&c| c.abs() <= DEGENERATE_COEFF_TOL)
-    {
-        norm.pop();
-    }
-
-    let mut roots = SmallVec::<[f64; 6]>::new();
-    let mut push_root = |r: f64| {
-        if r.is_finite()
-            && (-1e-12..=1.0 + 1e-12).contains(&r)
-            && !roots
-                .iter()
-                .any(|&existing| (existing - r.clamp(0.0, 1.0)).abs() <= 1e-10)
-        {
-            roots.push(r.clamp(0.0, 1.0));
-        }
-    };
-
-    match norm.as_slice() {
-        [] | [_] => return roots,
-        &[c0, c1] => {
-            push_root(-c0 / c1);
-            return roots;
-        }
-        &[c0, c1, c2] => {
-            for r in solve_quadratic(c2, c1, c0) {
-                push_root(r);
-            }
-            return roots;
-        }
-        &[c0, c1, c2, c3] => {
-            for r in solve_cubic(c3, c2, c1, c0) {
-                push_root(r);
-            }
-            return roots;
-        }
-        _ => {}
-    }
-
-    let dcoeffs: SmallVec<[f64; 6]> = norm
-        .iter()
-        .enumerate()
-        .skip(1)
-        .map(|(k, &c)| (k as f64) * c)
-        .collect();
-    let mut extrema = solve_poly_on_unit_interval(&dcoeffs);
-    extrema.sort_by(f64::total_cmp);
-
-    let mut stops = SmallVec::<[f64; 8]>::new();
-    stops.push(0.0);
-    for e in extrema {
-        if e > 0.0 && e < 1.0 {
-            stops.push(e);
-        }
-    }
-    stops.push(1.0);
-
-    let eval = |t: f64| eval_poly(&norm, t);
-    let deriv = |t: f64| eval_poly_deriv(&norm, t);
-
-    let vals: SmallVec<[f64; 8]> = stops.iter().map(|&s| eval(s)).collect();
-    let mut crossed: SmallVec<[bool; 8]> = SmallVec::from_elem(false, stops.len());
-
-    for i in 0..stops.len().saturating_sub(1) {
-        if let (Some(&a), Some(&b), Some(&va), Some(&vb)) =
-            (stops.get(i), stops.get(i + 1), vals.get(i), vals.get(i + 1))
-            && ((va > 0.0 && vb < 0.0) || (va < 0.0 && vb > 0.0))
-        {
-            if let Some(c) = crossed.get_mut(i) {
-                *c = true;
-            }
-            if let Some(c) = crossed.get_mut(i + 1) {
-                *c = true;
-            }
-            push_root(solve_bracket(eval, deriv, a, b));
-        }
-    }
-
-    for ((&s, &v), &was_crossed) in stops.iter().zip(&vals).zip(&crossed) {
-        if !was_crossed && v.abs() <= NORMALIZED_ZERO_TOL {
-            push_root(s);
-        }
-    }
-
-    roots.sort_by(f64::total_cmp);
-    roots
-}
-
 /// Precomputed binomial coefficients `C(n, k)` for `0 <= n <= 9`.
 const BINOM: [[f64; 10]; 10] = [
     [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -688,6 +583,7 @@ pub(crate) fn solve_bernstein_on_unit_interval(coeffs: &[f64]) -> SmallVec<[f64;
         };
         let variations = sign_variations(&b);
         let min_abs = b.iter().map(|c| c.abs()).fold(f64::INFINITY, f64::min);
+        let max_sub = b.iter().map(|c| c.abs()).fold(0.0_f64, f64::max);
 
         if variations == 0 {
             if min_abs > NORMALIZED_ZERO_TOL {
@@ -745,8 +641,10 @@ pub(crate) fn solve_bernstein_on_unit_interval(coeffs: &[f64]) -> SmallVec<[f64;
                 check_global_endpoints(&mut push_root);
                 continue;
             }
-            let max_sub = b.iter().map(|c| c.abs()).fold(0.0_f64, f64::max);
-            if max_sub <= NORMALIZED_ZERO_TOL || hi - lo <= 1e-9 {
+            if max_sub <= NORMALIZED_ZERO_TOL {
+                continue;
+            }
+            if hi - lo <= 1e-9 {
                 let mid = f64::midpoint(lo, hi);
                 if eval(mid).abs() <= 10.0 * NORMALIZED_ZERO_TOL {
                     push_root(mid);
@@ -816,7 +714,7 @@ mod tests {
 
     use super::{
         bernstein_mul, eval_bernstein, solve_bernstein_on_unit_interval, solve_cubic,
-        solve_poly_on_unit_interval, solve_quadratic, solve_quartic,
+        solve_quadratic, solve_quartic,
     };
     use crate::geom::test_generators::coord;
 
@@ -1055,77 +953,6 @@ mod tests {
     }
 
     #[hegel::test]
-    fn solve_poly_on_unit_interval_recovers_planted_roots_and_is_sound(tc: TestCase) {
-        // Degree 6 polynomial with planted roots in [0, 1] (matching Arc × CubicBezier).
-        let scale = nonzero_scale(&tc, 0.1, 20.0);
-        let r1 = tc.draw(coord(0.0, 1.0));
-        let r2 = tc.draw(coord(0.0, 1.0));
-        let r3 = tc.draw(coord(0.0, 1.0));
-        let r4 = tc.draw(coord(-2.0, 3.0));
-        let r5 = tc.draw(coord(-2.0, 3.0));
-        let r6 = tc.draw(coord(-2.0, 3.0));
-        let planted = [r1, r2, r3, r4, r5, r6];
-
-        // Multiply out scale * prod(t - ri) in ascending power order.
-        let mut coeffs = [0.0; 7];
-        coeffs[0] = scale;
-        for (deg, &ri) in planted.iter().enumerate() {
-            for k in (1..=deg + 1).rev() {
-                if let Some(&prev) = coeffs.get(k - 1)
-                    && let Some(curr) = coeffs.get_mut(k)
-                {
-                    *curr = prev - ri * *curr;
-                }
-            }
-            coeffs[0] *= -ri;
-        }
-
-        let roots = solve_poly_on_unit_interval(&coeffs);
-        let in_unit_count = planted
-            .iter()
-            .filter(|&&r| (0.0..=1.0).contains(&r))
-            .count();
-        tc.event_value("poly6/planted_unit_roots", in_unit_count as f64);
-        for &expected in &planted {
-            if (0.0..=1.0).contains(&expected) {
-                assert!(
-                    roots.iter().any(|&r| (r - expected).abs() <= 5e-3),
-                    "missed planted unit-interval root {expected} in {roots:?} for {coeffs:?}"
-                );
-            }
-        }
-
-        // Arbitrary degree-6 polynomial: residual soundness & sign-change completeness on [0, 1].
-        let (arb, max_c) = nonzero_poly::<7>(&tc);
-
-        let eval = |t: f64| arb.iter().rev().fold(0.0, |acc, &c| acc * t + c);
-        let aroots = solve_poly_on_unit_interval(&arb);
-        assert!(
-            aroots.len() <= 6,
-            "degree-6 poly returned >6 roots: {aroots:?}"
-        );
-        tc.event_value("poly6/arb_unit_root_count", aroots.len() as f64);
-        for &r in &aroots {
-            assert!((0.0..=1.0).contains(&r), "root {r} outside [0, 1]");
-            let res = eval(r).abs();
-            let bound = 1e-6 * max_c;
-            assert!(
-                res <= bound,
-                "unit-interval poly residual {res} > {bound} at r={r}"
-            );
-        }
-        let p0 = eval(0.0);
-        let p1 = eval(1.0);
-        if p0 * p1 < 0.0 && p0.abs() > 1e-9 * max_c && p1.abs() > 1e-9 * max_c {
-            tc.event("poly6/sign_change_in_unit_interval");
-            assert!(
-                !aroots.is_empty(),
-                "missed sign-change root in [0, 1]: p0={p0}, p1={p1}"
-            );
-        }
-    }
-
-    #[hegel::test]
     fn solve_bernstein_on_unit_interval_recovers_planted_roots_and_is_sound(tc: TestCase) {
         // Test degree 4, 6, and 9 Bernstein polynomials (matching Quad×Quad, Quad×Cubic, Cubic×Cubic).
         let deg = match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
@@ -1200,5 +1027,19 @@ mod tests {
                 "missed sign-change root in [0, 1]: p0={p0}, p1={p1}"
             );
         }
+    }
+
+    #[test]
+    fn root_solvers_degenerate_contracts() {
+        use super::bernstein_elevate;
+
+        assert!(solve_quadratic(0.0, 0.0, 0.0).is_empty());
+        assert!(solve_cubic(0.0, 0.0, 0.0, 0.0).is_empty());
+        assert!(solve_quartic(0.0, 0.0, 0.0, 0.0, 0.0).is_empty());
+        assert!(solve_bernstein_on_unit_interval(&[]).is_empty());
+        assert!(solve_bernstein_on_unit_interval(&[0.0, 0.0, 0.0]).is_empty());
+        assert_eq!(eval_bernstein(&[], 0.5), 0.0);
+        assert!(bernstein_mul(&[], &[1.0]).is_empty());
+        assert!(bernstein_elevate(&[], 3).is_empty());
     }
 }

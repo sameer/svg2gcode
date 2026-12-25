@@ -130,17 +130,34 @@ mod tests {
 
     use super::Box2D;
     use crate::geom::{
-        primitives::Point,
+        primitives::{Point, point},
         test_generators::{point_in, rect_in},
+        traits::BoundingBox,
     };
 
     const BOUNDS: Box2D = Box2D::new(Point::new(-100.0, -100.0), Point::new(100.0, 100.0));
+
+    #[test]
+    fn box2d_degenerate_contracts() {
+        let empty = Box2D::from_points([]);
+        assert_eq!(empty, Box2D::new(Point::zero(), Point::zero()));
+        assert!(empty.is_empty());
+        assert_eq!(empty.area(), 0.0);
+
+        let inverted = Box2D::new(point(5.0, 5.0), point(2.0, 3.0));
+        assert!(inverted.is_empty());
+        assert!(!inverted.contains(point(3.0, 4.0)));
+    }
 
     #[hegel::test]
     fn box2d_lattice_and_containment_laws(tc: TestCase) {
         let a = tc.draw(rect_in(BOUNDS, 0.0));
         let b = tc.draw(rect_in(BOUNDS, 0.0));
         let c = tc.draw(rect_in(BOUNDS, 0.0));
+
+        assert_eq!(a.bounding_box(), a);
+        assert!((a.area() - a.width() * a.height()).abs() <= 1e-10 * a.area().abs().max(1.0));
+        assert_eq!(a.is_empty(), a.width() <= 0.0 || a.height() <= 0.0);
 
         // Union: commutative, associative, idempotent
         assert_eq!(a.union(&b), b.union(&a));
@@ -167,6 +184,9 @@ mod tests {
 
         // Point containment monotonicity under union
         let p = tc.draw(point_in(BOUNDS));
+        if a.contains(p) {
+            assert!(a.contains_inclusive(p));
+        }
         if a.contains_inclusive(p) || b.contains_inclusive(p) {
             assert!(u.contains_inclusive(p));
         }

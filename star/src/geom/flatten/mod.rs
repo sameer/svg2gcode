@@ -87,9 +87,15 @@ impl Flatten for Arc {
         }
         let max_radius = self.radii.x.abs().max(self.radii.y.abs());
         let steps = if tolerance > 0.0 && 2.0 * max_radius > tolerance && max_radius.is_finite() {
-            // Chord error of a circle of radius R with step angle dθ is R * (1 - cos(dθ/2)).
-            // Require R * (1 - cos(dθ/2)) <= tolerance  =>  dθ <= 2 * acos(1 - tolerance / R).
-            let max_step = 2.0 * (1.0 - tolerance / max_radius).clamp(-1.0, 1.0).acos();
+            // Chord error of a circle of radius R with step angle dθ is
+            //   R * (1 - cos(dθ/2)) = 2 * R * sin²(dθ/4) <= tolerance
+            //   => dθ <= 4 * asin(sqrt(tolerance / (2 * R)))
+            // Half-angle form avoids catastrophic cancellation in `1 - tol/R` as `tol/R -> 0`.
+            let max_step = 4.0
+                * (tolerance / (2.0 * max_radius))
+                    .sqrt()
+                    .clamp(0.0, 1.0)
+                    .asin();
             if max_step > 0.0 {
                 finite_step_count(sweep.abs() / max_step)
             } else {
@@ -180,9 +186,13 @@ mod tests {
             "cubic flattened error {c_err} > tolerance {tolerance} for {cbs:?}"
         );
 
+        let line = tc.draw(crate::geom::test_generators::line_segment(BOUNDS));
+        assert_eq!(Flatten::flattened(&line, tolerance), vec![line.to]);
+
         let svg_a = tc.draw(svg_arc(BOUNDS));
         let arc = svg_a.to_arc();
         let a_pts = Flatten::flattened(&arc, tolerance);
+        assert_eq!(Flatten::flattened(&svg_a, tolerance), a_pts);
         tc.event_value("flatten/arc_pts", a_pts.len() as f64);
         assert_eq!(a_pts.last().copied(), Some(arc.to()));
         let a_err = max_polyline_deviation(&arc, &a_pts);
@@ -190,5 +200,17 @@ mod tests {
             a_err <= tolerance + 1e-12,
             "arc flattened error {a_err} > tolerance {tolerance} for {arc:?}"
         );
+    }
+
+    #[test]
+    fn flatten_degenerate_svg_arc_returns_endpoint() {
+        let straight = super::SvgArc {
+            from: Point::new(1.0, 2.0),
+            to: Point::new(5.0, 6.0),
+            radii: crate::geom::primitives::vector(0.0, 4.0),
+            x_rotation: crate::geom::primitives::Angle::zero(),
+            flags: crate::geom::curves::ArcFlags::default(),
+        };
+        assert_eq!(Flatten::flattened(&straight, 0.01), vec![straight.to]);
     }
 }

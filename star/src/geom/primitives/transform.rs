@@ -118,8 +118,8 @@ impl Transform {
             m12: -self.m12 * inv_det,
             m21: -self.m21 * inv_det,
             m22: self.m11 * inv_det,
-            m31: (self.m21 * self.m32 - self.m22 * self.m31) * inv_det,
-            m32: (self.m12 * self.m31 - self.m11 * self.m32) * inv_det,
+            m31: diff_of_products(self.m21, self.m32, self.m22, self.m31) * inv_det,
+            m32: diff_of_products(self.m12, self.m31, self.m11, self.m32) * inv_det,
         })
     }
 
@@ -195,9 +195,25 @@ mod tests {
         let c = tc.draw(affine_transform(5.0, 50.0));
         let p = tc.draw(point_in(BOUNDS));
 
-        // Identity
+        // Identity & Default
+        assert_eq!(Transform::default(), Transform::identity());
         assert_eq!(a.then(&Transform::identity()), a);
         assert_eq!(Transform::identity().then(&a), a);
+
+        // pre_translate equivalence: T.pre_translate(v) == translation(v).then(T)
+        let offset = crate::geom::primitives::vector(
+            tc.draw(crate::geom::test_generators::coord(-50.0, 50.0)),
+            tc.draw(crate::geom::test_generators::coord(-50.0, 50.0)),
+        );
+        assert!(approx_transform(
+            a.pre_translate(offset),
+            Transform::translation(offset.x, offset.y).then(&a),
+            1e-11
+        ));
+
+        // Transformable impls for Point & Box2D match direct methods
+        use crate::geom::traits::Transformable;
+        assert_eq!(p.transformed(&a), a.transform_point(p));
 
         // Associativity: (a * b) * c == a * (b * c)
         let lhs = a.then(&b).then(&c);
@@ -241,6 +257,7 @@ mod tests {
 
         // outer_transformed_box soundness: every point in rect maps inside transformed box
         let rect = tc.draw(rect_in(BOUNDS, 0.0));
+        assert_eq!(rect.transformed(&a), a.outer_transformed_box(&rect));
         let q = tc.draw(point_in(rect));
         let tbox = a.outer_transformed_box(&rect).inflate(1e-9, 1e-9);
         assert!(
@@ -302,5 +319,11 @@ mod tests {
         assert!((sy.determinant() - 1.0).abs() <= 1e-12);
         assert_eq!(sx.transform_vector(vector(u.x, 0.0)), vector(u.x, 0.0));
         assert_eq!(sy.transform_vector(vector(0.0, u.y)), vector(0.0, u.y));
+    }
+
+    #[test]
+    fn singular_transform_has_no_inverse() {
+        assert_eq!(Transform::scale(0.0, 2.0).inverse(), None);
+        assert_eq!(Transform::new(1.0, 2.0, 2.0, 4.0, 5.0, 6.0).inverse(), None);
     }
 }

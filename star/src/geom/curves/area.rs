@@ -214,11 +214,14 @@ mod tests {
 
     #[hegel::test]
     fn signed_area_is_additive_under_split(tc: TestCase) {
-        use crate::geom::test_generators::{cubic_bezier, line_segment, quadratic_bezier, svg_arc};
+        use crate::geom::{
+            flatten::Flatten,
+            test_generators::{cubic_bezier, line_segment, quadratic_bezier, svg_arc},
+        };
 
         let s = tc.draw(coord(0.05, 0.95));
 
-        fn check(curve: &(impl ParamCurve + SignedArea), s: f64) {
+        fn check_split(curve: &(impl ParamCurve + SignedArea), s: f64) {
             let (left, right) = curve.split(s);
             let total = curve.signed_area();
             let sum = left.signed_area() + right.signed_area();
@@ -233,9 +236,48 @@ mod tests {
             );
         }
 
-        check(&tc.draw(line_segment(BOUNDS)), s);
-        check(&tc.draw(quadratic_bezier(BOUNDS)), s);
-        check(&tc.draw(cubic_bezier(BOUNDS)), s);
-        check(&tc.draw(svg_arc(BOUNDS)).to_arc(), s);
+        // Cross-oracle: closing any curved segment with its chord and flattening it within `tol`
+        // must match Green's theorem `signed_area` within the exact swept-area bound `perimeter * tol`.
+        fn check_flatten_shoelace(curve: &(impl ParamCurve + SignedArea + Flatten)) {
+            let tol = 1e-3;
+            let start = curve.sample(0.0);
+            let end = curve.sample(1.0);
+            let closing = LineSegment {
+                from: end,
+                to: start,
+            };
+            let exact = curve.signed_area() + closing.signed_area();
+
+            let pts = curve.flattened(tol);
+            let mut prev = start;
+            let mut poly_area = 0.0;
+            let mut perimeter = 0.0;
+            for next in pts {
+                poly_area += 0.5 * (prev.x * next.y - next.x * prev.y);
+                perimeter += (next - prev).length();
+                prev = next;
+            }
+            poly_area += 0.5 * (prev.x * start.y - start.x * prev.y);
+
+            let bound = perimeter * tol + 1e-6 * exact.abs().max(1.0);
+            assert!(
+                (exact - poly_area).abs() <= bound,
+                "curved signed_area {exact} disagreed with flattened shoelace {poly_area} (bound={bound})"
+            );
+        }
+
+        let line = tc.draw(line_segment(BOUNDS));
+        let quad = tc.draw(quadratic_bezier(BOUNDS));
+        let cubic = tc.draw(cubic_bezier(BOUNDS));
+        let arc = tc.draw(svg_arc(BOUNDS)).to_arc();
+
+        check_split(&line, s);
+        check_split(&quad, s);
+        check_split(&cubic, s);
+        check_split(&arc, s);
+
+        check_flatten_shoelace(&quad);
+        check_flatten_shoelace(&cubic);
+        check_flatten_shoelace(&arc);
     }
 }

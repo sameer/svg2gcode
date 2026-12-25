@@ -235,11 +235,11 @@ pub fn svg_arc(tc: &TestCase, bounds: Box2D) -> SvgArc {
             let delta_sign = if tc.draw(gs::booleans()) { 1.0 } else { -1.0 };
             (rx, ry, sign * (PI + delta_sign * delta))
         }
-        // Nearly full ellipse (|sweep| ≈ 2π)
+        // Nearly full ellipse (|sweep| ≈ 2π, reaching into the `>= 2π - 1e-6` Weierstrass pole)
         4 => {
             tc.event("arc/nearly_full");
-            let [rx, ry] = tc.draw(gs::arrays(coord(MIN_LEN, max_r)));
-            let gap = 10.0_f64.powf(tc.draw(coord(-3.0, -1.0)));
+            let [rx, ry] = tc.draw(gs::arrays(coord(1.0_f64.min(max_r), max_r)));
+            let gap = 10.0_f64.powf(tc.draw(coord(-7.0, -1.0)));
             (rx, ry, sign * (TAU - gap))
         }
         // High aspect ratio ellipse (up to 1000:1) or large-radius shallow arc
@@ -274,8 +274,14 @@ pub fn svg_arc(tc: &TestCase, bounds: Box2D) -> SvgArc {
         sweep_angle: Angle::radians(sweep_rad),
         x_rotation,
     };
-    // Ensure endpoints are separated by at least MIN_LEN (avoiding degenerate zero-chord arcs).
-    if (arc.to() - arc.from()).length() < MIN_LEN {
+    // Ensure endpoints are separated (avoiding degenerate zero-chord arcs while preserving
+    // nearly-full `|sweep| >= 2π - 1e-6` arcs whose chord is ~1e-7 * r).
+    let min_chord = if (TAU - sweep_rad.abs()).abs() <= 1e-3 {
+        1e-7
+    } else {
+        MIN_LEN
+    };
+    if (arc.to() - arc.from()).length() < min_chord {
         // Choose a sweep whose chord is well-separated while keeping the arc's direction.
         let safe_sweep = PI.copysign(if sweep_rad == 0.0 { sign } else { sweep_rad });
         arc.sweep_angle = Angle::radians(safe_sweep);

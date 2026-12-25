@@ -5,11 +5,15 @@ use std::f64::consts::{PI, TAU};
 use smallvec::SmallVec;
 
 use crate::geom::{
-    curves::{Arc, ArcFlags, CubicBezierSegment, Line, LineSegment, SvgArc},
-    primitives::{Angle, Point, Vector},
+    curves::{
+        Arc, ArcFlags, CubicBezierSegment, Line, LineSegment, SvgArc,
+        roots::{solve_quadratic, solve_quartic},
+    },
+    primitives::{Angle, Point, Vector, vector},
     traits::ParamCurve,
 };
 
+#[derive(Debug)]
 pub enum ArcOrLineSegment {
     Arc(SvgArc),
     Line(LineSegment),
@@ -63,16 +67,19 @@ fn arc_from_endpoints_and_tangents(
         vector: to_tangent.perp(),
     })?;
 
-    let radius = (from - center).length();
-    if radius < 1e-8 {
+    let from_vec = from - center;
+    let to_vec = to - center;
+    let radius = from_vec.length();
+    let to_radius = to_vec.length();
+    if radius == 0.0 || !radius.is_finite() || to_radius == 0.0 || !to_radius.is_finite() {
         return None;
     }
 
     // Use the 2D determinant + dot product to identify winding direction.
     // See https://www.w3.org/TR/SVG/paths.html#PathDataEllipticalArcCommands
     let flags = {
-        let from_center = (from - center).normalize();
-        let to_center = (to - center).normalize();
+        let from_center = from_vec / radius;
+        let to_center = to_vec / to_radius;
 
         let det = from_center.cross(to_center);
         let dot = from_center.dot(to_center);
@@ -143,7 +150,7 @@ fn cbs_approx_linear(cbs: &CubicBezierSegment, tolerance: f64) -> bool {
     let limit_sq = limit * limit;
 
     let dist_sq = |p: Point| {
-        if baseline.square_length() < 1e-16 {
+        if baseline.square_length() == 0.0 {
             // Chord is actually a single point
             (p - cbs.from).square_length()
         } else {
@@ -263,13 +270,110 @@ impl FlattenWithArcs for SvgArc {
                 to: self.to,
             }));
             return;
-        } else if (self.radii.x.abs() - self.radii.y.abs()).abs() < 1e-8 {
+        } else if self.to_arc().is_circular() {
             acc.push(ArcOrLineSegment::Arc(*self));
             return;
         }
 
         self.to_arc().flatten_into(tolerance, acc);
     }
+}
+
+/// Returns all parameters `t ∈ [0, 1]` where `|E(t) - target|²` has a stationary point on
+/// `elliptical` (with `|sweep| < π`) via exact Weierstrass substitution `s = tan(α / 2)`.
+fn distance_extrema_ts(elliptical: &Arc, target: Point) -> SmallVec<[f64; 4]> {
+    let sweep = elliptical.sweep_angle.radians;
+    let (sin_phi, cos_phi) = elliptical.x_rotation.sin_cos();
+    let u_axis = vector(elliptical.radii.x * cos_phi, elliptical.radii.x * sin_phi);
+    let v_axis = vector(-elliptical.radii.y * sin_phi, elliptical.radii.y * cos_phi);
+
+    let theta_mid = elliptical.start_angle.radians + 0.5 * sweep;
+    let (sin_m, cos_m) = theta_mid.sin_cos();
+    let u_m = u_axis * cos_m + v_axis * sin_m;
+    let v_m = v_axis * cos_m - u_axis * sin_m;
+    let d = elliptical.center - target;
+
+    // Extrema of |E(theta_mid + alpha) - target|^2 satisfy:
+    //   a_c * cos(alpha) + b_s * sin(alpha) + d_c * (cos^2 - sin^2) + e_s * sin*cos = 0
+    // Under s = tan(alpha / 2), multiplying by (1 + s^2)^2 yields an exact quartic in s.
+    let a_c = d.dot(v_m);
+    let b_s = -d.dot(u_m);
+    let d_c = u_m.dot(v_m);
+    let e_s = v_m.square_length() - u_m.square_length();
+
+    let q0 = a_c + d_c;
+    let q1 = 2.0 * (b_s + e_s);
+    let q2 = -6.0 * d_c;
+    let q3 = 2.0 * (b_s - e_s);
+    let q4 = -a_c + d_c;
+
+    let mut ts = SmallVec::new();
+    for s in solve_quartic(q4, q3, q2, q1, q0) {
+        let alpha = 2.0 * s.atan();
+        let t = 0.5 + alpha / sweep;
+        if (0.0..=1.0).contains(&t) {
+            ts.push(t);
+        }
+    }
+    ts
+}
+
+/// Checks whether an elliptical arc `elliptical` (with `|sweep| < π`) stays within `tolerance`
+/// of a circular approximation `approx` by checking all exact stationary points of
+/// `point_to_arc_dist` (radial extrema to `approx.center`, plus endpoint-clamped extrema to
+/// `approx.from()` and `approx.to()`).
+fn arc_within_arc_tolerance(elliptical: &Arc, approx: &Arc, tolerance: f64) -> bool {
+    let r = approx.radii.x.abs();
+    if !r.is_finite()
+        || r * f64::EPSILON > 1e-4 * tolerance
+        || approx.sweep_angle.radians * elliptical.sweep_angle.radians <= 0.0
+    {
+        return false;
+    }
+
+    // Check midpoint first (catches complementary-arc orientation flips in O(1)).
+    if point_to_arc_dist(elliptical.sample(0.5), approx) >= tolerance {
+        return false;
+    }
+
+    for target in [approx.center, approx.from(), approx.to()] {
+        for t in distance_extrema_ts(elliptical, target) {
+            if point_to_arc_dist(elliptical.sample(t), approx) >= tolerance {
+                return false;
+            }
+        }
+    }
+
+    // Also check the non-smooth kink points where `E(t)` crosses the radial rays from
+    // `approx.center` through `from` or `to` (where `point_to_arc_dist` switches between
+    // radial distance and endpoint-clamped distance): `(E(α) - C) × ray = 0` is quadratic in s.
+    let sweep = elliptical.sweep_angle.radians;
+    let (sin_phi, cos_phi) = elliptical.x_rotation.sin_cos();
+    let u_axis = vector(elliptical.radii.x * cos_phi, elliptical.radii.x * sin_phi);
+    let v_axis = vector(-elliptical.radii.y * sin_phi, elliptical.radii.y * cos_phi);
+    let theta_mid = elliptical.start_angle.radians + 0.5 * sweep;
+    let (sin_m, cos_m) = theta_mid.sin_cos();
+    let u_m = u_axis * cos_m + v_axis * sin_m;
+    let v_m = v_axis * cos_m - u_axis * sin_m;
+    let d = elliptical.center - approx.center;
+    for ray in [
+        approx.from() - approx.center,
+        approx.to() - approx.center,
+        (approx.to() - approx.from()).perp(),
+    ] {
+        let c0 = d.cross(ray);
+        let c_cos = u_m.cross(ray);
+        let c_sin = v_m.cross(ray);
+        for s in solve_quadratic(c0 - c_cos, 2.0 * c_sin, c0 + c_cos) {
+            let t = 0.5 + (2.0 * s.atan()) / sweep;
+            if (0.0..=1.0).contains(&t)
+                && point_to_arc_dist(elliptical.sample(t), approx) >= tolerance
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 impl FlattenWithArcs for Arc {
@@ -289,17 +393,24 @@ impl FlattenWithArcs for Arc {
             acc.push(ArcOrLineSegment::Line(chord));
             return;
         }
+        // Split sweeps >= π before attempting a single circular fit (both for tangent
+        // conditioning and so the Weierstrass parameter s = tan(alpha / 2) stays in (-1, 1)).
+        if self.sweep_angle.radians.abs() >= PI {
+            let (left, right) = self.split(0.5);
+            left.flatten_into(tolerance, acc);
+            right.flatten_into(tolerance, acc);
+            return;
+        }
         // Upper bound on distance from the elliptical arc to its chord.
-        // A circle with radius `max(|rx|, |ry|)` and the same sweep
-        // deviates at most by `r * (1 - cos(sweep / 2))`.
-        if self.sweep_angle.radians.abs() < PI {
-            let max_radius = self.radii.x.abs().max(self.radii.y.abs());
-            let (_, cos_half_sweep) = (self.sweep_angle * 0.5).sin_cos();
-            let max_chord_error = max_radius * (1.0 - cos_half_sweep);
-            if max_chord_error < tolerance {
-                acc.push(ArcOrLineSegment::Line(chord));
-                return;
-            }
+        // A circle with radius `max(|rx|, |ry|)` and the same sweep deviates at most by
+        // `r * (1 - cos(sweep / 2)) = 2 * r * sin^2(sweep / 4)` (half-angle form avoids
+        // catastrophic cancellation for small sweeps).
+        let max_radius = self.radii.x.abs().max(self.radii.y.abs());
+        let sin_quarter = (self.sweep_angle.radians * 0.25).sin();
+        let max_chord_error = 2.0 * max_radius * sin_quarter * sin_quarter;
+        if max_chord_error < tolerance {
+            acc.push(ArcOrLineSegment::Line(chord));
+            return;
         }
         if let Some(svg_arc) = arc_from_endpoints_and_tangents(
             chord.from,
@@ -308,13 +419,7 @@ impl FlattenWithArcs for Arc {
             self.sample_tangent(1.0),
         )
         .filter(|approx_svg_arc| {
-            let approx_arc = approx_svg_arc.to_arc();
-            let max_deviation = (1..20)
-                .map(|i| f64::from(i) / 20.0)
-                .map(|t| point_to_arc_dist(self.sample(t), &approx_arc))
-                .fold(0.0_f64, f64::max);
-
-            max_deviation < tolerance
+            arc_within_arc_tolerance(self, &approx_svg_arc.to_arc(), tolerance)
         }) {
             acc.push(ArcOrLineSegment::Arc(svg_arc));
         } else {
@@ -419,13 +524,13 @@ mod tests {
         );
     }
 
-    #[ignore = "arc-arc flattening currently can't guarantee tolerance due to discrete point sampling"]
     #[hegel::test]
     fn flattened_svg_arc_preserves_endpoints_and_continuity(tc: TestCase) {
         let arc = tc.draw(svg_arc(BOUNDS));
         let tolerance = tc.draw(coord(1e-3, 1.0));
 
         let segments = FlattenWithArcs::flattened(&arc, tolerance);
+        tc.event_value("flatten_svg_arc/segment_count", segments.len() as f64);
         let [first, ..] = segments.as_slice() else {
             panic!("arc flattening must emit at least one segment");
         };
@@ -456,7 +561,7 @@ mod tests {
         let dist = approx_max_deviation(&raw_arc, &segments);
         assert!(
             dist <= tolerance,
-            "Hausdorff distance {dist} exceeds tolerance {tolerance}"
+            "Hausdorff distance {dist} exceeds tolerance {tolerance}; raw_arc={raw_arc:?}, segments={segments:?}"
         );
     }
 }

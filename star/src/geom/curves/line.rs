@@ -152,8 +152,9 @@ mod tests {
     fn line_intersection_and_signed_distance_laws(tc: TestCase) {
         let seg1: LineSegment = tc.draw(line_segment(BOUNDS));
         let seg2: LineSegment = tc.draw(line_segment(BOUNDS));
-        let l1 = seg1.to_line();
+        let l1 = super::Line::from(seg1);
         let l2 = seg2.to_line();
+        assert_eq!(l1, seg1.to_line());
 
         // Parallel line returns None
         let parallel = Line {
@@ -235,5 +236,16 @@ mod tests {
 
         // Idempotence on points already on the segment
         assert!((seg.closest_point(sample) - sample).length() <= 1e-10 * scale);
+    }
+
+    #[test]
+    fn line_degenerate_contracts() {
+        use crate::geom::primitives::{point, vector};
+
+        let zero_dir = super::Line {
+            point: point(3.0, 4.0),
+            vector: vector(0.0, 0.0),
+        };
+        assert!((zero_dir.distance_to_point(point(6.0, 8.0)) - 5.0).abs() <= 1e-12);
     }
 }

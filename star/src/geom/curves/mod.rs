@@ -134,7 +134,8 @@ mod tests {
         assert_transform_commutes(&quad, &xform, t);
 
         // Degree elevation preserves position and derivative, and endpoint tangents match legs
-        let elevated = quad.to_cubic();
+        let elevated = CubicBezierSegment::from(quad);
+        assert_eq!(elevated, quad.to_cubic());
         let q_scale = quad.bounding_box().size().length().max(1.0);
         assert!((elevated.sample(t) - quad.sample(t)).length() <= 1e-10 * q_scale);
         assert!((elevated.derivative(t) - quad.derivative(t)).length() <= 1e-10 * q_scale);
@@ -182,16 +183,34 @@ mod tests {
                 );
             }
         }
-        for &t in &inflections {
-            assert!(t > 0.0 && t < 1.0, "inflection out of (0, 1): {t}");
+        let curvature_num = |t: f64| -> f64 {
             let d1 = cubic.derivative(t);
             // Second derivative B''(t) = 6[(1-t)(ctrl2 - 2*ctrl1 + from) + t(to - 2*ctrl2 + ctrl1)]
             let d2 = ((cubic.ctrl2 - cubic.ctrl1) - (cubic.ctrl1 - cubic.from)) * (6.0 * (1.0 - t))
                 + ((cubic.to - cubic.ctrl2) - (cubic.ctrl2 - cubic.ctrl1)) * (6.0 * t);
+            d1.cross(d2)
+        };
+        for &t in &inflections {
+            assert!(t > 0.0 && t < 1.0, "inflection out of (0, 1): {t}");
+            let cross = curvature_num(t);
             assert!(
-                d1.cross(d2).abs() <= 1e-6 * size * size,
-                "non-zero curvature at inflection t={t}: cross={}",
-                d1.cross(d2)
+                cross.abs() <= 1e-6 * size * size,
+                "non-zero curvature at inflection t={t}: cross={cross}"
+            );
+        }
+
+        // Completeness oracle (IVT): if signed curvature numerator changes sign between two
+        // interior samples, `inflections()` must contain a parameter in between.
+        let t_a = tc.draw(coord(0.02, 0.90));
+        let t_b = tc.draw(coord(t_a + 0.05, 0.98));
+        let k_a = curvature_num(t_a);
+        let k_b = curvature_num(t_b);
+        let k_floor = 1e-5 * size * size;
+        if k_a * k_b < 0.0 && k_a.abs() > k_floor && k_b.abs() > k_floor {
+            tc.event("inflections/curvature_sign_change");
+            assert!(
+                inflections.iter().any(|&t| t > t_a && t < t_b),
+                "missed inflection between {t_a} (k={k_a}) and {t_b} (k={k_b}): got {inflections:?}"
             );
         }
     }

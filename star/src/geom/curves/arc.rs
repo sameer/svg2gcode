@@ -4,7 +4,7 @@ use std::{
 };
 
 use crate::geom::{
-    primitives::{Angle, Box2D, Point, Transform, Vector, point, vector},
+    primitives::{Angle, Box2D, Point, Transform, Vector, diff_of_products, point, vector},
     traits::{BoundingBox, ParamCurve, Transformable},
 };
 
@@ -206,8 +206,8 @@ impl SvgArc {
     #[must_use]
     #[allow(clippy::float_cmp)]
     pub const fn is_straight_line(&self) -> bool {
-        self.radii.x.abs() <= f64::EPSILON
-            || self.radii.y.abs() <= f64::EPSILON
+        self.radii.x == 0.0
+            || self.radii.y == 0.0
             || (self.from.x == self.to.x && self.from.y == self.to.y)
     }
 
@@ -235,37 +235,34 @@ impl SvgArc {
             };
         }
 
-        // F.6.6.3: Ensure radii are large enough
-        let rx_sq = rx * rx;
-        let ry_sq = ry * ry;
-        let x1p_sq = x1p * x1p;
-        let y1p_sq = y1p * y1p;
-
-        let lambda = x1p_sq / rx_sq + y1p_sq / ry_sq;
-        if lambda > 1.0 {
-            let scale = lambda.sqrt();
-            rx *= scale;
-            ry *= scale;
-        }
-
-        // Step 2: Compute (cx', cy')
-        let rx_sq = rx * rx;
-        let ry_sq = ry * ry;
-        let num = (rx_sq * ry_sq - rx_sq * y1p_sq - ry_sq * x1p_sq).max(0.0);
-        let denom = rx_sq * y1p_sq + ry_sq * x1p_sq;
-        let factor = if denom > 0.0 {
+        // F.6.6.3: Ensure radii are large enough, using normalized coordinates (ux, uy)
+        // to avoid premature O(r^4) overflow/underflow.
+        let mut ux = x1p / rx;
+        let mut uy = y1p / ry;
+        let lambda = ux * ux + uy * uy;
+        let factor = if lambda >= 1.0 {
+            if lambda > 1.0 {
+                let scale = lambda.sqrt();
+                rx *= scale;
+                ry *= scale;
+                ux /= scale;
+                uy /= scale;
+            }
+            0.0
+        } else if lambda > 0.0 {
             let sign = if self.flags.large_arc == self.flags.sweep {
                 -1.0
             } else {
                 1.0
             };
-            sign * (num / denom).sqrt()
+            sign * ((1.0 - lambda) / lambda).sqrt()
         } else {
             0.0
         };
 
-        let cxp = factor * (rx * y1p / ry);
-        let cyp = factor * (-ry * x1p / rx);
+        // Step 2: Compute (cx', cy')
+        let cxp = factor * rx * uy;
+        let cyp = -factor * ry * ux;
 
         // Step 3: Compute (cx, cy) from (cx', cy')
         let mid = self.from.lerp(self.to, 0.5);
@@ -374,7 +371,7 @@ impl Transformable for SvgArc {
                 (Angle::zero(), Vector::splat(JK.sqrt()))
             } else {
                 let l1 = JK + 0.5 * diff;
-                let det_ma = ma0 * ma3 - ma1 * ma2;
+                let det_ma = diff_of_products(ma0, ma3, ma1, ma2);
                 let l2 = if l1 > 0.0 {
                     (det_ma * det_ma) / l1
                 } else {
@@ -386,7 +383,7 @@ impl Transformable for SvgArc {
         };
 
         // A mirror transform flips the sweep flag.
-        let invert_sweep = (a * d) - (b * c) < 0.0;
+        let invert_sweep = transform.determinant() < 0.0;
         let flags = ArcFlags {
             sweep: if invert_sweep {
                 !self.flags.sweep
@@ -437,6 +434,11 @@ mod tests {
         let t = tc.draw(coord(0.0, 1.0));
 
         assert_eq!(arc_svg.reversed().reversed(), arc_svg);
+        assert_eq!(<super::Arc as From<_>>::from(arc_svg), arc_svg.to_arc());
+        assert_eq!(
+            super::SvgArc::from(arc_svg.to_arc()),
+            arc_svg.to_arc().to_svg_arc()
+        );
 
         let scale = arc_svg.bounding_box().size().length().max(1.0);
         let p_rev = arc_svg.reversed().to_arc().sample(t);
@@ -445,5 +447,26 @@ mod tests {
             (p_rev - p_orig).length() <= 1e-8 * scale,
             "SvgArc::reversed sample mismatch at t={t}: p_rev={p_rev:?}, p_orig={p_orig:?}"
         );
+    }
+
+    #[test]
+    fn svg_arc_degenerate_contracts() {
+        use crate::geom::primitives::{Angle, point, vector};
+
+        let zero_r = super::SvgArc {
+            from: point(1.0, 2.0),
+            to: point(5.0, 6.0),
+            radii: vector(0.0, 3.0),
+            x_rotation: Angle::zero(),
+            flags: super::ArcFlags::default(),
+        };
+        assert!(zero_r.is_straight_line());
+        assert_eq!(
+            zero_r.bounding_box(),
+            Box2D::new(point(1.0, 2.0), point(5.0, 6.0))
+        );
+        let arc = zero_r.to_arc();
+        assert_eq!(arc.center, point(3.0, 4.0));
+        assert_eq!(arc.sweep_angle, Angle::zero());
     }
 }
