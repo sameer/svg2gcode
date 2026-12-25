@@ -44,12 +44,12 @@ const EPSILON_TWO_THIRDS: f64 = SQRT_EPSILON / (2_u32.pow(9) as f64);
 const EPSILON_THREE_QUARTERS: f64 = SQRT_EPSILON / (2_u32.pow(13) as f64);
 
 #[cfg(test)]
-mod scale_invariance_tests {
+mod tests {
     use hegel::TestCase;
 
     use crate::geom::{
-        curves::{LineSegment, SignedArea},
-        flatten::{ArcOrLineSegment, Flatten, FlattenWithArcs},
+        curves::SignedArea,
+        flatten::{ArcOrLineSegment, Flatten, FlattenWithArcs, tests::max_polyline_deviation},
         primitives::{Box2D, Point, Transform},
         test_generators::{
             coord, cubic_bezier, line_segment, open_cubic_bezier, quadratic_bezier, svg_arc,
@@ -58,28 +58,6 @@ mod scale_invariance_tests {
     };
 
     const BOUNDS: Box2D = Box2D::new(Point::new(-30.0, -30.0), Point::new(30.0, 30.0));
-
-    fn max_polyline_deviation(curve: &impl ParamCurve, pts: &[Point]) -> f64 {
-        const SAMPLES: usize = 64;
-        let from = curve.sample(0.0);
-        let mut max_dist = 0.0_f64;
-        for step in 0..=SAMPLES {
-            let t = step as f64 / SAMPLES as f64;
-            let p = curve.sample(t);
-            let mut prev = from;
-            let mut min_dist = f64::INFINITY;
-            for &next in pts {
-                let seg = LineSegment {
-                    from: prev,
-                    to: next,
-                };
-                min_dist = min_dist.min((seg.closest_point(p) - p).length());
-                prev = next;
-            }
-            max_dist = max_dist.max(min_dist);
-        }
-        max_dist
-    }
 
     fn check_bbox_and_area_scaling<
         C: BoundingBox + SignedArea + Transformable + core::fmt::Debug,

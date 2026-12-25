@@ -531,16 +531,28 @@ mod tests {
         }
     }
 
+    const BOUNDS: crate::geom::primitives::Box2D =
+        crate::geom::primitives::Box2D::new(Point::new(-30.0, -30.0), Point::new(30.0, 30.0));
+
+    fn is_transverse_interior(a: &TestCurve, b: &TestCurve, t: f64, u: f64) -> bool {
+        if !(1e-3..=1.0 - 1e-3).contains(&t) || !(1e-3..=1.0 - 1e-3).contains(&u) {
+            return false;
+        }
+        let d1 = a.derivative(t);
+        let d2 = b.derivative(u);
+        let l1 = d1.length();
+        let l2 = d2.length();
+        l1 >= 0.05 && l2 >= 0.05 && d1.cross(d2).abs() > 0.05 * l1 * l2
+    }
+
     #[hegel::test]
     fn intersections_are_invariant_under_rigid_transform(tc: hegel::TestCase) {
         use core::f64::consts::TAU;
 
         use crate::geom::{
-            primitives::{Angle, Box2D, Transform, vector},
+            primitives::{Angle, Transform, vector},
             test_generators::{affine_transform, coord},
         };
-
-        const BOUNDS: Box2D = Box2D::new(Point::new(-30.0, -30.0), Point::new(30.0, 30.0));
 
         let c1 = TestCurve::draw(&tc, BOUNDS);
         let c2 = TestCurve::draw(&tc, BOUNDS);
@@ -605,17 +617,6 @@ mod tests {
 
         // Every well-conditioned interior transverse crossing must be preserved across
         // rigid transforms, symmetry, reversal, split locality, and general affine transforms.
-        let is_transverse_interior = |a: &TestCurve, b: &TestCurve, t: f64, u: f64| -> bool {
-            if !(1e-3..=1.0 - 1e-3).contains(&t) || !(1e-3..=1.0 - 1e-3).contains(&u) {
-                return false;
-            }
-            let d1 = a.derivative(t);
-            let d2 = b.derivative(u);
-            let l1 = d1.length();
-            let l2 = d2.length();
-            l1 >= 0.05 && l2 >= 0.05 && d1.cross(d2).abs() > 0.05 * l1 * l2
-        };
-
         for &(t, u) in &orig {
             if is_transverse_interior(&c1, &c2, t, u) {
                 tc.event("isects/transverse_interior_checked");
@@ -682,11 +683,9 @@ mod tests {
         use core::f64::consts::PI;
 
         use crate::geom::{
-            primitives::{Angle, Box2D, Transform},
+            primitives::{Angle, Transform},
             test_generators::coord,
         };
-
-        const BOUNDS: Box2D = Box2D::new(Point::new(-30.0, -30.0), Point::new(30.0, 30.0));
 
         // Constructively ensure non-degenerate tangent speed at the crossing parameter:
         // if a curve has a cusp or tiny speed at the drawn parameter, try a fallback interior
@@ -815,12 +814,7 @@ mod tests {
 
     #[hegel::test]
     fn intersections_are_scale_invariant(tc: hegel::TestCase) {
-        use crate::geom::{
-            primitives::{Box2D, Transform},
-            test_generators::coord,
-        };
-
-        const BOUNDS: Box2D = Box2D::new(Point::new(-30.0, -30.0), Point::new(30.0, 30.0));
+        use crate::geom::{primitives::Transform, test_generators::coord};
 
         let exp = tc.draw(coord(-6.0, 6.0));
         let scale = 10.0_f64.powf(exp);
@@ -873,17 +867,6 @@ mod tests {
             );
         }
 
-        let is_transverse_interior = |a: &TestCurve, b: &TestCurve, t: f64, u: f64| -> bool {
-            if !(1e-3..=1.0 - 1e-3).contains(&t) || !(1e-3..=1.0 - 1e-3).contains(&u) {
-                return false;
-            }
-            let d1 = a.derivative(t);
-            let d2 = b.derivative(u);
-            let l1 = d1.length();
-            let l2 = d2.length();
-            l1 >= 0.05 && l2 >= 0.05 && d1.cross(d2).abs() > 0.05 * l1 * l2
-        };
-
         for &(t, u) in &orig {
             if is_transverse_interior(&c1, &c2, t, u) {
                 tc.event("scale_isects/transverse_checked");
@@ -915,7 +898,6 @@ mod tests {
     fn dense_polyline_oracle_finds_all_transverse_crossings(tc: hegel::TestCase) {
         use crate::geom::primitives::Box2D;
 
-        const BOUNDS: Box2D = Box2D::new(Point::new(-30.0, -30.0), Point::new(30.0, 30.0));
         const GRID: usize = 48;
 
         let c1 = TestCurve::draw(&tc, BOUNDS);

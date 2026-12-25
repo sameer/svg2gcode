@@ -281,7 +281,7 @@ impl Flatten for SvgArc {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::geom) mod tests {
     use hegel::TestCase;
 
     use super::Flatten;
@@ -346,7 +346,7 @@ mod tests {
     }
 
     /// Two-sided Hausdorff distance between `curve` and the flattened polyline `pts`.
-    fn max_polyline_deviation(curve: &impl ParamCurve, pts: &[Point]) -> f64 {
+    pub(in crate::geom) fn max_polyline_deviation(curve: &impl ParamCurve, pts: &[Point]) -> f64 {
         const MIN_SAMPLES: usize = 200;
         const MAX_REVERSE_CHECKS: usize = 64;
         let ref_samples = pts.len().clamp(MIN_SAMPLES, 1000);

@@ -23,23 +23,6 @@ pub enum ArcOrLineSegment {
     Line(LineSegment),
 }
 
-#[cfg(test)]
-impl ArcOrLineSegment {
-    fn from(&self) -> Point {
-        match self {
-            Self::Arc(svg_arc) => svg_arc.from,
-            Self::Line(line_segment) => line_segment.from,
-        }
-    }
-
-    fn to(&self) -> Point {
-        match self {
-            Self::Arc(svg_arc) => svg_arc.to,
-            Self::Line(line_segment) => line_segment.to,
-        }
-    }
-}
-
 /// Calculates the distance from `p` to the nearest point on `arc`.
 fn point_to_arc_dist(p: Point, arc: &Arc) -> f64 {
     let from_center = p - arc.center;
@@ -479,6 +462,22 @@ mod tests {
     };
 
     const BOUNDS: Box2D = Box2D::new(Point::new(-100.0, -100.0), Point::new(100.0, 100.0));
+
+    impl ArcOrLineSegment {
+        fn from(&self) -> Point {
+            match self {
+                Self::Arc(svg_arc) => svg_arc.from,
+                Self::Line(line_segment) => line_segment.from,
+            }
+        }
+
+        fn to(&self) -> Point {
+            match self {
+                Self::Arc(svg_arc) => svg_arc.to,
+                Self::Line(line_segment) => line_segment.to,
+            }
+        }
+    }
 
     use super::super::tests::point_to_curve_dist;
 

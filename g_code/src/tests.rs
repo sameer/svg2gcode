@@ -332,9 +332,7 @@ mod hegel_tests {
     use rust_decimal::Decimal;
     use svg2star::{
         geom::{
-            curves::{
-                ArcFlags, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc,
-            },
+            curves::{ArcFlags, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc},
             primitives::{Angle, Point, point, vector},
         },
         turtle::{
