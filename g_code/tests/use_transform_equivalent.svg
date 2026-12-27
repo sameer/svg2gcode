@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10">
+  <defs>
+    <path id="line" d="M 0,0 H 2" stroke="black"/>
+  </defs>
+  <use href="#line" transform="rotate(30) scale(2) translate(1,2)"/>
+</svg>

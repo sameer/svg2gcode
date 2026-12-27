@@ -227,10 +227,10 @@ fn enter_use(
     if node.has_attribute("viewBox") {
         warn!("View box is not supported on a {}", node.tag_name().name());
     }
-    // Per SVG spec, <use> x/y translate is appended to the element's transform
+    // Per SVG spec, <use> x/y translate is appended to the element's transform, so it applies first
     // https://www.w3.org/TR/SVG2/struct.html#UseLayout
     let [x, y] = ["x", "y"].map(|a| viewport.length_attr_to_user_units(node, a).unwrap_or(0.));
-    *flattened_transform = flattened_transform.then(&Transform::translation(x, y));
+    *flattened_transform = Transform::translation(x, y).then(flattened_transform);
     use_state.push(
         node.id(),
         ["width", "height"].map(|a| viewport.length_attr_to_user_units(node, a)),
