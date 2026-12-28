@@ -369,7 +369,7 @@ impl<'a> ParserState<'a> {
                             }
                             let trailer = self.remaining();
                             if !trailer.starts_with(b"&NPg&\r\n\0")
-                                && !trailer.get(..8).is_some_and(|t| t.iter().all(|&b| b == 0))
+                                && trailer.first_chunk::<8>() != Some(&[0u8; 8])
                             {
                                 return Err(self.err("missing post-EOJ trailer"));
                             }
