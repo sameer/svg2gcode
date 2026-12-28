@@ -1035,3 +1035,56 @@ fn driver_vector_only_job_sets_nonzero_pcl_raster_speed() {
     assert_eq!(data.windows(4).filter(|w| *w == b"WA2;").count(), 1);
     Simulator::parse(&data).expect("vector-only job from EpilogDriver must pass simulator");
 }
+
+#[test]
+fn simulator_enforces_firmware_constraints() {
+    let hdr = "\x1B%-12345X@PJL JOB NAME=t\r\n\x1BE@PJL ENTER LANGUAGE=PCL\r\n\x1B*t150R\x1B&z100S";
+    let eoj = "\x1BE\x1B%-12345X@PJL EOJ \r\n\0\0\0\0\0\0\0\0";
+
+    // 1. Unaligned *b#W payload (not a multiple of 4 bytes).
+    let unaligned = format!("{hdr}\x1B*r1A\x1B*b1A\x1B*b2W\x00\x7F\x1B*rC{eoj}");
+    assert!(Simulator::parse(unaligned.as_bytes()).is_err());
+
+    // 2. *b#W outside *r1A..*rC, or missing *b#A.
+    let outside_raster = format!("{hdr}\x1B*b1A\x1B*b4W\x00\x7F\x00\x00{eoj}");
+    assert!(Simulator::parse(outside_raster.as_bytes()).is_err());
+    let missing_width = format!("{hdr}\x1B*r1A\x1B*b4W\x00\x7F\x00\x00\x1B*rC{eoj}");
+    assert!(Simulator::parse(missing_width.as_bytes()).is_err());
+
+    // 3. Zero HPGL vector speed (ZS0).
+    let zero_vec_speed = format!("{hdr}\x1B%1BIN;YP50;ZS0;PU0,0;PD10,10;PU;{eoj}");
+    assert!(Simulator::parse(zero_vec_speed.as_bytes()).is_err());
+
+    // 4. Missing 8-byte post-EOJ trailer.
+    let no_trailer = format!("{hdr}\x1BE\x1B%-12345X@PJL EOJ \r\n");
+    assert!(Simulator::parse(no_trailer.as_bytes()).is_err());
+
+    // 5. Default vector frequency (2500 Hz) applies when XR is omitted after IN;.
+    let default_freq = format!("{hdr}\x1B%1BIN;YP50;ZS50;PU0,0;PD10,10;PU;{eoj}");
+    let events = Simulator::parse(default_freq.as_bytes()).expect("default 2500 Hz should parse");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        LaserEvent::VectorSettings {
+            power: 50,
+            speed: 50,
+            freq: 2500,
+            air_assist: None,
+        }
+    )));
+
+    // 6. Out-of-range parameters are rejected.
+    for bad in [
+        format!("{hdr}\x1B*t123R{eoj}"),
+        format!("{hdr}\x1B&y101P{eoj}"),
+        format!("{hdr}\x1B&z101S{eoj}"),
+        format!("{hdr}\x1B&z3A{eoj}"),
+        format!("{hdr}\x1B%1BIN;XR5001;{eoj}"),
+        format!("{hdr}\x1B%1BIN;YP101;{eoj}"),
+        format!("{hdr}\x1B%1BIN;WA3;{eoj}"),
+    ] {
+        assert!(
+            Simulator::parse(bad.as_bytes()).is_err(),
+            "expected error for: {bad:?}"
+        );
+    }
+}
