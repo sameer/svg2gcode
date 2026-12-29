@@ -22,7 +22,7 @@ pub(in crate::geom) fn sum_of_products(a: f64, b: f64, c: f64, d: f64) -> f64 {
 /// Exact, monotonic linear interpolation (C++20 P0811R3): exact at `t ∈ {0, 1}` and when `a == b`,
 /// monotonic in `t`, and NaN-preserving.
 #[inline]
-fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+pub(in crate::geom) fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
     #[allow(clippy::float_cmp)]
     if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) {
         t * b + (1.0 - t) * a

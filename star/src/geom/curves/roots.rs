@@ -19,7 +19,8 @@
 use smallvec::SmallVec;
 
 use crate::geom::{
-    EPS_POW_2_3, EPS_POW_3_4, POLY_ROUNDOFF_EPSILON, SQRT_EPSILON, primitives::diff_of_products,
+    EPS_POW_2_3, EPS_POW_3_4, POLY_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    primitives::{diff_of_products, lerp_f64},
 };
 
 /// Relative leading-coefficient threshold below which a normalized `O(1)` polynomial drops degree
@@ -111,12 +112,17 @@ fn solve_bracket(
         return hi;
     }
     let mut mid = f64::midpoint(lo, hi);
-    let mut stalled = false;
-    // Worst-case rtsafe count: at most one stalled Newton step per forced bisection over 53 bits.
-    for _ in 0..(2 * f64::MANTISSA_DIGITS) {
+    // Strict 2-iteration halving guarantee: any step that fails to halve the bracket immediately
+    // forces bisection next, so `2 * (MANTISSA_DIGITS + 64)` guarantees >= 117 halvings even on
+    // wide unbounded brackets while preserving quadratic Newton convergence near simple roots.
+    for _ in 0..(2 * (f64::MANTISSA_DIGITS + 64)) {
         let val = eval(mid);
         let width = hi - lo;
-        if val == 0.0 || width <= BRACKET_REL_TOL * lo.abs().max(hi.abs()).max(1.0) {
+        if val == 0.0
+            || mid <= lo
+            || mid >= hi
+            || width <= BRACKET_REL_TOL * lo.abs().max(hi.abs()).max(1.0)
+        {
             return mid;
         }
         if (val > 0.0) == (v_lo > 0.0) {
@@ -126,22 +132,16 @@ fn solve_bracket(
             hi = mid;
         }
         let new_width = hi - lo;
-        // Standard safeguarded Newton-bisection (rtsafe): if a Newton step failed to
-        // halve the bracket width, force a bisection step so convergence is at least
-        // as fast as bisection globally while staying quadratic near the root.
-        if stalled && new_width > 0.5 * width {
+        if new_width > 0.5 * width {
             mid = f64::midpoint(lo, hi);
-            stalled = false;
             continue;
         }
         let dv = deriv(mid);
         let newton = if dv == 0.0 { f64::NAN } else { mid - val / dv };
         if newton > lo && newton < hi {
             mid = newton;
-            stalled = new_width > 0.5 * width;
         } else {
             mid = f64::midpoint(lo, hi);
-            stalled = false;
         }
     }
     mid
@@ -587,13 +587,12 @@ pub(in crate::geom) fn eval_bernstein(coeffs: &[f64], t: f64) -> f64 {
     {
         dst.copy_from_slice(src);
     }
-    let one_minus_t = 1.0 - t;
     for level in 1..len {
         for i in 0..(len - level) {
             if let (Some(&a), Some(&b)) = (work.get(i), work.get(i + 1))
                 && let Some(slot) = work.get_mut(i)
             {
-                *slot = one_minus_t * a + t * b;
+                *slot = lerp_f64(a, b, t);
             }
         }
     }
@@ -1462,6 +1461,72 @@ mod tests {
             };
             assert!((r0 - 1.0).abs() <= 1e-12);
             assert!((r1 - 2.0).abs() <= 1e-12);
+        }
+    }
+
+    /// Direct oracle for `solve_bracket`: must converge to `BRACKET_REL_TOL` even on
+    /// high-multiplicity odd roots `(t - r)^7` / `(t - r)^9` and steep one-sided functions
+    /// where Newton steps repeatedly fail to halve the bracket.
+    #[hegel::test]
+    fn solve_bracket_converges_on_high_order_and_steep_roots(tc: TestCase) {
+        use super::solve_bracket;
+
+        let lo = tc.draw(coord(-10.0, 0.0));
+        let hi = tc.draw(coord(1.0, 10.0));
+        let frac = tc.draw(coord(0.05, 0.95));
+        let expected = lo + frac * (hi - lo);
+        let tol = 8.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(1.0);
+
+        match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
+            0 => {
+                // High-multiplicity odd root `(t - r)^7`.
+                let found = solve_bracket(
+                    |t| (t - expected).powi(7),
+                    |t| 7.0 * (t - expected).powi(6),
+                    lo,
+                    hi,
+                );
+                assert!(
+                    (found - expected).abs() <= tol,
+                    "deg-7 root accuracy loss: found={found}, expected={expected}, diff={:e} > tol={tol:e}",
+                    (found - expected).abs()
+                );
+            }
+            1 => {
+                // High-multiplicity odd root `(t - r)^9`.
+                let found = solve_bracket(
+                    |t| (t - expected).powi(9),
+                    |t| 9.0 * (t - expected).powi(8),
+                    lo,
+                    hi,
+                );
+                assert!(
+                    (found - expected).abs() <= tol,
+                    "deg-9 root accuracy loss: found={found}, expected={expected}, diff={:e} > tol={tol:e}",
+                    (found - expected).abs()
+                );
+            }
+            _ => {
+                // Steep one-sided function `(t - r) * (1 + k * (t - r)^2)` on wide bracket.
+                let k = 10.0_f64.powf(tc.draw(coord(2.0, 8.0)));
+                let found = solve_bracket(
+                    |t| {
+                        let d = t - expected;
+                        d * (1.0 + k * d * d)
+                    },
+                    |t| {
+                        let d = t - expected;
+                        1.0 + 3.0 * k * d * d
+                    },
+                    lo,
+                    hi,
+                );
+                assert!(
+                    (found - expected).abs() <= tol,
+                    "steep root accuracy loss: found={found}, expected={expected}, diff={:e} > tol={tol:e}",
+                    (found - expected).abs()
+                );
+            }
         }
     }
 }
