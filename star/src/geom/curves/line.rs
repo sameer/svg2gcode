@@ -24,7 +24,8 @@ impl Line {
         Some(self.point + self.vector * t)
     }
 
-    /// Signed perpendicular distance from this line to `pt` (positive on the left of `vector`).
+    /// Signed perpendicular distance from this line to `pt` (positive on the left of `vector`),
+    /// or the unsigned Euclidean distance to `self.point` when `vector` is zero.
     #[inline]
     pub fn signed_distance_to_point(&self, pt: Point) -> f64 {
         let len = self.vector.length();

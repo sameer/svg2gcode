@@ -4,8 +4,10 @@ use std::{
 };
 
 use crate::geom::{
-    EPSILON_THREE_QUARTERS, EVAL_ROUNDOFF_EPSILON,
-    primitives::{Angle, Box2D, Point, Transform, Vector, diff_of_products, point, vector},
+    EVAL_ROUNDOFF_EPSILON,
+    primitives::{
+        Angle, Box2D, Point, Transform, Vector, diff_of_products, point, sum_of_products, vector,
+    },
     traits::{BoundingBox, ParamCurve, Transformable},
 };
 
@@ -83,9 +85,12 @@ impl Arc {
     pub fn to_svg_arc(&self) -> SvgArc {
         let from = self.from();
         let to = self.to();
+        // Opposite-sign radii reflect the ellipse, reversing the geometric sweep orientation
+        // relative to `sweep_angle.radians`.
+        let reflected = (self.radii.x < 0.0) != (self.radii.y < 0.0);
         let flags = ArcFlags {
             large_arc: self.sweep_angle.radians.abs() >= PI,
-            sweep: self.sweep_angle.radians >= 0.0,
+            sweep: (self.sweep_angle.radians >= 0.0) ^ reflected,
         };
         SvgArc {
             from,
@@ -226,6 +231,10 @@ impl SvgArc {
 
     /// Converts this SVG endpoint-parameterized arc to a center-parameterized [`Arc`]
     /// following W3C SVG 1.1 Appendix F.6.5–F.6.6.
+    ///
+    /// Note: callers should check [`Self::is_straight_line`] first, since a center-parameterized
+    /// [`Arc`] cannot represent a non-zero-length straight line (zero-radius inputs return a
+    /// zero-sweep fallback centered at the midpoint).
     #[must_use]
     pub fn to_arc(&self) -> Arc {
         let mut rx = self.radii.x.abs();
@@ -253,7 +262,7 @@ impl SvgArc {
         let ux = x1p / rx;
         let uy = y1p / ry;
         let scale = ux.hypot(uy);
-        if !scale.is_finite() {
+        if scale == 0.0 || !scale.is_finite() {
             return Arc {
                 center: self.from.lerp(self.to, 0.5),
                 radii: vector(0.0, 0.0),
@@ -279,17 +288,16 @@ impl SvgArc {
                 ry = new_ry;
             }
             (0.0, 0.0)
-        } else if scale > 0.0 {
-            let lambda = scale * scale;
+        } else {
             let sign = if self.flags.large_arc == self.flags.sweep {
                 -1.0
             } else {
                 1.0
             };
-            let factor = sign * ((1.0 - lambda) / lambda).sqrt();
+            // Factored `(1 - scale)(1 + scale)` avoids squaring `scale` before subtracting from 1.0
+            // near semicircles and avoids `scale^2` underflow on tiny `scale`.
+            let factor = sign * ((1.0 - scale) * (1.0 + scale)).sqrt() / scale;
             (factor * rx * uy, -factor * ry * ux)
-        } else {
-            (0.0, 0.0)
         };
 
         // Step 3: Compute (cx, cy) from (cx', cy')
@@ -312,8 +320,11 @@ impl SvgArc {
         } else if !self.flags.sweep && sweep_rad > 0.0 {
             sweep_rad -= TAU;
         }
-        // Keep 1-ULP roundoff near ±π consistent with `large_arc`.
-        if (!self.flags.large_arc && sweep_rad.abs() > PI)
+        // Keep 1-ULP roundoff near ±π (or near-full arcs where `end_rad == start_rad`)
+        // consistent with `large_arc` and `sweep`.
+        if self.flags.large_arc && sweep_rad == 0.0 {
+            sweep_rad = if self.flags.sweep { TAU } else { -TAU };
+        } else if (!self.flags.large_arc && sweep_rad.abs() > PI)
             || (self.flags.large_arc && sweep_rad.abs() < PI)
         {
             sweep_rad = PI.copysign(sweep_rad);
@@ -356,10 +367,8 @@ impl BoundingBox for SvgArc {
 }
 
 impl Transformable for SvgArc {
-    /// Applies an affine transformation to this SVG arc.
-    ///
-    /// Adapted from Vitaly Puzrin's `svgpath` ellipse eigen-decomposition.
-    #[allow(non_snake_case)]
+    /// Applies an affine transformation to this SVG arc using Blinn's direct 2×2 SVD
+    /// (avoiding `M * M^T` exponent squaring and condition-number squaring).
     fn transformed(&self, transform: &Transform) -> Self {
         let from = transform.transform_point(self.from);
         let to = transform.transform_point(self.to);
@@ -379,34 +388,47 @@ impl Transformable for SvgArc {
         let (x_rotation, radii) = {
             let (sin, cos) = self.x_rotation.sin_cos();
 
-            // Radii are axis-aligned -- rotate & transform.
-            let ma0 = self.radii.x * (a * cos + c * sin);
-            let ma1 = self.radii.x * (b * cos + d * sin);
-            let ma2 = self.radii.y * (-a * sin + c * cos);
-            let ma3 = self.radii.y * (-b * sin + d * cos);
+            // Linear map `M = [[m00, m01], [m10, m11]]` sending unit-circle `(cos θ, sin θ)`
+            // to transformed world offset (using 2-FMA dot products to avoid cancellation).
+            let m00 = self.radii.x * sum_of_products(a, cos, c, sin);
+            let m10 = self.radii.x * sum_of_products(b, cos, d, sin);
+            let m01 = self.radii.y * diff_of_products(c, cos, a, sin);
+            let m11 = self.radii.y * diff_of_products(d, cos, b, sin);
 
-            // ma * transpose(ma) = [ J L ]
-            //                      [ L K ]
-            let J = ma0 * ma0 + ma2 * ma2;
-            let K = ma1 * ma1 + ma3 * ma3;
-            let L = ma0 * ma1 + ma2 * ma3;
+            // Blinn's 2×2 SVD: decompose M into rotation (`rot_norm`) + reflection (`refl_norm`),
+            // giving `σ1 = rot_norm + refl_norm` and `σ2 = |det(M)| / σ1` (scaled by `1/σ1`
+            // before multiplying so it never overflows).
+            let sym_diag = f64::midpoint(m00, m11);
+            let anti_diag = 0.5 * (m00 - m11);
+            let sym_off = f64::midpoint(m10, m01);
+            let anti_off = 0.5 * (m10 - m01);
 
-            let JK = f64::midpoint(J, K);
-            let diff = (J - K).hypot(2.0 * L);
+            let rot_norm = sym_diag.hypot(anti_off);
+            let refl_norm = anti_diag.hypot(sym_off);
+            let s1 = rot_norm + refl_norm;
 
-            // Check if the image is (almost) a circle.
-            if diff <= EPSILON_THREE_QUARTERS * JK {
-                (Angle::zero(), Vector::splat(JK.sqrt()))
+            if s1 == 0.0 || !s1.is_finite() {
+                (Angle::zero(), Vector::zero())
             } else {
-                let l1 = JK + 0.5 * diff;
-                let det_ma = diff_of_products(ma0, ma3, ma1, ma2);
-                let l2 = if l1 > 0.0 {
-                    (det_ma * det_ma) / l1
-                } else {
+                let inv_s1 = 1.0 / s1;
+                let s2 = if self.radii.x == 0.0 || self.radii.y == 0.0 {
                     0.0
+                } else if inv_s1.is_finite() {
+                    diff_of_products(m00 * inv_s1, m11, m10 * inv_s1, m01).abs()
+                } else {
+                    // Subnormal `s1` makes `1 / s1` overflow; fall back to `|rot_norm - refl_norm|`.
+                    (rot_norm - refl_norm).abs()
                 };
-                let ax = Angle::radians(0.5 * (2.0 * L).atan2(J - K));
-                (ax, vector(l1.sqrt(), l2.sqrt()))
+                // Check if the image is (almost) a circle, matching `Arc::is_circular()`.
+                if (s1 - s2).abs() <= EVAL_ROUNDOFF_EPSILON * s1 {
+                    (Angle::zero(), Vector::splat(rot_norm.hypot(refl_norm)))
+                } else {
+                    let ax = Angle::radians(f64::midpoint(
+                        sym_off.atan2(anti_diag),
+                        anti_off.atan2(sym_diag),
+                    ));
+                    (ax, vector(s1, s2))
+                }
             }
         };
 
@@ -503,9 +525,18 @@ mod tests {
         let same_ends = super::SvgArc {
             to: point(1.0, 2.0),
             radii: vector(3.0, 3.0),
+            flags: super::ArcFlags {
+                large_arc: true,
+                sweep: true,
+            },
             ..zero_r
         };
         assert!(same_ends.is_straight_line());
+        assert_eq!(same_ends.to_arc().sweep_angle, Angle::zero());
+        assert_eq!(
+            crate::geom::curves::SignedArea::signed_area(&same_ends),
+            0.0
+        );
 
         let same_x_only = super::SvgArc {
             to: point(1.0, 6.0),

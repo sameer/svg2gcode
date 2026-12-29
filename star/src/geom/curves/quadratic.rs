@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::CubicBezierSegment;
+use super::{CubicBezierSegment, LineSegment};
 use crate::geom::{
     primitives::{Box2D, Point, Transform, Vector, point},
     traits::{BoundingBox, ParamCurve, Transformable},
@@ -17,14 +17,13 @@ pub struct QuadraticBezierSegment {
 }
 
 impl QuadraticBezierSegment {
-    fn x(&self, t: f64) -> f64 {
-        let inv = 1.0 - t;
-        inv * inv * self.from.x + 2.0 * inv * t * self.ctrl.x + t * t * self.to.x
-    }
-
-    fn y(&self, t: f64) -> f64 {
-        let inv = 1.0 - t;
-        inv * inv * self.from.y + 2.0 * inv * t * self.ctrl.y + t * t * self.to.y
+    /// Straight chord connecting `from` to `to`.
+    #[must_use]
+    pub const fn baseline(&self) -> LineSegment {
+        LineSegment {
+            from: self.from,
+            to: self.to,
+        }
     }
 
     /// Degree-elevates this quadratic Bézier to an exact equivalent cubic Bézier.
@@ -41,14 +40,11 @@ impl QuadraticBezierSegment {
 
 impl ParamCurve for QuadraticBezierSegment {
     fn sample(&self, t: f64) -> Point {
-        let inv = 1.0 - t;
-        let a = inv * inv;
-        let b = 2.0 * inv * t;
-        let c = t * t;
-        point(
-            a * self.from.x + b * self.ctrl.x + c * self.to.x,
-            a * self.from.y + b * self.ctrl.y + c * self.to.y,
-        )
+        // De Casteljau via P0811 monotonic `lerp`: guarantees exact endpoint interpolation
+        // and convex-hull containment even far from the origin.
+        self.from
+            .lerp(self.ctrl, t)
+            .lerp(self.ctrl.lerp(self.to, t), t)
     }
 
     fn derivative(&self, t: f64) -> Vector {
@@ -78,15 +74,21 @@ impl ParamCurve for QuadraticBezierSegment {
     }
 
     fn split_range(&self, t_range: Range<f64>) -> Self {
+        // Exact quadratic blossom evaluation `b(t0,t0), b(t0,t1), b(t1,t1)`:
+        // pure convex combinations (no division, preserves convex-hull containment on tiny spans).
         let t0 = t_range.start;
         let t1 = t_range.end;
-        let from = self.sample(t0);
-        let to = self.sample(t1);
-        let ctrl = self
-            .from
-            .lerp(self.ctrl, t0)
-            .lerp(self.ctrl.lerp(self.to, t0), t1);
-        Self { from, ctrl, to }
+
+        let a0 = self.from.lerp(self.ctrl, t0);
+        let a1 = self.ctrl.lerp(self.to, t0);
+        let b0 = self.from.lerp(self.ctrl, t1);
+        let b1 = self.ctrl.lerp(self.to, t1);
+
+        Self {
+            from: a0.lerp(a1, t0),
+            ctrl: a0.lerp(a1, t1),
+            to: b0.lerp(b1, t1),
+        }
     }
 
     #[inline]
@@ -111,7 +113,7 @@ impl BoundingBox for QuadraticBezierSegment {
         if denom_x != 0.0 {
             let t = (self.from.x - self.ctrl.x) / denom_x;
             if t > 0.0 && t < 1.0 {
-                let x = self.x(t);
+                let x = self.sample(t).x;
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
             }
@@ -121,7 +123,7 @@ impl BoundingBox for QuadraticBezierSegment {
         if denom_y != 0.0 {
             let t = (self.from.y - self.ctrl.y) / denom_y;
             if t > 0.0 && t < 1.0 {
-                let y = self.y(t);
+                let y = self.sample(t).y;
                 min_y = min_y.min(y);
                 max_y = max_y.max(y);
             }

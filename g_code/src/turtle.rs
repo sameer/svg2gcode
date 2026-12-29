@@ -276,10 +276,9 @@ impl Turtle for GCodeTurtle<'_> {
                         .supported_functionality()
                         .circular_interpolation
                     {
-                        for segment in FlattenWithArcs::flattened(
-                            &qbs.to_cubic(),
-                            self.arc_flattening_tolerance(),
-                        ) {
+                        for segment in
+                            FlattenWithArcs::flattened(&qbs, self.arc_flattening_tolerance())
+                        {
                             match segment {
                                 ArcOrLineSegment::Arc(arc) => {
                                     self.push_circular_interpolation(arc);

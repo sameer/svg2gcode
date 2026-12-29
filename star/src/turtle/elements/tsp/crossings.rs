@@ -72,7 +72,12 @@ impl Tour<'_> {
                         continue;
                     }
 
-                    if edge_a.line_segment().intersects(&edge_b.line_segment()) {
+                    let has_non_endpoint_crossing = edge_a
+                        .line_segment()
+                        .intersections(&edge_b.line_segment())
+                        .into_iter()
+                        .any(|(t, u)| !((t <= 0.0 || t >= 1.0) && (u <= 0.0 || u >= 1.0)));
+                    if has_non_endpoint_crossing {
                         let range = &mut to_modify[index_a.start()..=index_b.end()];
                         if range.iter().copied().any(identity) {
                             continue;

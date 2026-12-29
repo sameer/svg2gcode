@@ -148,10 +148,10 @@ mod tests {
         let c_scale = cubic.bounding_box().size().length().max(1.0);
         assert!(
             cubic
-                .fast_bounding_box()
+                .control_polygon_bounds()
                 .inflate(1e-9 * c_scale, 1e-9 * c_scale)
                 .contains_box(&cubic.bounding_box()),
-            "exact cubic bbox not contained in control-polygon fast_bounding_box"
+            "exact cubic bbox not contained in control-polygon control_polygon_bounds"
         );
         assert!(
             (cubic.derivative(0.0) - (cubic.ctrl1 - cubic.from) * 3.0).length() <= 1e-10 * c_scale
@@ -216,6 +216,127 @@ mod tests {
     }
 
     #[hegel::test]
+    fn cubic_self_intersection_is_sound_complete_and_invariant(tc: TestCase) {
+        use crate::geom::test_generators::point_in;
+
+        // Mix general cubics with explicitly planted non-symmetric loops where `B(t1) == B(t2)`.
+        let (cubic, planted) = if tc.draw(hegel::generators::booleans()) {
+            let t1 = tc.draw(coord(0.05, 0.70));
+            let t2 = tc.draw(coord(t1 + 0.10, 0.95));
+            let from = tc.draw(point_in(BOUNDS));
+            let to = tc.draw(point_in(BOUNDS));
+            let other = tc.draw(point_in(BOUNDS));
+            let w0 = |t: f64| (1.0 - t).powi(3);
+            let w1 = |t: f64| 3.0 * (1.0 - t).powi(2) * t;
+            let w2 = |t: f64| 3.0 * (1.0 - t) * t.powi(2);
+            let w3 = |t: f64| t.powi(3);
+            let dw1 = w1(t2) - w1(t1);
+            let dw2 = w2(t2) - w2(t1);
+            let cbs = if dw2.abs() >= dw1.abs() {
+                let rhs = (from - Point::zero()) * (w0(t1) - w0(t2))
+                    + (other - Point::zero()) * (w1(t1) - w1(t2))
+                    + (to - Point::zero()) * (w3(t1) - w3(t2));
+                CubicBezierSegment {
+                    from,
+                    ctrl1: other,
+                    ctrl2: Point::zero() + rhs / dw2,
+                    to,
+                }
+            } else {
+                let rhs = (from - Point::zero()) * (w0(t1) - w0(t2))
+                    + (other - Point::zero()) * (w2(t1) - w2(t2))
+                    + (to - Point::zero()) * (w3(t1) - w3(t2));
+                CubicBezierSegment {
+                    from,
+                    ctrl1: Point::zero() + rhs / dw1,
+                    ctrl2: other,
+                    to,
+                }
+            };
+            (cbs, Some((t1, t2)))
+        } else {
+            (tc.draw(cubic_bezier(BOUNDS)), None)
+        };
+
+        let size = cubic.bounding_box().size().length().max(1.0);
+        let found = cubic.self_intersection();
+
+        if let Some((t1, t2)) = found {
+            tc.event("self_intersection/found");
+            assert!(
+                (0.0..=1.0).contains(&t1) && (0.0..=1.0).contains(&t2) && t1 < t2,
+                "invalid self-intersection ordering ({t1}, {t2})"
+            );
+            assert!(
+                !(t1 <= 1e-8 && t2 >= 1.0 - 1e-8),
+                "teardrop closure ({t1}, {t2}) must not be reported as self-intersection"
+            );
+            let err = (cubic.sample(t1) - cubic.sample(t2)).length();
+            assert!(
+                err <= 1e-7 * size,
+                "unsound self-intersection ({t1}, {t2}): err={err:e} for {cubic:?}"
+            );
+            // Loop-Blinn trichotomy: a non-cusp loop has no real inflections.
+            if t2 - t1 > 1e-3 {
+                assert!(
+                    cubic.inflections().is_empty(),
+                    "loop cubic ({t1}, {t2}) unexpectedly reported inflections {:?}: {cubic:?}",
+                    cubic.inflections()
+                );
+            }
+
+            // Reversal and affine invariance on well-conditioned transverse self-crossings
+            // away from the `(0.0, 1.0)` teardrop boundary cutoff.
+            let v1 = cubic.derivative(t1);
+            let v2 = cubic.derivative(t2);
+            let is_transverse = v1.cross(v2).abs() > 1e-4 * v1.length() * v2.length();
+            let away_from_teardrop = !(t1 <= 1e-3 && t2 >= 1.0 - 1e-3);
+            if is_transverse && away_from_teardrop {
+                let rev = cubic.reversed().self_intersection();
+                assert!(
+                    matches!(rev, Some((rt1, rt2)) if (rt1 - (1.0 - t2)).abs() <= 1e-5 && (rt2 - (1.0 - t1)).abs() <= 1e-5),
+                    "reversal mismatch: orig=({t1}, {t2}), rev={rev:?} for {cubic:?}"
+                );
+
+                let aff = tc.draw(affine_transform(3.0, 50.0));
+                let bbox_size = cubic.bounding_box().size().length();
+                let shift_scale = aff.m31.abs().max(aff.m32.abs()).max(1.0);
+                // Only assert affine translation invariance when the cubic isn't absorbed into
+                // translation ULP noise (e.g. a `1e-96` curve shifted by `+1.0`).
+                if bbox_size >= 1e-4 * shift_scale {
+                    let moved = cubic.transformed(&aff).self_intersection();
+                    assert!(
+                        matches!(moved, Some((mt1, mt2)) if (mt1 - t1).abs() <= 1e-5 && (mt2 - t2).abs() <= 1e-5),
+                        "affine transform mismatch: orig=({t1}, {t2}), moved={moved:?} for {cubic:?}"
+                    );
+                }
+            }
+        } else {
+            tc.event("self_intersection/none");
+        }
+
+        // Completeness on planted non-degenerate loops.
+        if let Some((pt1, pt2)) = planted {
+            let d0 = cubic.ctrl1 - cubic.from;
+            let d1 = cubic.ctrl2 - cubic.ctrl1;
+            let d2 = cubic.to - cubic.ctrl2;
+            let c_scale = d0
+                .cross(d1)
+                .abs()
+                .max(d0.cross(d2).abs())
+                .max(d1.cross(d2).abs());
+            let ext = d0.length().max(d1.length()).max(d2.length());
+            if ext > 1e-3 && c_scale > 1e-4 * ext * ext {
+                tc.event("self_intersection/planted_checked");
+                assert!(
+                    matches!(found, Some((t1, t2)) if (t1 - pt1).abs() <= 1e-5 && (t2 - pt2).abs() <= 1e-5),
+                    "missed planted self-intersection ({pt1}, {pt2}) for {cubic:?}: got {found:?}"
+                );
+            }
+        }
+    }
+
+    #[hegel::test]
     fn svg_arc_roundtrip_and_affine_transform(tc: TestCase) {
         let arc_svg: SvgArc = tc.draw(svg_arc(BOUNDS));
         match (arc_svg.flags.large_arc, arc_svg.flags.sweep) {
@@ -228,10 +349,34 @@ mod tests {
 
         // 1. SvgArc -> Arc -> SvgArc roundtrip preserves geometry
         // (antipodal semicircles have O(sqrt(eps)) conditioning in sqrt(1 - lambda)).
-        let roundtrip = arc_svg.to_arc().to_svg_arc();
+        let arc = arc_svg.to_arc();
+        let roundtrip = arc.to_svg_arc();
         let scale = arc_svg.bounding_box().size().length().max(1.0);
+        assert!((roundtrip.to_arc().sample(t) - arc.sample(t)).length() <= 1e-5 * scale);
+
+        // 1b. Center-parameterized Arc -> SvgArc -> Arc roundtrip also preserves orientation
+        // under signed / opposite-sign radii (`rx * ry < 0` reflection).
+        let sx = if tc.draw(hegel::generators::booleans()) {
+            1.0
+        } else {
+            -1.0
+        };
+        let sy = if tc.draw(hegel::generators::booleans()) {
+            1.0
+        } else {
+            -1.0
+        };
+        let signed_arc = super::Arc {
+            radii: crate::geom::primitives::vector(arc.radii.x * sx, arc.radii.y * sy),
+            ..arc
+        };
+        if sx * sy < 0.0 {
+            tc.event("arc_roundtrip/reflected_radii");
+        }
+        let signed_rt = signed_arc.to_svg_arc().to_arc();
         assert!(
-            (roundtrip.to_arc().sample(t) - arc_svg.to_arc().sample(t)).length() <= 1e-5 * scale
+            (signed_rt.sample(t) - signed_arc.sample(t)).length() <= 1e-5 * scale,
+            "signed-radius Arc roundtrip mismatch: signed_arc={signed_arc:?}, rt={signed_rt:?}"
         );
 
         // 2. Under similarity transform, parameterization commutes pointwise

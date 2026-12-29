@@ -12,58 +12,66 @@ use crate::geom::primitives::Point;
 /// <https://en.wikipedia.org/wiki/Green%27s_theorem#Area_calculation>
 /// <https://en.wikipedia.org/wiki/Shoelace_formula>
 pub trait SignedArea {
-    /// Returns `½ ∫ (x dy − y dx)` along this directed curve segment.
+    /// Returns `½ ∫ ((x − ox) dy − (y − oy) dx)` along this directed curve segment relative to
+    /// `origin = (ox, oy)`. Shifting a closed loop by one of its vertices avoids catastrophic
+    /// shoelace cancellation when the loop is far from `(0, 0)`.
     #[must_use]
-    fn signed_area(&self) -> f64;
-}
+    fn signed_area_relative_to(&self, origin: Point) -> f64;
 
-#[inline]
-fn point_cross(a: Point, b: Point) -> f64 {
-    a.to_vector().cross(b.to_vector())
+    /// Returns `½ ∫ (x dy − y dx)` along this directed curve segment relative to `(0, 0)`.
+    #[must_use]
+    fn signed_area(&self) -> f64 {
+        self.signed_area_relative_to(Point::zero())
+    }
 }
 
 impl SignedArea for LineSegment {
     #[inline]
-    fn signed_area(&self) -> f64 {
-        0.5 * point_cross(self.from, self.to)
+    fn signed_area_relative_to(&self, origin: Point) -> f64 {
+        0.5 * (self.from - origin).cross(self.to - origin)
     }
 }
 
 impl SignedArea for QuadraticBezierSegment {
-    fn signed_area(&self) -> f64 {
-        0.5 * ((2.0 / 3.0) * point_cross(self.from, self.ctrl)
-            + (1.0 / 3.0) * point_cross(self.from, self.to)
-            + (2.0 / 3.0) * point_cross(self.ctrl, self.to))
+    fn signed_area_relative_to(&self, origin: Point) -> f64 {
+        let p0 = self.from - origin;
+        let p1 = self.ctrl - origin;
+        let p2 = self.to - origin;
+        0.5 * ((2.0 / 3.0) * p0.cross(p1) + (1.0 / 3.0) * p0.cross(p2) + (2.0 / 3.0) * p1.cross(p2))
     }
 }
 
 impl SignedArea for CubicBezierSegment {
-    fn signed_area(&self) -> f64 {
-        0.5 * (6.0 * point_cross(self.from, self.ctrl1)
-            + 3.0 * point_cross(self.from, self.ctrl2)
-            + point_cross(self.from, self.to)
-            + 3.0 * point_cross(self.ctrl1, self.ctrl2)
-            + 3.0 * point_cross(self.ctrl1, self.to)
-            + 6.0 * point_cross(self.ctrl2, self.to))
+    fn signed_area_relative_to(&self, origin: Point) -> f64 {
+        let p0 = self.from - origin;
+        let p1 = self.ctrl1 - origin;
+        let p2 = self.ctrl2 - origin;
+        let p3 = self.to - origin;
+        0.5 * (6.0 * p0.cross(p1)
+            + 3.0 * p0.cross(p2)
+            + p0.cross(p3)
+            + 3.0 * p1.cross(p2)
+            + 3.0 * p1.cross(p3)
+            + 6.0 * p2.cross(p3))
             / 10.0
     }
 }
 
 impl SignedArea for Arc {
-    fn signed_area(&self) -> f64 {
+    fn signed_area_relative_to(&self, origin: Point) -> f64 {
         f64::midpoint(
             self.radii.x * self.radii.y * self.sweep_angle.radians,
-            self.center.to_vector().cross(self.to() - self.from()),
+            (self.center - origin).cross(self.to() - self.from()),
         )
     }
 }
 
 impl SignedArea for SvgArc {
-    fn signed_area(&self) -> f64 {
+    fn signed_area_relative_to(&self, origin: Point) -> f64 {
         let arc = self.to_arc();
         f64::midpoint(
             arc.radii.x * arc.radii.y * arc.sweep_angle.radians,
-            arc.center.to_vector().cross(self.to - self.from),
+            (arc.center - origin).cross(self.to - self.from),
         )
     }
 }
@@ -91,13 +99,17 @@ mod tests {
     }
 
     impl LoopSeg {
-        fn area(&self) -> f64 {
+        fn area_relative_to(&self, origin: Point) -> f64 {
             match self {
-                Self::Line(s) => s.signed_area(),
-                Self::Quad(s) => s.signed_area(),
-                Self::Cubic(s) => s.signed_area(),
-                Self::Arc(s) => s.signed_area(),
+                Self::Line(s) => s.signed_area_relative_to(origin),
+                Self::Quad(s) => s.signed_area_relative_to(origin),
+                Self::Cubic(s) => s.signed_area_relative_to(origin),
+                Self::Arc(s) => s.signed_area_relative_to(origin),
             }
+        }
+
+        fn area(&self) -> f64 {
+            self.area_relative_to(Point::zero())
         }
 
         fn transformed(&self, t: &Transform) -> Self {
@@ -215,6 +227,21 @@ mod tests {
         assert!(
             (area - poly_area).abs() <= shoelace_tol,
             "shoelace mismatch: exact={area}, poly={poly_area}, tol={shoelace_tol}"
+        );
+
+        // 4. Origin-shifted signed area avoids catastrophic shoelace cancellation far from (0, 0).
+        let big_shift = crate::geom::primitives::Transform::translation(1e7, -1e7);
+        let shifted_segs: Vec<LoopSeg> = segs.iter().map(|s| s.transformed(&big_shift)).collect();
+        let shifted_origin = shifted_segs
+            .first()
+            .map_or(Point::zero(), |s| s.sample(0.0));
+        let shifted_area: f64 = shifted_segs
+            .iter()
+            .map(|s| s.area_relative_to(shifted_origin))
+            .sum();
+        assert!(
+            (shifted_area - area).abs() <= 1e-4 * bbox_area.max(scale),
+            "far-origin relative signed area mismatch: shifted={shifted_area}, orig={area}"
         );
     }
 

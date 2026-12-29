@@ -194,7 +194,7 @@ pub fn svg_to_turtle<T: Turtle>(
             .into_inner()
             // Include the origin so drawings within the page keep their layout.
             .map_or_else(Box2D::default, |bb| {
-                Box2D::from_points([Point::zero(), bb.min, bb.max])
+                Box2D::from_points(Point::zero(), [bb.min, bb.max])
             })
     };
 

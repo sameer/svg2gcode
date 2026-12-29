@@ -15,15 +15,11 @@ impl Box2D {
         Self { min, max }
     }
 
-    /// Returns the tightest bounding box enclosing `points`, or the zero box if empty.
-    pub fn from_points(points: impl IntoIterator<Item = Point>) -> Self {
-        let mut iter = points.into_iter();
-        let Some(first) = iter.next() else {
-            return Self::new(Point::zero(), Point::zero());
-        };
+    /// Returns the tightest bounding box enclosing `first` and all points in `rest`.
+    pub fn from_points(first: Point, rest: impl IntoIterator<Item = Point>) -> Self {
         let mut min = first;
         let mut max = first;
-        for pt in iter {
+        for pt in rest {
             min = min.min(pt);
             max = max.max(pt);
         }
@@ -145,10 +141,10 @@ mod tests {
 
     #[test]
     fn box2d_degenerate_contracts() {
-        let empty = Box2D::from_points([]);
-        assert_eq!(empty, Box2D::new(Point::zero(), Point::zero()));
-        assert!(empty.is_empty());
-        assert_eq!(empty.area(), 0.0);
+        let single = Box2D::from_points(point(3.0, 4.0), []);
+        assert_eq!(single, Box2D::new(point(3.0, 4.0), point(3.0, 4.0)));
+        assert!(single.is_empty());
+        assert_eq!(single.area(), 0.0);
 
         let inverted = Box2D::new(point(5.0, 5.0), point(2.0, 3.0));
         assert!(inverted.is_empty());
@@ -241,7 +237,7 @@ mod tests {
 
         // from_points soundness & tightness
         let pts = [p, a.min, a.max, b.min, b.max];
-        let fp = Box2D::from_points(pts);
+        let fp = Box2D::from_points(p, [a.min, a.max, b.min, b.max]);
         for pt in pts {
             assert!(fp.contains_inclusive(pt));
         }
