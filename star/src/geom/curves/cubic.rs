@@ -4,7 +4,8 @@ use smallvec::SmallVec;
 
 use super::{LineSegment, roots::solve_quadratic};
 use crate::geom::{
-    primitives::{Box2D, Point, Transform, Vector, point},
+    EPS_POW_2_3, EVAL_ROUNDOFF_EPSILON, POLY_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    primitives::{Box2D, Point, Transform, Vector, diff_of_products, point},
     traits::{BoundingBox, ParamCurve, Transformable},
 };
 
@@ -21,26 +22,6 @@ pub struct CubicBezierSegment {
 }
 
 impl CubicBezierSegment {
-    fn x(&self, t: f64) -> f64 {
-        let inv = 1.0 - t;
-        let inv2 = inv * inv;
-        let t2 = t * t;
-        inv2 * inv * self.from.x
-            + 3.0 * inv2 * t * self.ctrl1.x
-            + 3.0 * inv * t2 * self.ctrl2.x
-            + t2 * t * self.to.x
-    }
-
-    fn y(&self, t: f64) -> f64 {
-        let inv = 1.0 - t;
-        let inv2 = inv * inv;
-        let t2 = t * t;
-        inv2 * inv * self.from.y
-            + 3.0 * inv2 * t * self.ctrl1.y
-            + 3.0 * inv * t2 * self.ctrl2.y
-            + t2 * t * self.to.y
-    }
-
     /// Straight chord connecting `from` to `to`.
     #[must_use]
     pub const fn baseline(&self) -> LineSegment {
@@ -79,24 +60,31 @@ impl CubicBezierSegment {
         Box2D::new(point(min_x, min_y), point(max_x, max_y))
     }
 
+    /// Symmetric Bernstein-basis edge cross products `(Δ₀×Δ₁, Δ₀×Δ₂, Δ₁×Δ₂)` for
+    /// `Δ₀ = ctrl1 - from`, `Δ₁ = ctrl2 - ctrl1`, `Δ₂ = to - ctrl2`.
+    #[inline]
+    fn edge_cross_products(&self) -> (f64, f64, f64) {
+        let d0 = self.ctrl1 - self.from;
+        let d1 = self.ctrl2 - self.ctrl1;
+        let d2 = self.to - self.ctrl2;
+        (d0.cross(d1), d0.cross(d2), d1.cross(d2))
+    }
+
     /// Returns all inflection parameters `t` in `(0, 1)` in ascending order.
     ///
     /// <https://en.wikipedia.org/wiki/Inflection_point>
     #[must_use]
     pub fn inflections(&self) -> SmallVec<[f64; 2]> {
-        // B'(t) × B''(t) = 0 reduces to a quadratic in t.
-        // Express curve in power basis relative to `from`:
-        //   a = ctrl1 - from
-        //   b = ctrl2 - 2*ctrl1 + from
-        //   c = to - 3*ctrl2 + 3*ctrl1 - from
-        // Then B'(t) × B''(t) ∝ (b × c) t² + (a × c) t + (a × b) = 0.
-        let a = self.ctrl1 - self.from;
-        let b = (self.ctrl2 - self.ctrl1) - a;
-        let c = (self.to - self.ctrl2) - (self.ctrl2 - self.ctrl1) - b;
+        // Symmetric Bernstein-form curvature numerator using adjacent control edges:
+        //   B'(t) × B''(t) = 18 * [(1-t)²·c0 + t(1-t)·c1 + t²·c2]
+        //                  = 18 * [(c0 - c1 + c2)·t² + (c1 - 2·c0)·t + c0] = 0.
+        // Using the three edge cross products directly preserves exact reversal symmetry
+        // and avoids 2nd/3rd finite-difference cancellation.
+        let (c0, c1, c2) = self.edge_cross_products();
 
-        let qa = b.cross(c);
-        let qb = a.cross(c);
-        let qc = a.cross(b);
+        let qa = (c0 + c2) - c1;
+        let qb = c1 - 2.0 * c0;
+        let qc = c0;
 
         let mut roots: SmallVec<[f64; 2]> = solve_quadratic(qa, qb, qc)
             .into_iter()
@@ -109,21 +97,128 @@ impl CubicBezierSegment {
         }
         roots
     }
+
+    /// Returns the unique self-intersection parameter pair `(t1, t2)` with `0.0 <= t1 < t2 <= 1.0`
+    /// where `self.sample(t1) == self.sample(t2)`, or `None` if the cubic does not self-intersect
+    /// (excluding trivial endpoint closure `(0.0, 1.0)` of a simple closed teardrop loop).
+    ///
+    /// Uses the closed-form Loop & Blinn (2005) / Wang (1981) invariant quadratic from the
+    /// symmetric edge cross products `(c0, c1, c2)`, followed by 2D Newton polishing.
+    #[must_use]
+    pub fn self_intersection(&self) -> Option<(f64, f64)> {
+        let d0 = self.ctrl1 - self.from;
+        let d1 = self.ctrl2 - self.ctrl1;
+        let d2 = self.to - self.ctrl2;
+        let extent = d0.length().max(d1.length()).max(d2.length());
+        if extent == 0.0 || !extent.is_finite() {
+            return None;
+        }
+
+        let (c0, c1, c2) = self.edge_cross_products();
+        let c_scale = c0.abs().max(c1.abs()).max(c2.abs());
+        if c_scale == 0.0
+            || !c_scale.is_finite()
+            || c_scale / extent <= POLY_ROUNDOFF_EPSILON * extent
+        {
+            return None;
+        }
+
+        let inv_c = 1.0 / c_scale;
+        if !inv_c.is_finite() {
+            return None;
+        }
+        let u0 = c0 * inv_c;
+        let u1 = c1 * inv_c;
+        let u2 = c2 * inv_c;
+        let u_d = (u0 + u2) - u1;
+        if u_d.abs() <= POLY_ROUNDOFF_EPSILON {
+            return None;
+        }
+
+        // Factoring `(t2 - t1)` out of `B(t2) - B(t1) = 0` yields:
+        //   t1 + t2 = (2*u0 - u1) / u_d,  (t2 - t1)² = 3 * (4*u0*u2 - u1²) / u_d².
+        // Strictly positive discriminant corresponds to a loop (vs. serpentine or cusp).
+        let disc_num = diff_of_products(4.0 * u0, u2, u1, u1);
+        if disc_num <= 0.0 || !disc_num.is_finite() {
+            return None;
+        }
+
+        let mid = (2.0 * u0 - u1) / (2.0 * u_d);
+        let half_diff = (3.0 * disc_num).sqrt() / (2.0 * u_d.abs());
+        let mut t1 = mid - half_diff;
+        let mut t2 = mid + half_diff;
+        if !t1.is_finite()
+            || !t2.is_finite()
+            || t1 < -SQRT_EPSILON
+            || t2 > 1.0 + SQRT_EPSILON
+            || t2 - t1 <= SQRT_EPSILON
+        {
+            return None;
+        }
+
+        // 2D Newton polish on `F(t1, t2) = B(t1) - B(t2) = 0` to recover full machine accuracy.
+        for _ in 0..4 {
+            let f = self.sample(t1) - self.sample(t2);
+            let j1 = self.derivative(t1);
+            let j2 = -self.derivative(t2);
+            let det = j1.cross(j2);
+            if det.abs() <= f64::EPSILON * SQRT_EPSILON * j1.length() * j2.length() {
+                break;
+            }
+            let dt1 = -f.cross(j2) / det;
+            let dt2 = -j1.cross(f) / det;
+            if !dt1.is_finite() || !dt2.is_finite() {
+                break;
+            }
+            let n1 = t1 + dt1;
+            let n2 = t2 + dt2;
+            if (self.sample(n1) - self.sample(n2)).square_length() < f.square_length() {
+                t1 = n1;
+                t2 = n2;
+            }
+            if dt1.abs().max(dt2.abs()) <= 4.0 * f64::EPSILON {
+                break;
+            }
+        }
+
+        if t1 < -SQRT_EPSILON || t2 > 1.0 + SQRT_EPSILON {
+            return None;
+        }
+        let t1 = t1.clamp(0.0, 1.0);
+        let t2 = t2.clamp(0.0, 1.0);
+        // Reject cusps (`t1 ≈ t2`) and simple closed teardrop endpoint closure `(0.0, 1.0)`.
+        if t2 - t1 <= SQRT_EPSILON || (t1 <= SQRT_EPSILON && t2 >= 1.0 - SQRT_EPSILON) {
+            return None;
+        }
+
+        let coord_scale = self
+            .from
+            .x
+            .abs()
+            .max(self.from.y.abs())
+            .max(self.ctrl1.x.abs())
+            .max(self.ctrl1.y.abs())
+            .max(self.ctrl2.x.abs())
+            .max(self.ctrl2.y.abs())
+            .max(self.to.x.abs())
+            .max(self.to.y.abs());
+        let residual_tol = (EPS_POW_2_3 * extent).max(EVAL_ROUNDOFF_EPSILON * coord_scale);
+        if (self.sample(t1) - self.sample(t2)).length() <= residual_tol {
+            Some((t1, t2))
+        } else {
+            None
+        }
+    }
 }
 
 impl ParamCurve for CubicBezierSegment {
     fn sample(&self, t: f64) -> Point {
-        let inv = 1.0 - t;
-        let inv2 = inv * inv;
-        let t2 = t * t;
-        let w0 = inv2 * inv;
-        let w1 = 3.0 * inv2 * t;
-        let w2 = 3.0 * inv * t2;
-        let w3 = t2 * t;
-        point(
-            w0 * self.from.x + w1 * self.ctrl1.x + w2 * self.ctrl2.x + w3 * self.to.x,
-            w0 * self.from.y + w1 * self.ctrl1.y + w2 * self.ctrl2.y + w3 * self.to.y,
-        )
+        // De Casteljau via P0811 monotonic `lerp`: guarantees exact endpoint interpolation
+        // and convex-hull containment even far from the origin.
+        let a0 = self.from.lerp(self.ctrl1, t);
+        let a1 = self.ctrl1.lerp(self.ctrl2, t);
+        let a2 = self.ctrl2.lerp(self.to, t);
+        a0.lerp(a1, t).lerp(a1.lerp(a2, t), t)
     }
 
     fn derivative(&self, t: f64) -> Vector {
@@ -217,7 +312,7 @@ impl BoundingBox for CubicBezierSegment {
         let bx = 2.0 * (d1x - d0x);
         for t in solve_quadratic(ax, bx, d0x) {
             if t > 0.0 && t < 1.0 {
-                let x = self.x(t);
+                let x = self.sample(t).x;
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
             }
@@ -230,7 +325,7 @@ impl BoundingBox for CubicBezierSegment {
         let by = 2.0 * (d1y - d0y);
         for t in solve_quadratic(ay, by, d0y) {
             if t > 0.0 && t < 1.0 {
-                let y = self.y(t);
+                let y = self.sample(t).y;
                 min_y = min_y.min(y);
                 max_y = max_y.max(y);
             }

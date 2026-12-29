@@ -22,7 +22,7 @@ use crate::geom::{
     curves::{
         CubicBezierSegment, LineSegment, QuadraticBezierSegment,
         roots::{
-            bernstein_elevate, bernstein_mul, solve_bernstein_on_unit_interval, solve_cubic,
+            bernstein_elevate, bernstein_mul, solve_bernstein_on_unit_interval, solve_cubic_on,
             solve_quadratic,
         },
     },
@@ -207,7 +207,7 @@ impl BezierCurve for CubicBezierSegment {
         let a = -d0 + 3.0 * d1 - 3.0 * d2 + d3;
         let b = 3.0 * (d0 - 2.0 * d1 + d2);
         let c = 3.0 * (d1 - d0);
-        solve_cubic(a, b, c, d0)
+        solve_cubic_on(a, b, c, d0, -SQRT_EPSILON, 1.0 + SQRT_EPSILON)
     }
 
     fn params_at_point(&self, target: Point) -> SmallVec<[f64; 6]> {
@@ -221,11 +221,13 @@ impl BezierCurve for CubicBezierSegment {
         if max_norm == 0.0 {
             return roots;
         }
+        let lo = -CANDIDATE_PARAM_MARGIN;
+        let hi = 1.0 + CANDIDATE_PARAM_MARGIN;
         if x_norm > POLY_ROUNDOFF_EPSILON * max_norm {
-            roots.extend(solve_cubic(p.c3.x, p.c2.x, p.c1.x, c0.x));
+            roots.extend(solve_cubic_on(p.c3.x, p.c2.x, p.c1.x, c0.x, lo, hi));
         }
         if y_norm > POLY_ROUNDOFF_EPSILON * max_norm {
-            roots.extend(solve_cubic(p.c3.y, p.c2.y, p.c1.y, c0.y));
+            roots.extend(solve_cubic_on(p.c3.y, p.c2.y, p.c1.y, c0.y, lo, hi));
         }
         filter_and_dedup_params(self, target, roots)
     }
@@ -517,7 +519,7 @@ fn intersect_collinear_with_curve<C1: BezierCurve, C2: BezierCurve>(
     // wholly on `norm2`. By Bézout's theorem, a line and a non-collinear quadratic/cubic can meet
     // in at most 3 points, so 4 interior points of `norm1` on `norm2` certify coincidence.
     if max_dist <= SQRT_EPSILON
-        && is_coincident_subcurve(norm2, norm1, eps, |pt| norm2.params_at_point(pt))
+        && is_coincident_overlap(norm2, norm1, eps, |pt| norm2.params_at_point(pt))
     {
         return smallvec![];
     }
@@ -549,21 +551,56 @@ fn intersect_collinear_with_curve<C1: BezierCurve, C2: BezierCurve>(
     )
 }
 
-/// Checks whether `norm2` lies on `norm1` within `eps` at four interior sample
-/// points (used to disambiguate skinny coincident curves from tiny non-coincident curves when
-/// the Bézout determinant is near the forward roundoff floor).
-fn is_coincident_subcurve<C1: ParamCurve, C2: ParamCurve>(
+/// Checks whether `norm1` and `norm2` share a positive-length overlapping coincident sub-interval
+/// inside `[0, 1] × [0, 1]` (covering full coincidence, proper subcurves, and partial overlaps
+/// such as those created by `intersect_beziers_with_zoom`), while preserving single-endpoint
+/// contacts and rejecting distinct curves via 10 interior samples (> the 3×3 = 9 Bézout bound).
+fn is_coincident_overlap<C1: BezierCurve, C2: BezierCurve>(
     norm1: &C1,
     norm2: &C2,
     eps: f64,
     invert_c1: impl Fn(Point) -> SmallVec<[f64; 6]>,
 ) -> bool {
     let eps_sq = eps * eps;
-    [0.1, 0.37, 0.63, 0.9].into_iter().all(|u| {
-        let p = norm2.sample(u);
-        invert_c1(p)
-            .into_iter()
-            .any(|t| (norm1.sample(t) - p).square_length() <= eps_sq)
+    let point_on_c1 = |p: Point| {
+        invert_c1(p).into_iter().any(|t| {
+            (-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&t)
+                && (norm1.sample(t.clamp(0.0, 1.0)) - p).square_length() <= eps_sq
+        })
+    };
+
+    // Find the overlap span `[u_min, u_max] ⊆ [0, 1]` on `norm2` from matched endpoints of
+    // either curve (every overlapping interval of two smooth curves is bounded by endpoints).
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    for u_end in [0.0, 1.0] {
+        if point_on_c1(norm2.sample(u_end)) {
+            u_min = u_min.min(u_end);
+            u_max = u_max.max(u_end);
+        }
+    }
+    for t_end in [0.0, 1.0] {
+        let p = norm1.sample(t_end);
+        for u in norm2.params_at_point(p) {
+            if (-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&u) {
+                let uc = u.clamp(0.0, 1.0);
+                if (norm2.sample(uc) - p).square_length() <= eps_sq {
+                    u_min = u_min.min(uc);
+                    u_max = u_max.max(uc);
+                }
+            }
+        }
+    }
+
+    if !u_min.is_finite() || !u_max.is_finite() || u_max - u_min <= SQRT_EPSILON {
+        return false;
+    }
+
+    // Verify 10 strictly interior samples across `[u_min, u_max]` (strictly exceeding the
+    // 3×3 = 9 Bézout bound so two distinct curves can never pass).
+    (1..=10).all(|k| {
+        let u = u_min + (f64::from(k) / 11.0) * (u_max - u_min);
+        point_on_c1(norm2.sample(u))
     })
 }
 
@@ -577,7 +614,8 @@ struct BezoutDet {
 
 impl BezoutDet {
     /// Builds the 2×2 Bézout resultant determinant `det(M_2(C_2(u)))` in Bernstein basis for
-    /// a normalized QBS `p` against `ctrl2` (degree 2 or 3).
+    /// a normalized QBS `p` against `ctrl2` (degree 2 or 3). Keeping `c2` explicitly factored in
+    /// Row 0 avoids `O(1 / |c2|)` cancellation on nearly-straight quadratics.
     fn from_qbs(p: &QbsPower, ctrl2: &[Point], target_deg: usize, norm_roundoff: f64) -> Self {
         let l21 = p.c2.cross(p.c1);
         let qbs_scale = p.c2.length().max(p.c1.length());
@@ -623,7 +661,7 @@ impl BezoutDet {
         let eps = EPS_POW_2_3.max(norm_roundoff);
         let det_max = self.coeffs.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         let coincident_tol = (eps * self.term_scale).max(self.coincident_floor);
-        if det_max <= coincident_tol && is_coincident_subcurve(c1, c2, eps, &params_c1) {
+        if det_max <= coincident_tol && is_coincident_overlap(c1, c2, eps, &params_c1) {
             return smallvec![];
         }
 
@@ -811,7 +849,10 @@ impl Intersections<QuadraticBezierSegment> for CubicBezierSegment {
 ///        [ l_31     l_30(p) + l_21  l_20(p) ]
 ///        [ l_30(p)  l_20(p)       l_10(p) ]
 /// ```
-/// `det(M(n2(u))) = 0` is a degree-9 Bernstein polynomial on `[0, 1]`.
+/// Keeping `c3` explicitly factored in Row 0 avoids catastrophic `O(1 / |c3|)` cancellation on
+/// near-quadratic cubics (where a pure Bernstein-entry matrix loses up to 14 digits).
+/// Expanding `det(M(n2(u))) = 0` directly in Bernstein basis gives a well-conditioned
+/// degree-9 polynomial on `[0, 1]`.
 fn implicit_cbs_intersections(
     n1: &CubicBezierSegment,
     n2: &CubicBezierSegment,

@@ -632,7 +632,7 @@ pub(in crate::geom) mod tests {
     }
 
     /// Returns all parameters `t ∈ (0, 1)` where `arc` crosses a principal axis (`k · π/2`).
-    fn arc_axis_ts(arc: &super::Arc) -> Vec<f64> {
+    pub(super) fn arc_axis_ts(arc: &super::Arc) -> Vec<f64> {
         let sweep = arc.sweep_angle.radians;
         if sweep == 0.0 || !sweep.is_finite() {
             return Vec::new();
@@ -660,7 +660,7 @@ pub(in crate::geom) mod tests {
     /// Returns the parabola apex parameter `t ∈ (0, 1)` for a quadratic Bézier (if any),
     /// ensuring `ref_pts` never steps over a skinny hairpin apex or turns a golden-section
     /// bracket bimodal.
-    fn qbs_apex_ts(qbs: &super::QuadraticBezierSegment) -> Vec<f64> {
+    pub(super) fn qbs_apex_ts(qbs: &super::QuadraticBezierSegment) -> Vec<f64> {
         let d0 = qbs.ctrl - qbs.from;
         let d2 = (qbs.to - qbs.ctrl) - d0;
         let d2_sq = d2.square_length();
@@ -674,7 +674,7 @@ pub(in crate::geom) mod tests {
     }
 
     /// Returns critical parameters `t ∈ (0, 1)` (inflections and coordinate extrema) for a CBS.
-    fn cbs_critical_ts(cbs: &super::CubicBezierSegment) -> Vec<f64> {
+    pub(super) fn cbs_critical_ts(cbs: &super::CubicBezierSegment) -> Vec<f64> {
         let mut ts: Vec<f64> = cbs.inflections().into_iter().collect();
         for (p0, p1, p2, p3) in [
             (cbs.from.x, cbs.ctrl1.x, cbs.ctrl2.x, cbs.to.x),

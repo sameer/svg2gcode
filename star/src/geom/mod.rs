@@ -318,6 +318,8 @@ mod tests {
             let _ = black_box(line.bounding_box());
             let _ = black_box(quad.bounding_box());
             let _ = black_box(cubic.bounding_box());
+            let _ = black_box(cubic.inflections());
+            let _ = black_box(cubic.self_intersection());
             let _ = black_box(svg_arc.bounding_box());
             let _ = black_box(line.signed_area());
             let _ = black_box(quad.signed_area());

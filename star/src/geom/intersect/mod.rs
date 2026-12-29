@@ -817,91 +817,130 @@ mod tests {
             (c, s)
         };
 
-        let (raw_c1, raw_c2) = if tc.draw(
+        let (raw_c1, raw_c2) = match tc.draw(
             hegel::generators::integers::<u8>()
                 .min_value(0)
                 .max_value(9),
-        ) == 0
-        {
-            // Dedicated circle × circle regime to ensure `intersect_circles` crossing paths are hit.
-            let mk_circle = |tc: &hegel::TestCase| -> TestCurve {
-                use core::f64::consts::{PI, TAU};
+        ) {
+            0 => {
+                // Dedicated circle × circle regime to ensure `intersect_circles` crossing paths are hit.
+                let mk_circle = |tc: &hegel::TestCase| -> TestCurve {
+                    use core::f64::consts::{PI, TAU};
 
-                use crate::geom::{
-                    curves::Arc,
-                    primitives::vector,
-                    test_generators::{MIN_LEN, point_in},
+                    use crate::geom::{
+                        curves::Arc,
+                        primitives::vector,
+                        test_generators::{MIN_LEN, point_in},
+                    };
+
+                    let r = tc.draw(coord(0.5, 15.0));
+                    let start = Angle::radians(tc.draw(coord(0.0, TAU)));
+                    let sign = if tc.draw(hegel::generators::booleans()) {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let sweep = Angle::radians(sign * tc.draw(coord(0.2, TAU - 0.2)));
+                    let center = tc.draw(point_in(BOUNDS));
+                    let mut arc = Arc {
+                        center,
+                        radii: vector(r, r),
+                        start_angle: start,
+                        sweep_angle: sweep,
+                        x_rotation: Angle::zero(),
+                    };
+                    if (arc.to() - arc.from()).length() < MIN_LEN {
+                        arc.sweep_angle = Angle::radians(sign * PI);
+                    }
+                    TestCurve::Arc(arc.to_svg_arc())
                 };
+                if tc.draw(
+                    hegel::generators::integers::<u8>()
+                        .min_value(0)
+                        .max_value(3),
+                ) == 0
+                {
+                    use core::f64::consts::TAU;
 
-                let r = tc.draw(coord(0.5, 15.0));
-                let start = Angle::radians(tc.draw(coord(0.0, TAU)));
-                let sign = if tc.draw(hegel::generators::booleans()) {
-                    1.0
-                } else {
-                    -1.0
-                };
-                let sweep = Angle::radians(sign * tc.draw(coord(0.2, TAU - 0.2)));
-                let center = tc.draw(point_in(BOUNDS));
-                let mut arc = Arc {
-                    center,
-                    radii: vector(r, r),
-                    start_angle: start,
-                    sweep_angle: sweep,
-                    x_rotation: Angle::zero(),
-                };
-                if (arc.to() - arc.from()).length() < MIN_LEN {
-                    arc.sweep_angle = Angle::radians(sign * PI);
-                }
-                TestCurve::Arc(arc.to_svg_arc())
-            };
-            if tc.draw(
-                hegel::generators::integers::<u8>()
-                    .min_value(0)
-                    .max_value(3),
-            ) == 0
-            {
-                use core::f64::consts::TAU;
+                    use crate::geom::{primitives::vector, traits::Transformable};
 
-                use crate::geom::{primitives::vector, traits::Transformable};
-
-                // Near-concentric equal circles offset by `d ∈ [1e-8, 1e-4] · r`: must find the
-                // crossing rather than falsely treating them as concentric.
-                tc.event("pair/Circle×Circle_near_concentric");
-                let r = tc.draw(coord(0.5, 15.0));
-                let offset = r * 10.0_f64.powf(tc.draw(coord(-8.0, -4.0)));
-                let rot = Angle::radians(tc.draw(coord(0.0, TAU)));
-                let center = tc.draw(crate::geom::test_generators::point_in(BOUNDS));
-                let xform = Transform::rotation(rot).then_translate(center - Point::zero());
-                let c1 = crate::geom::curves::Arc {
-                    center: Point::zero(),
-                    radii: vector(r, r),
-                    start_angle: Angle::zero(),
-                    sweep_angle: Angle::radians(PI),
-                    x_rotation: Angle::zero(),
+                    // Near-concentric equal circles offset by `d ∈ [1e-8, 1e-4] · r`: must find the
+                    // crossing rather than falsely treating them as concentric.
+                    tc.event("pair/Circle×Circle_near_concentric");
+                    let r = tc.draw(coord(0.5, 15.0));
+                    let offset = r * 10.0_f64.powf(tc.draw(coord(-8.0, -4.0)));
+                    let rot = Angle::radians(tc.draw(coord(0.0, TAU)));
+                    let center = tc.draw(crate::geom::test_generators::point_in(BOUNDS));
+                    let xform = Transform::rotation(rot).then_translate(center - Point::zero());
+                    let c1 = crate::geom::curves::Arc {
+                        center: Point::zero(),
+                        radii: vector(r, r),
+                        start_angle: Angle::zero(),
+                        sweep_angle: Angle::radians(PI),
+                        x_rotation: Angle::zero(),
+                    }
+                    .to_svg_arc()
+                    .transformed(&xform);
+                    let c2 = crate::geom::curves::Arc {
+                        center: Point::new(offset, 0.0),
+                        radii: vector(r, r),
+                        start_angle: Angle::zero(),
+                        sweep_angle: Angle::radians(PI),
+                        x_rotation: Angle::zero(),
+                    }
+                    .to_svg_arc()
+                    .transformed(&xform);
+                    let hits = c1.intersections(&c2);
+                    assert_eq!(
+                        hits.len(),
+                        1,
+                        "near-concentric equal circles (r={r}, offset={offset:e}) expected 1 hit, got {hits:?}"
+                    );
+                    return;
                 }
-                .to_svg_arc()
-                .transformed(&xform);
-                let c2 = crate::geom::curves::Arc {
-                    center: Point::new(offset, 0.0),
-                    radii: vector(r, r),
-                    start_angle: Angle::zero(),
-                    sweep_angle: Angle::radians(PI),
-                    x_rotation: Angle::zero(),
-                }
-                .to_svg_arc()
-                .transformed(&xform);
-                let hits = c1.intersections(&c2);
-                assert_eq!(
-                    hits.len(),
-                    1,
-                    "near-concentric equal circles (r={r}, offset={offset:e}) expected 1 hit, got {hits:?}"
-                );
-                return;
+                tc.event("pair/Circle×Circle");
+                (mk_circle(&tc), mk_circle(&tc))
             }
-            tc.event("pair/Circle×Circle");
-            (mk_circle(&tc), mk_circle(&tc))
-        } else {
-            (TestCurve::draw(&tc, BOUNDS), TestCurve::draw(&tc, BOUNDS))
+            1 => {
+                // Dedicated dual-eccentric (`100:1..1000:1 × 100:1..1000:1`) ellipse × ellipse
+                // regime to stress-test `intersect_elliptical_arcs` Weierstrass conditioning.
+                let mk_skinny_ellipse = |tc: &hegel::TestCase| -> TestCurve {
+                    use core::f64::consts::{PI, TAU};
+
+                    use crate::geom::{
+                        curves::Arc,
+                        primitives::vector,
+                        test_generators::{MIN_LEN, point_in},
+                    };
+
+                    let rx = tc.draw(coord(2.0, 20.0));
+                    let aspect = 10.0_f64.powf(tc.draw(coord(2.0, 3.0)));
+                    let ry = rx / aspect;
+                    let start = Angle::radians(tc.draw(coord(0.0, TAU)));
+                    let sign = if tc.draw(hegel::generators::booleans()) {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let sweep = Angle::radians(sign * tc.draw(coord(0.2, TAU - 0.2)));
+                    let x_rotation = Angle::radians(tc.draw(coord(0.0, PI)));
+                    let center = tc.draw(point_in(BOUNDS));
+                    let mut arc = Arc {
+                        center,
+                        radii: vector(rx, ry),
+                        start_angle: start,
+                        sweep_angle: sweep,
+                        x_rotation,
+                    };
+                    if (arc.to() - arc.from()).length() < MIN_LEN {
+                        arc.sweep_angle = Angle::radians(sign * PI * 0.75);
+                    }
+                    TestCurve::Arc(arc.to_svg_arc())
+                };
+                tc.event("pair/SkinnyEllipse×SkinnyEllipse");
+                (mk_skinny_ellipse(&tc), mk_skinny_ellipse(&tc))
+            }
+            _ => (TestCurve::draw(&tc, BOUNDS), TestCurve::draw(&tc, BOUNDS)),
         };
         // Mix interior crossings with exact start/end (`t0, u0 ∈ {0.0, 1.0}`) contacts.
         let draw_param = |tc: &hegel::TestCase, tag: &'static str| -> f64 {

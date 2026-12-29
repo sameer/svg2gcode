@@ -5,7 +5,9 @@ use std::{
 
 use crate::geom::{
     EVAL_ROUNDOFF_EPSILON,
-    primitives::{Angle, Box2D, Point, Transform, Vector, diff_of_products, point, vector},
+    primitives::{
+        Angle, Box2D, Point, Transform, Vector, diff_of_products, point, sum_of_products, vector,
+    },
     traits::{BoundingBox, ParamCurve, Transformable},
 };
 
@@ -387,11 +389,11 @@ impl Transformable for SvgArc {
             let (sin, cos) = self.x_rotation.sin_cos();
 
             // Linear map `M = [[m00, m01], [m10, m11]]` sending unit-circle `(cos θ, sin θ)`
-            // to transformed world offset.
-            let m00 = self.radii.x * (a * cos + c * sin);
-            let m10 = self.radii.x * (b * cos + d * sin);
-            let m01 = self.radii.y * (-a * sin + c * cos);
-            let m11 = self.radii.y * (-b * sin + d * cos);
+            // to transformed world offset (using 2-FMA dot products to avoid cancellation).
+            let m00 = self.radii.x * sum_of_products(a, cos, c, sin);
+            let m10 = self.radii.x * sum_of_products(b, cos, d, sin);
+            let m01 = self.radii.y * diff_of_products(c, cos, a, sin);
+            let m11 = self.radii.y * diff_of_products(d, cos, b, sin);
 
             // Blinn's 2×2 SVD: decompose M into rotation (`rot_norm`) + reflection (`refl_norm`),
             // giving `σ1 = rot_norm + refl_norm` and `σ2 = |det(M)| / σ1` (scaled by `1/σ1`

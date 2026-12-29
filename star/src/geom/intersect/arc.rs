@@ -19,10 +19,10 @@ use crate::geom::{
     SQRT_EPSILON,
     curves::{
         Arc, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc,
-        roots::{bernstein_mul, solve_bernstein_on_unit_interval, solve_quartic},
+        roots::{bernstein_mul, solve_bernstein_on_unit_interval, solve_quartic, solve_quartic_on},
     },
-    primitives::{Angle, Box2D, Point, Transform, vector},
-    traits::{BoundingBox, ParamCurve, Transformable},
+    primitives::{Angle, Box2D, Point, Transform, Vector, vector},
+    traits::{BoundingBox, ParamCurve},
 };
 
 /// Maximum number of iterations for Newton's method solvers.
@@ -37,7 +37,10 @@ const NEWTON_EPSILON: f64 = EPS_POW_3_4;
 /// Precondition: `arc.radii.x > 0.0` and `arc.radii.y > 0.0` (always satisfied by
 /// [`SvgArc::to_arc`], which normalizes radii to non-negative values).
 struct UnitCircleFrame {
-    to_unit: Transform,
+    /// Ellipse center subtracted *before* rotating/scaling into canonical unit-circle space,
+    /// avoiding `coord_scale / min_radius` cancellation on translated small arcs.
+    center: Point,
+    linear: Transform,
     start_angle: Angle,
     sweep_angle: Angle,
     /// Analytical canonical-space position roundoff:
@@ -63,14 +66,23 @@ impl UnitCircleFrame {
             EVAL_ROUNDOFF_EPSILON
         };
         Self {
-            to_unit: Transform::identity()
-                .then_translate(-arc.center.to_vector())
-                .then_rotate(-arc.x_rotation)
+            center: arc.center,
+            linear: Transform::rotation(-arc.x_rotation)
                 .then_scale(1.0 / arc.radii.x.abs(), 1.0 / arc.radii.y.abs()),
             start_angle: arc.start_angle,
             sweep_angle: arc.sweep_angle,
             unit_roundoff,
         }
+    }
+
+    #[inline]
+    fn map_point(&self, pt: Point) -> Point {
+        Point::zero() + self.linear.transform_vector(pt - self.center)
+    }
+
+    #[inline]
+    fn map_vector(&self, v: Vector) -> Vector {
+        self.linear.transform_vector(v)
     }
 
     /// Analytical angular uncertainty on the unit circle for a radial perturbation of
@@ -130,7 +142,7 @@ impl UnitCircleFrame {
     /// Converts a world-space point into a t-parameterized equivalent on the arc using
     /// an explicit angular endpoint allowance `snap_radians`.
     fn world_point_to_param_with_snap(&self, pt: Point, snap_radians: f64) -> Option<f64> {
-        let canonical_point = self.to_unit.transform_point(pt);
+        let canonical_point = self.map_point(pt);
         self.unit_point_to_param_with_snap(canonical_point, snap_radians)
     }
 
@@ -143,7 +155,10 @@ impl UnitCircleFrame {
     /// Finds the t-parameterized intersections of the given world-space line segment
     /// with the arc if any, returning pairs `(t_arc, u_segment)`.
     fn intersect_world_line(&self, segment: &LineSegment) -> SmallVec<[(f64, f64); 2]> {
-        let canonical_segment = segment.transformed(&self.to_unit);
+        let canonical_segment = LineSegment {
+            from: self.map_point(segment.from),
+            to: self.map_point(segment.to),
+        };
         // Forward roundoff of `canonical_segment.sample(u)` scales with the canonical endpoint
         // magnitude `seg_scale` when a long segment crosses a small-radius arc.
         let seg_scale = canonical_segment
@@ -458,7 +473,7 @@ fn intersect_arc_bezier<C: BezierCurve>(svg_arc: &SvgArc, curve: &C) -> SmallVec
     }
 
     let to_unit = UnitCircleFrame::from_arc(&arc);
-    let b = curve.transformed(&to_unit.to_unit);
+    let b = curve.map_points(|pt| to_unit.map_point(pt));
     let raw = intersect_unit_circle_bezier(&arc, &to_unit, &b, 0);
     let dedup_tol = 4.0 * SQRT_EPSILON;
     let mut results: SmallVec<[(f64, f64); 3]> = SmallVec::new();
@@ -786,13 +801,9 @@ fn intersect_elliptical_arcs(arc1: &Arc, arc2: &Arc) -> SmallVec<[(f64, f64); 3]
     // Map arc2 into arc1's canonical unit-circle frame:
     // P(theta_mid + alpha) = center + u_mid * cos(alpha) + v_mid * sin(alpha).
     let (sin_phi2, cos_phi2) = arc2.x_rotation.sin_cos();
-    let center2 = to_unit1.to_unit.transform_point(arc2.center).to_vector();
-    let u_axis = to_unit1
-        .to_unit
-        .transform_vector(vector(arc2.radii.x * cos_phi2, arc2.radii.x * sin_phi2));
-    let v_axis = to_unit1
-        .to_unit
-        .transform_vector(vector(-arc2.radii.y * sin_phi2, arc2.radii.y * cos_phi2));
+    let center2 = to_unit1.map_point(arc2.center).to_vector();
+    let u_axis = to_unit1.map_vector(vector(arc2.radii.x * cos_phi2, arc2.radii.x * sin_phi2));
+    let v_axis = to_unit1.map_vector(vector(-arc2.radii.y * sin_phi2, arc2.radii.y * cos_phi2));
 
     let theta_mid = arc2.start_angle.radians + 0.5 * sweep2;
     let (sin_m, cos_m) = theta_mid.sin_cos();
@@ -826,8 +837,15 @@ fn intersect_elliptical_arcs(arc1: &Arc, arc2: &Arc) -> SmallVec<[(f64, f64); 3]
     }
 
     let t2_margin = (to_unit1.angle_snap_radians() / sweep2.abs()).min(0.5);
+    let half_alpha_max = (0.25 + 0.5 * t2_margin) * sweep2.abs();
+    let s_roots = if half_alpha_max < core::f64::consts::FRAC_PI_2 - 1e-3 {
+        let s_bound = half_alpha_max.tan() + SQRT_EPSILON;
+        solve_quartic_on(q4, q3, q2, q1, q0, -s_bound, s_bound)
+    } else {
+        solve_quartic(q4, q3, q2, q1, q0)
+    };
     let mut candidate_t2 = SmallVec::<[f64; 6]>::new();
-    for s in solve_quartic(q4, q3, q2, q1, q0) {
+    for s in s_roots {
         let alpha = 2.0 * s.atan();
         let t2 = 0.5 + alpha / sweep2;
         if (-t2_margin..=1.0 + t2_margin).contains(&t2) {
@@ -839,8 +857,8 @@ fn intersect_elliptical_arcs(arc1: &Arc, arc2: &Arc) -> SmallVec<[(f64, f64); 3]
     // `solve_quartic` returns ≤ 3 roots). The pole is a single point on the ellipse, so
     // seed only the closer of the two seam endpoints (0.0 or 1.0).
     if sweep2.abs() >= TAU - SQRT_EPSILON && q4.abs() <= POLY_ROUNDOFF_EPSILON * q_max {
-        let p0 = to_unit1.to_unit.transform_point(arc2.sample(0.0));
-        let p1 = to_unit1.to_unit.transform_point(arc2.sample(1.0));
+        let p0 = to_unit1.map_point(arc2.sample(0.0));
+        let p1 = to_unit1.map_point(arc2.sample(1.0));
         let err0 = (p0.to_vector().square_length() - 1.0).abs();
         let err1 = (p1.to_vector().square_length() - 1.0).abs();
         candidate_t2.push(if err0 <= err1 { 0.0 } else { 1.0 });
@@ -962,6 +980,7 @@ mod tests {
     use crate::geom::{
         curves::ArcFlags,
         primitives::{point, vector},
+        traits::Transformable,
     };
 
     /// Measure-zero numerical edge cases that random generation is unlikely to hit:

@@ -17,16 +17,6 @@ pub struct QuadraticBezierSegment {
 }
 
 impl QuadraticBezierSegment {
-    fn x(&self, t: f64) -> f64 {
-        let inv = 1.0 - t;
-        inv * inv * self.from.x + 2.0 * inv * t * self.ctrl.x + t * t * self.to.x
-    }
-
-    fn y(&self, t: f64) -> f64 {
-        let inv = 1.0 - t;
-        inv * inv * self.from.y + 2.0 * inv * t * self.ctrl.y + t * t * self.to.y
-    }
-
     /// Straight chord connecting `from` to `to`.
     #[must_use]
     pub const fn baseline(&self) -> LineSegment {
@@ -50,14 +40,11 @@ impl QuadraticBezierSegment {
 
 impl ParamCurve for QuadraticBezierSegment {
     fn sample(&self, t: f64) -> Point {
-        let inv = 1.0 - t;
-        let a = inv * inv;
-        let b = 2.0 * inv * t;
-        let c = t * t;
-        point(
-            a * self.from.x + b * self.ctrl.x + c * self.to.x,
-            a * self.from.y + b * self.ctrl.y + c * self.to.y,
-        )
+        // De Casteljau via P0811 monotonic `lerp`: guarantees exact endpoint interpolation
+        // and convex-hull containment even far from the origin.
+        self.from
+            .lerp(self.ctrl, t)
+            .lerp(self.ctrl.lerp(self.to, t), t)
     }
 
     fn derivative(&self, t: f64) -> Vector {
@@ -126,7 +113,7 @@ impl BoundingBox for QuadraticBezierSegment {
         if denom_x != 0.0 {
             let t = (self.from.x - self.ctrl.x) / denom_x;
             if t > 0.0 && t < 1.0 {
-                let x = self.x(t);
+                let x = self.sample(t).x;
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
             }
@@ -136,7 +123,7 @@ impl BoundingBox for QuadraticBezierSegment {
         if denom_y != 0.0 {
             let t = (self.from.y - self.ctrl.y) / denom_y;
             if t > 0.0 && t < 1.0 {
-                let y = self.y(t);
+                let y = self.sample(t).y;
                 min_y = min_y.min(y);
                 max_y = max_y.max(y);
             }

@@ -178,6 +178,119 @@ fn bracket_ray(eval: impl Fn(f64) -> f64, start: f64, dir: f64) -> Option<Bracke
     None
 }
 
+/// Solves `eval(t) = 0` on `[lo, hi]` given sorted strictly-interior derivative extrema
+/// `interior_extrema ⊂ (lo, hi)` (Yuksel 2022 bounded-interval Rolle partitioning).
+fn solve_bounded_intervals(
+    eval: impl Fn(f64) -> f64,
+    deriv: impl Fn(f64) -> f64,
+    lo: f64,
+    hi: f64,
+    interior_extrema: &[f64],
+    degree: i32,
+    mut push_root: impl FnMut(f64),
+) {
+    let mut pts = SmallVec::<[f64; 5]>::new();
+    pts.push(lo);
+    pts.extend(
+        interior_extrema
+            .iter()
+            .copied()
+            .filter(|&e| e > lo && e < hi),
+    );
+    pts.push(hi);
+
+    let vals: SmallVec<[f64; 5]> = pts.iter().map(|&x| eval(x)).collect();
+    let mut crossed: SmallVec<[bool; 5]> = SmallVec::from_elem(false, pts.len());
+
+    for i in 0..pts.len().saturating_sub(1) {
+        if let (Some(&p1), Some(&p2), Some(&v1), Some(&v2)) =
+            (pts.get(i), pts.get(i + 1), vals.get(i), vals.get(i + 1))
+            && ((v1 > 0.0 && v2 < 0.0) || (v1 < 0.0 && v2 > 0.0))
+        {
+            if let Some(c) = crossed.get_mut(i) {
+                *c = true;
+            }
+            if let Some(c) = crossed.get_mut(i + 1) {
+                *c = true;
+            }
+            push_root(solve_bracket(&eval, &deriv, p1, p2));
+        }
+    }
+
+    let last = pts.len().saturating_sub(1);
+    for (i, ((&pt, &v), &was_crossed)) in pts.iter().zip(&vals).zip(&crossed).enumerate() {
+        if was_crossed {
+            continue;
+        }
+        if i == 0 || i == last {
+            if v == 0.0 {
+                push_root(pt);
+            }
+        } else {
+            let tol = NORMALIZED_ZERO_TOL * (1.0 + pt.abs().powi(degree));
+            if v.abs() <= tol {
+                push_root(pt);
+            }
+        }
+    }
+}
+
+/// Solves `a * t^3 + b * t^2 + c * t + d = 0` for real roots in `[lo, hi]` using bounded-interval
+/// Rolle partitioning (Yuksel 2022), pruning extrema and brackets outside `[lo, hi]`.
+pub(in crate::geom) fn solve_cubic_on(
+    cubic: f64,
+    quad: f64,
+    linear: f64,
+    constant: f64,
+    lo: f64,
+    hi: f64,
+) -> SmallVec<[f64; 3]> {
+    if !lo.is_finite() || !hi.is_finite() || lo > hi {
+        return SmallVec::new();
+    }
+    let max_coeff = cubic
+        .abs()
+        .max(quad.abs())
+        .max(linear.abs())
+        .max(constant.abs());
+    if max_coeff == 0.0 || !max_coeff.is_finite() {
+        return SmallVec::new();
+    }
+
+    let sign = if cubic < 0.0 { -1.0 } else { 1.0 };
+    let inv = sign / max_coeff;
+    let (c3, c2, c1, c0) = (cubic * inv, quad * inv, linear * inv, constant * inv);
+
+    if c3 <= DEGENERATE_COEFF_TOL {
+        return solve_quadratic(c2, c1, c0)
+            .into_iter()
+            .filter(|r| (lo..=hi).contains(r))
+            .collect();
+    }
+
+    let eval = |t: f64| ((c3 * t + c2) * t + c1) * t + c0;
+    let deriv = |t: f64| (3.0 * c3 * t + 2.0 * c2) * t + c1;
+
+    let mut extrema = solve_quadratic(3.0 * c3, 2.0 * c2, c1);
+    if let [e0, e1] = extrema.as_mut_slice()
+        && *e0 > *e1
+    {
+        core::mem::swap(e0, e1);
+    }
+
+    let mut roots = SmallVec::<[f64; 3]>::new();
+    solve_bounded_intervals(eval, deriv, lo, hi, &extrema, 3, |r| {
+        if r.is_finite()
+            && !roots
+                .iter()
+                .any(|&existing| (existing - r).abs() <= ROOT_DEDUP_TOL * r.abs().max(1.0))
+        {
+            roots.push(r);
+        }
+    });
+    roots
+}
+
 /// Solves `a * t^3 + b * t^2 + c * t + d = 0` for real roots by partitioning `ℝ` into
 /// monotonic intervals at the derivative's roots and solving each sign change with
 /// bracketed Newton-bisection.
@@ -267,6 +380,63 @@ pub(in crate::geom) fn solve_cubic(
         }
     }
 
+    roots
+}
+
+/// Solves `c4 * t^4 + c3 * t^3 + c2 * t^2 + c1 * t + c0 = 0` for real roots in `[lo, hi]` using
+/// bounded-interval Rolle partitioning (Yuksel 2022), pruning extrema and brackets outside `[lo, hi]`.
+pub(in crate::geom) fn solve_quartic_on(
+    quartic: f64,
+    cubic: f64,
+    quad: f64,
+    linear: f64,
+    constant: f64,
+    lo: f64,
+    hi: f64,
+) -> SmallVec<[f64; 4]> {
+    if !lo.is_finite() || !hi.is_finite() || lo > hi {
+        return SmallVec::new();
+    }
+    let max_coeff = quartic
+        .abs()
+        .max(cubic.abs())
+        .max(quad.abs())
+        .max(linear.abs())
+        .max(constant.abs());
+    if max_coeff == 0.0 || !max_coeff.is_finite() {
+        return SmallVec::new();
+    }
+
+    let sign = if quartic < 0.0 { -1.0 } else { 1.0 };
+    let inv = sign / max_coeff;
+    let (c4, c3, c2, c1, c0) = (
+        quartic * inv,
+        cubic * inv,
+        quad * inv,
+        linear * inv,
+        constant * inv,
+    );
+
+    if c4 <= DEGENERATE_COEFF_TOL {
+        return solve_cubic_on(c3, c2, c1, c0, lo, hi).into_iter().collect();
+    }
+
+    let eval = |t: f64| (((c4 * t + c3) * t + c2) * t + c1) * t + c0;
+    let deriv = |t: f64| ((4.0 * c4 * t + 3.0 * c3) * t + 2.0 * c2) * t + c1;
+
+    let mut extrema = solve_cubic_on(4.0 * c4, 3.0 * c3, 2.0 * c2, c1, lo, hi);
+    extrema.sort_by(f64::total_cmp);
+
+    let mut roots = SmallVec::<[f64; 4]>::new();
+    solve_bounded_intervals(eval, deriv, lo, hi, &extrema, 4, |r| {
+        if r.is_finite()
+            && !roots
+                .iter()
+                .any(|&existing| (existing - r).abs() <= ROOT_DEDUP_TOL * r.abs().max(1.0))
+        {
+            roots.push(r);
+        }
+    });
     roots
 }
 
@@ -844,7 +1014,7 @@ mod tests {
 
     use super::{
         bernstein_mul, eval_bernstein, solve_bernstein_on_unit_interval, solve_cubic,
-        solve_quadratic, solve_quartic,
+        solve_cubic_on, solve_quadratic, solve_quartic, solve_quartic_on,
     };
     use crate::geom::test_generators::coord;
 
@@ -974,10 +1144,15 @@ mod tests {
         let roots = solve_cubic(a, b, c, d);
 
         // Triple roots have O(cbrt(eps)) ~ 6e-6 sensitivity in f64.
+        let bounded = solve_cubic_on(a, b, c, d, -5.5, 5.5);
         for expected in [r1, r2, r3] {
             assert!(
                 roots.iter().any(|&r| (r - expected).abs() <= 1e-3),
                 "missed planted cubic root {expected} in {roots:?} for ({a}, {b}, {c}, {d})"
+            );
+            assert!(
+                bounded.iter().any(|&r| (r - expected).abs() <= 1e-3),
+                "missed planted bounded cubic root {expected} in {bounded:?} for ({a}, {b}, {c}, {d})"
             );
         }
 
@@ -989,8 +1164,25 @@ mod tests {
 
         let eval = |t: f64| ((ca * t + cb) * t + cc) * t + cd;
         let croots = solve_cubic(ca, cb, cc, cd);
+        let broots = solve_cubic_on(ca, cb, cc, cd, -1e-6, 1.0 + 1e-6);
         assert!(croots.len() <= 3, "cubic returned >3 roots: {croots:?}");
+        assert!(
+            broots.len() <= 3,
+            "bounded cubic returned >3 roots: {broots:?}"
+        );
         tc.event_value("cubic/arb_root_count", croots.len() as f64);
+        for &r in &broots {
+            assert!(
+                (-1e-6..=1.0 + 1e-6).contains(&r),
+                "bounded cubic root {r} out of [-1e-6, 1+1e-6]"
+            );
+            let res = eval(r).abs();
+            let bound = 1e-7 * max_c * (1.0 + r.abs().powi(3));
+            assert!(
+                res <= bound,
+                "bounded cubic residual {res} > {bound} at r={r}"
+            );
+        }
         for &r in &croots {
             let res = eval(r).abs();
             let bound = 1e-7 * max_c * (1.0 + r.abs().powi(3));
@@ -1003,6 +1195,10 @@ mod tests {
             assert!(
                 croots.iter().any(|&r| (-1e-9..=1.0 + 1e-9).contains(&r)),
                 "missed sign-change root in [0, 1]: p0={p0}, p1={p1}, roots={croots:?}"
+            );
+            assert!(
+                broots.iter().any(|&r| (-1e-6..=1.0 + 1e-6).contains(&r)),
+                "missed bounded sign-change root in [0, 1]: p0={p0}, p1={p1}, broots={broots:?}"
             );
         }
     }
@@ -1049,10 +1245,15 @@ mod tests {
         let roots = solve_quartic(a, b, c, d, e);
 
         // Quadruple roots have O(eps^(1/4)) ~ 1.2e-4 sensitivity in f64.
+        let bounded = solve_quartic_on(a, b, c, d, e, -4.5, 4.5);
         for expected in [r1, r2, r3, r4] {
             assert!(
                 roots.iter().any(|&r| (r - expected).abs() <= 5e-3),
                 "missed planted quartic root {expected} in {roots:?} for ({a}, {b}, {c}, {d}, {e})"
+            );
+            assert!(
+                bounded.iter().any(|&r| (r - expected).abs() <= 5e-3),
+                "missed planted bounded quartic root {expected} in {bounded:?} for ({a}, {b}, {c}, {d}, {e})"
             );
         }
 
@@ -1064,8 +1265,25 @@ mod tests {
 
         let eval = |t: f64| (((qa * t + qb) * t + qc) * t + qd) * t + qe;
         let qroots = solve_quartic(qa, qb, qc, qd, qe);
+        let broots = solve_quartic_on(qa, qb, qc, qd, qe, -1e-6, 1.0 + 1e-6);
         assert!(qroots.len() <= 4, "quartic returned >4 roots: {qroots:?}");
+        assert!(
+            broots.len() <= 4,
+            "bounded quartic returned >4 roots: {broots:?}"
+        );
         tc.event_value("quartic/arb_root_count", qroots.len() as f64);
+        for &r in &broots {
+            assert!(
+                (-1e-6..=1.0 + 1e-6).contains(&r),
+                "bounded quartic root {r} out of [-1e-6, 1+1e-6]"
+            );
+            let res = eval(r).abs();
+            let bound = 1e-6 * max_c * (1.0 + r.abs().powi(4));
+            assert!(
+                res <= bound,
+                "bounded quartic residual {res} > {bound} at r={r}"
+            );
+        }
         for &r in &qroots {
             let res = eval(r).abs();
             let bound = 1e-6 * max_c * (1.0 + r.abs().powi(4));
@@ -1078,6 +1296,10 @@ mod tests {
             assert!(
                 qroots.iter().any(|&r| (-1e-9..=1.0 + 1e-9).contains(&r)),
                 "missed sign-change root in [0, 1]: p0={p0}, p1={p1}, roots={qroots:?}"
+            );
+            assert!(
+                broots.iter().any(|&r| (-1e-6..=1.0 + 1e-6).contains(&r)),
+                "missed bounded sign-change root in [0, 1]: p0={p0}, p1={p1}, broots={broots:?}"
             );
         }
     }

@@ -142,25 +142,25 @@ impl Transform {
     }
 
     #[inline]
-    pub const fn transform_point(&self, pt: Point) -> Point {
+    pub fn transform_point(&self, pt: Point) -> Point {
         Point {
-            x: pt.x * self.m11 + pt.y * self.m21 + self.m31,
-            y: pt.x * self.m12 + pt.y * self.m22 + self.m32,
+            x: sum_of_products(pt.x, self.m11, pt.y, self.m21) + self.m31,
+            y: sum_of_products(pt.x, self.m12, pt.y, self.m22) + self.m32,
         }
     }
 
     /// Applies only the 2×2 linear part (ignoring translation).
     #[inline]
-    pub const fn transform_vector(&self, v: Vector) -> Vector {
+    pub fn transform_vector(&self, v: Vector) -> Vector {
         Vector {
-            x: v.x * self.m11 + v.y * self.m21,
-            y: v.x * self.m12 + v.y * self.m22,
+            x: sum_of_products(v.x, self.m11, v.y, self.m21),
+            y: sum_of_products(v.x, self.m12, v.y, self.m22),
         }
     }
 
     /// Returns the axis-aligned bounding box enclosing the four transformed corners of `bbox`.
     #[inline]
-    pub const fn outer_transformed_box(&self, bbox: &Box2D) -> Box2D {
+    pub fn outer_transformed_box(&self, bbox: &Box2D) -> Box2D {
         let p0 = self.transform_point(bbox.min);
         let p1 = self.transform_point(Point::new(bbox.max.x, bbox.min.y));
         let p2 = self.transform_point(Point::new(bbox.min.x, bbox.max.y));

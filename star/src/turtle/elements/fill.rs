@@ -319,6 +319,12 @@ impl<'a> InputStrokes<'a> {
             })
             .collect();
 
+        if commands.iter().any(|&(cmd, ..)| {
+            matches!(cmd, DrawCommand::CubicBezier(cbs) if cbs.self_intersection().is_some())
+        }) {
+            return true;
+        }
+
         if commands.len() < 2 {
             return false;
         }
@@ -573,6 +579,24 @@ impl<'a> InputStrokes<'a> {
         };
 
         for (i, cmd_i) in commands.iter().enumerate() {
+            if let DrawCommand::CubicBezier(cbs) = cmd_i
+                && let Some((t1, t2)) = cbs.self_intersection()
+                && let Some(s) = splits_by_t.get_mut(i)
+            {
+                if is_interior_split(cmd_i, t1) {
+                    s.push(t1);
+                }
+                if is_interior_split(cmd_i, t2) {
+                    s.push(t2);
+                }
+                // Split the closed self-loop `[t1, t2]` at its midpoint into two open edges so
+                // `build_boundary_graph`'s ray cast (which skips `orig_segment` itself) sees the
+                // opposite side of the loop.
+                let t_mid = f64::midpoint(t1, t2);
+                if is_interior_split(cmd_i, t_mid) {
+                    s.push(t_mid);
+                }
+            }
             for entry in tree.locate_in_envelope_intersecting(inflated_envelope(cmd_i)) {
                 let j = entry.data;
                 if j > i {
@@ -597,9 +621,14 @@ impl<'a> InputStrokes<'a> {
         let mut segments = Vec::new();
         for (cmd, mut ts) in commands.into_iter().zip(splits_by_t) {
             ts.sort_unstable_by(f64::total_cmp);
-            ts.dedup_by(|a, b| {
-                (*a - *b).abs() < 0.5
-                    && (cmd.sample(*a) - cmd.sample(*b)).square_length() < VERTEX_SNAP_EPSILON_SQ
+            // Collapse only genuinely zero-length spans (both endpoint distance and midpoint
+            // distance below `VERTEX_SNAP_EPSILON`), so a self-intersecting cubic loop whose
+            // two split parameters map to the same crossing point is never collapsed.
+            ts.dedup_by(|b, a| {
+                let p_a = cmd.sample(*a);
+                (p_a - cmd.sample(*b)).square_length() < VERTEX_SNAP_EPSILON_SQ
+                    && (p_a - cmd.sample(f64::midpoint(*a, *b))).square_length()
+                        < VERTEX_SNAP_EPSILON_SQ
             });
 
             segments.extend(
@@ -678,25 +707,25 @@ impl SubdividedSegments {
             let mut orig_reversed = orig_segment;
             orig_reversed.reverse();
 
-            // Cast rays from `midpoint` into the left/right half-planes against the
-            // subdivided segments, skipping `orig_segment` itself and any coincident
-            // duplicate rather than using a spatial dead-zone around `midpoint`.
+            // Cast rays from `midpoint` into the left/right half-planes against all subdivided
+            // segments. For `orig_segment` itself (and any coincident duplicate), skip only the
+            // trivial ray-origin hit (`u_ray ≈ 0`) rather than the entire segment, so a ray
+            // entering the concave side of a curved segment still counts far-side self-crossings.
             let ray_is_filled = |ray_dir: Vector| {
                 let ray = LineSegment {
                     from: midpoint,
                     to: midpoint + ray_dir * ray_len,
                 };
-                let relation = self
-                    .segments
-                    .iter()
-                    .enumerate()
-                    .filter(|&(idx, other)| {
-                        idx != seg_idx
-                            && !other.approx_eq(&orig_segment)
-                            && !other.approx_eq(&orig_reversed)
-                    })
-                    .fold(PointRelation::default(), |mut acc, (_, other)| {
-                        for (t_cmd, _u_ray) in other.intersections(&ray) {
+                let relation = self.segments.iter().enumerate().fold(
+                    PointRelation::default(),
+                    |mut acc, (idx, other)| {
+                        let is_self_or_dup = idx == seg_idx
+                            || other.approx_eq(&orig_segment)
+                            || other.approx_eq(&orig_reversed);
+                        for (t_cmd, u_ray) in other.intersections(&ray) {
+                            if is_self_or_dup && u_ray * ray_len <= VERTEX_SNAP_EPSILON {
+                                continue;
+                            }
                             let curve_tangent = other.tangent(t_cmd);
                             acc.crossings += 1;
                             acc.winding += if ray_dir.cross(curve_tangent).is_sign_positive() {
@@ -706,7 +735,8 @@ impl SubdividedSegments {
                             };
                         }
                         acc
-                    });
+                    },
+                );
                 relation.is_filled(self.fill_rule)
             };
 
@@ -1392,5 +1422,148 @@ mod tests {
             ),
             "probe (-7.0, 0.0) should be filled under EvenOdd; shapes={shapes:?}"
         );
+    }
+
+    #[hegel::test]
+    fn self_intersecting_cubic_strokes_preserve_membership_and_winding(tc: TestCase) {
+        use core::f64::consts::TAU;
+
+        use crate::geom::{
+            curves::CubicBezierSegment,
+            primitives::Angle,
+            traits::{ParamCurve, Transformable},
+        };
+
+        // Construct a general-position self-intersecting cubic loop by planting `(t1, t2)` via
+        // linear solve for `ctrl2` (or `ctrl1`) so `B(t1) == B(t2)`, then closing `to -> from`.
+        let t1 = tc.draw(coord(0.12, 0.42));
+        let t2 = tc.draw(coord(t1 + 0.18, 0.88));
+        let half_base = tc.draw(coord(0.8, 6.0));
+        let peak_x = tc.draw(coord(-4.0, 4.0));
+        let peak_y = tc.draw(coord(1.5, 8.0));
+        let from = point(-half_base, 0.0);
+        let to = point(half_base, 0.0);
+        let other = point(peak_x, peak_y);
+
+        let w0 = |t: f64| (1.0 - t).powi(3);
+        let w1 = |t: f64| 3.0 * (1.0 - t).powi(2) * t;
+        let w2 = |t: f64| 3.0 * (1.0 - t) * t.powi(2);
+        let w3 = |t: f64| t.powi(3);
+        let dw1 = w1(t2) - w1(t1);
+        let dw2 = w2(t2) - w2(t1);
+        let base_cbs = if dw2.abs() >= dw1.abs() {
+            let rhs = (from - Point::zero()) * (w0(t1) - w0(t2))
+                + (other - Point::zero()) * (w1(t1) - w1(t2))
+                + (to - Point::zero()) * (w3(t1) - w3(t2));
+            CubicBezierSegment {
+                from,
+                ctrl1: other,
+                ctrl2: Point::zero() + rhs / dw2,
+                to,
+            }
+        } else {
+            let rhs = (from - Point::zero()) * (w0(t1) - w0(t2))
+                + (other - Point::zero()) * (w2(t1) - w2(t2))
+                + (to - Point::zero()) * (w3(t1) - w3(t2));
+            CubicBezierSegment {
+                from,
+                ctrl1: Point::zero() + rhs / dw1,
+                ctrl2: other,
+                to,
+            }
+        };
+
+        // Apply arbitrary rotation, scale, and translation so axes and coordinates aren't aligned.
+        let rot = Angle::radians(tc.draw(coord(0.0, TAU)));
+        let sx = tc.draw(coord(0.5, 2.5));
+        let sy = tc.draw(coord(0.5, 2.5));
+        let tx = tc.draw(coord(-15.0, 15.0));
+        let ty = tc.draw(coord(-15.0, 15.0));
+        let xform = Transform::scale(sx, sy)
+            .then_rotate(rot)
+            .then_translate(vector(tx, ty));
+        let loop_cbs = base_cbs.transformed(&xform);
+
+        let Some((st1, st2)) = loop_cbs.self_intersection() else {
+            return;
+        };
+        let crossing = loop_cbs.sample(st1);
+        let loop_mid = loop_cbs.sample(f64::midpoint(st1, st2));
+        // Keep the crossing and loop well-separated from endpoints and above `VERTEX_SNAP_EPSILON`.
+        let chord = LineSegment {
+            from: loop_cbs.to,
+            to: loop_cbs.from,
+        };
+        tc.assume(
+            (loop_mid - crossing).length() >= 0.25
+                && (crossing - loop_cbs.from).length() >= 0.25
+                && (crossing - loop_cbs.to).length() >= 0.25
+                && (chord.closest_point(crossing) - crossing).length() >= 0.15
+                && loop_cbs.intersections(&chord).len() <= 2,
+        );
+
+        let mut stroke = Stroke::new(
+            loop_cbs.from,
+            vec![
+                DrawCommand::CubicBezier(loop_cbs),
+                DrawCommand::LineTo(chord),
+            ],
+            None,
+        );
+        if tc.draw(gs::booleans()) {
+            stroke.reverse();
+        }
+        let strokes = vec![stroke];
+        let rule = tc.draw(fill_rule());
+
+        let shapes = strokes_to_shapes(&strokes, rule);
+        assert!(
+            !shapes.is_empty(),
+            "self-intersecting cubic must produce planarized shapes under {rule:?}"
+        );
+
+        for shape in &shapes {
+            assert!(
+                shape.outer.signed_area() > 0.0,
+                "outer contour must be CCW, got {}",
+                shape.outer.signed_area()
+            );
+            for hole in &shape.holes {
+                assert!(
+                    hole.signed_area() < 0.0,
+                    "hole contour must be CW, got {}",
+                    hole.signed_area()
+                );
+            }
+        }
+
+        // Targeted probes inside the self-loop, inside the chord pocket, and random bbox probes.
+        let bbox = strokes
+            .first()
+            .expect("non-empty strokes")
+            .bounding_box()
+            .inflate(1.0, 1.0);
+        let mut probes = vec![
+            crossing.lerp(loop_mid, 0.5),
+            crossing.lerp(chord.sample(0.5), 0.5),
+        ];
+        for _ in 0..12 {
+            probes.push(tc.draw(point_in(bbox)));
+        }
+
+        for probe in probes {
+            if near_any_boundary(&strokes, probe, 0.05) {
+                continue;
+            }
+            if let (Some(expected), Some(actual)) = (
+                raw_strokes_filled(&strokes, probe, rule),
+                shapes_filled(&shapes, probe),
+            ) {
+                assert_eq!(
+                    actual, expected,
+                    "self-intersecting cubic fill mismatch at {probe:?} under {rule:?}: expected {expected}, got {actual}, cbs={loop_cbs:?}"
+                );
+            }
+        }
     }
 }
