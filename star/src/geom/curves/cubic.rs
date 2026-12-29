@@ -4,7 +4,7 @@ use smallvec::SmallVec;
 
 use super::{LineSegment, roots::solve_quadratic};
 use crate::geom::{
-    EPS_POW_2_3, EVAL_ROUNDOFF_EPSILON, POLY_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    CROSS_ROUNDOFF_EPSILON, EPS_POW_2_3, SAMPLE_ROUNDOFF_EPSILON, SQRT_EPSILON,
     primitives::{Box2D, Point, Transform, Vector, diff_of_products, point},
     traits::{BoundingBox, ParamCurve, Transformable},
 };
@@ -118,7 +118,7 @@ impl CubicBezierSegment {
         let c_scale = c0.abs().max(c1.abs()).max(c2.abs());
         if c_scale == 0.0
             || !c_scale.is_finite()
-            || c_scale / extent <= POLY_ROUNDOFF_EPSILON * extent
+            || c_scale / extent <= CROSS_ROUNDOFF_EPSILON * extent
         {
             return None;
         }
@@ -131,7 +131,7 @@ impl CubicBezierSegment {
         let u1 = c1 * inv_c;
         let u2 = c2 * inv_c;
         let u_d = (u0 + u2) - u1;
-        if u_d.abs() <= POLY_ROUNDOFF_EPSILON {
+        if u_d.abs() <= CROSS_ROUNDOFF_EPSILON {
             return None;
         }
 
@@ -202,7 +202,7 @@ impl CubicBezierSegment {
             .max(self.ctrl2.y.abs())
             .max(self.to.x.abs())
             .max(self.to.y.abs());
-        let residual_tol = (EPS_POW_2_3 * extent).max(EVAL_ROUNDOFF_EPSILON * coord_scale);
+        let residual_tol = (EPS_POW_2_3 * extent).max(2.0 * SAMPLE_ROUNDOFF_EPSILON * coord_scale);
         if (self.sample(t1) - self.sample(t2)).length() <= residual_tol {
             Some((t1, t2))
         } else {

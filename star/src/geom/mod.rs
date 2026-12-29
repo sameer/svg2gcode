@@ -19,11 +19,13 @@ pub mod primitives;
 pub(crate) mod test_generators;
 pub mod traits;
 
-/// Flop-count roundoff bound for ~16 `f64` operations (Higham's `γ_n ≈ n·ε`).
-const EVAL_ROUNDOFF_EPSILON: f64 = 16.0 * f64::EPSILON;
+/// Worst-case coordinate roundoff of a single de Casteljau `lerp` curve evaluation (`5·ε`),
+/// scaled by coordinate magnitude; comparing two independently sampled points uses `2×` this bound.
+const SAMPLE_ROUNDOFF_EPSILON: f64 = 5.0 * f64::EPSILON;
 
-/// Flop-count roundoff bound for degree-≤ 9 polynomial / 3×3 determinant evaluation (`64·ε`).
-const POLY_ROUNDOFF_EPSILON: f64 = 64.0 * f64::EPSILON;
+/// Worst-case roundoff of a 2×2 Kahan FMA cross product / determinant evaluated on differenced
+/// endpoint vectors (`8·ε`), scaled by the product of vector lengths.
+const CROSS_ROUNDOFF_EPSILON: f64 = 8.0 * f64::EPSILON;
 
 /// Analytically derived fractional powers of machine epsilon (`ε = 2^-52`) for root-multiplicity
 /// and Newton conditioning thresholds.

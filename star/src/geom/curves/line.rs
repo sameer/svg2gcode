@@ -1,7 +1,7 @@
 use core::ops::Range;
 
 use crate::geom::{
-    POLY_ROUNDOFF_EPSILON,
+    CROSS_ROUNDOFF_EPSILON,
     primitives::{Box2D, Point, Transform, Vector},
     traits::{BoundingBox, ParamCurve, Transformable},
 };
@@ -17,7 +17,7 @@ impl Line {
     /// Intersects two infinite lines; returns `None` if parallel or degenerate.
     pub fn intersection(&self, other: &Self) -> Option<Point> {
         let det = self.vector.cross(other.vector);
-        if det.abs() <= POLY_ROUNDOFF_EPSILON * self.vector.length() * other.vector.length() {
+        if det.abs() <= CROSS_ROUNDOFF_EPSILON * self.vector.length() * other.vector.length() {
             return None;
         }
         let t = (other.point - self.point).cross(other.vector) / det;

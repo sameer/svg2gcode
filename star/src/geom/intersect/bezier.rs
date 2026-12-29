@@ -17,8 +17,7 @@ use smallvec::{SmallVec, smallvec};
 
 use super::{Intersections, clean_intersections};
 use crate::geom::{
-    EPS_POW_1_4, EPS_POW_2_3, EPS_POW_3_4, EVAL_ROUNDOFF_EPSILON, POLY_ROUNDOFF_EPSILON,
-    SQRT_EPSILON,
+    EPS_POW_1_4, EPS_POW_2_3, EPS_POW_3_4, SAMPLE_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{
         CubicBezierSegment, LineSegment, QuadraticBezierSegment,
         roots::{
@@ -37,9 +36,16 @@ const CANDIDATE_PARAM_MARGIN: f64 = EPS_POW_1_4;
 /// in normalized `[-1, 1]²` coordinates (`ε^(3/4) ≈ 1.8e-12`).
 const BEZOUT_DEGENERATE_TOL: f64 = EPS_POW_3_4;
 
-/// Relative threshold below which a normalized cubic's `t^3` term is treated as quadratic
-/// (`64ε`, so only true roundoff-level cubic terms such as degree-elevated quadratics are truncated).
-const NEAR_QUADRATIC_TOL: f64 = POLY_ROUNDOFF_EPSILON;
+/// Relative threshold below which a normalized cubic's `t^3` term or a single coordinate axis's
+/// power-basis polynomial is negligible (`14·ε`).
+const NEAR_QUADRATIC_TOL: f64 = 14.0 * f64::EPSILON;
+
+/// End-to-end roundoff bound (`80·ε`) for the 3-stage cubic Bézout pipeline
+/// (2-FMA cross products -> 3×3 determinant -> degree-9 Bernstein evaluation).
+const BEZOUT_DET_ROUNDOFF: f64 = 80.0 * f64::EPSILON;
+
+/// Pairwise curve-evaluation residual tolerance in normalized `[-1, 1]²` coordinates (`10·ε`).
+const PAIR_EVAL_ROUNDOFF: f64 = 2.0 * SAMPLE_ROUNDOFF_EPSILON;
 
 /// Parameter step convergence floor for 2D Newton-Raphson polishing (`4 * ε`).
 const NEWTON_STEP_TOL: f64 = 4.0 * f64::EPSILON;
@@ -151,10 +157,10 @@ impl BezierCurve for QuadraticBezierSegment {
         if max_norm == 0.0 {
             return roots;
         }
-        if x_norm > POLY_ROUNDOFF_EPSILON * max_norm {
+        if x_norm > NEAR_QUADRATIC_TOL * max_norm {
             roots.extend(solve_quadratic(p.c2.x, p.c1.x, c0.x));
         }
-        if y_norm > POLY_ROUNDOFF_EPSILON * max_norm {
+        if y_norm > NEAR_QUADRATIC_TOL * max_norm {
             roots.extend(solve_quadratic(p.c2.y, p.c1.y, c0.y));
         }
         filter_and_dedup_params(self, target, roots)
@@ -223,10 +229,10 @@ impl BezierCurve for CubicBezierSegment {
         }
         let lo = -CANDIDATE_PARAM_MARGIN;
         let hi = 1.0 + CANDIDATE_PARAM_MARGIN;
-        if x_norm > POLY_ROUNDOFF_EPSILON * max_norm {
+        if x_norm > NEAR_QUADRATIC_TOL * max_norm {
             roots.extend(solve_cubic_on(p.c3.x, p.c2.x, p.c1.x, c0.x, lo, hi));
         }
-        if y_norm > POLY_ROUNDOFF_EPSILON * max_norm {
+        if y_norm > NEAR_QUADRATIC_TOL * max_norm {
             roots.extend(solve_cubic_on(p.c3.y, p.c2.y, p.c1.y, c0.y, lo, hi));
         }
         filter_and_dedup_params(self, target, roots)
@@ -303,7 +309,7 @@ impl Normalization {
             .max(b2.max.x.abs())
             .max(b2.min.y.abs())
             .max(b2.max.y.abs());
-        let pad = EVAL_ROUNDOFF_EPSILON * coord_scale;
+        let pad = PAIR_EVAL_ROUNDOFF * coord_scale;
         if !b1.intersects_with_margin(&b2, pad) {
             return None;
         }
@@ -361,12 +367,12 @@ fn refine_curve_pair<C1: ParamCurve, C2: ParamCurve>(
     t1 = best_t1;
     t2 = best_t2;
 
-    for _ in 0..10 {
+    for _ in 0..16 {
         let diff = c1.sample(t1) - c2.sample(t2);
         let err_sq = diff.square_length();
         // Already converged to evaluation roundoff: do not divide O(ε) noise by a potentially
         // small near-tangent Jacobian determinant.
-        if err_sq <= EVAL_ROUNDOFF_EPSILON * EVAL_ROUNDOFF_EPSILON {
+        if err_sq <= PAIR_EVAL_ROUNDOFF * PAIR_EVAL_ROUNDOFF {
             break;
         }
 
@@ -384,24 +390,33 @@ fn refine_curve_pair<C1: ParamCurve, C2: ParamCurve>(
         let dt1 = (diff.x * d2.y - diff.y * d2.x) / det;
         let dt2 = (d1.y * diff.x - d1.x * diff.y) / det;
 
-        let next_t1 = (t1 + dt1).clamp(0.0, 1.0);
-        let next_t2 = (t2 + dt2).clamp(0.0, 1.0);
-        let next_err_sq = eval_err_sq(next_t1, next_t2);
-
-        if next_err_sq < best_err_sq {
-            best_t1 = next_t1;
-            best_t2 = next_t2;
-            best_err_sq = next_err_sq;
+        // Backtracking line search: near zero-velocity cusps (`from == ctrl1`), a full Newton
+        // step can temporarily overshoot curvature (`½ c'' dt² > |diff|`); halving `α` recovers
+        // strict descent in `O(α²)` while keeping quadratic convergence at `α = 1`.
+        let mut alpha = 1.0;
+        let mut accepted = false;
+        for _ in 0..6 {
+            let next_t1 = (t1 + alpha * dt1).clamp(0.0, 1.0);
+            let next_t2 = (t2 + alpha * dt2).clamp(0.0, 1.0);
+            let next_err_sq = eval_err_sq(next_t1, next_t2);
+            if next_err_sq < best_err_sq {
+                best_t1 = next_t1;
+                best_t2 = next_t2;
+                best_err_sq = next_err_sq;
+            }
+            if next_err_sq < err_sq {
+                t1 = next_t1;
+                t2 = next_t2;
+                accepted = true;
+                break;
+            }
+            alpha *= 0.5;
         }
-
-        if next_err_sq >= err_sq {
+        if !accepted {
             break;
         }
 
-        t1 = next_t1;
-        t2 = next_t2;
-
-        if dt1.abs() <= NEWTON_STEP_TOL && dt2.abs() <= NEWTON_STEP_TOL {
+        if (alpha * dt1).abs() <= NEWTON_STEP_TOL && (alpha * dt2).abs() <= NEWTON_STEP_TOL {
             break;
         }
     }
@@ -652,7 +667,7 @@ impl BezoutDet {
         norm_roundoff: f64,
         params_c1: impl Fn(Point) -> SmallVec<[f64; 6]>,
     ) -> SmallVec<[(f64, f64); 3]> {
-        let cancel_floor = POLY_ROUNDOFF_EPSILON * self.term_scale;
+        let cancel_floor = BEZOUT_DET_ROUNDOFF * self.term_scale;
         for c in &mut self.coeffs {
             if c.abs() <= cancel_floor {
                 *c = 0.0;

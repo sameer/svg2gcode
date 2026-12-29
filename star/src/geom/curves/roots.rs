@@ -19,21 +19,21 @@
 use smallvec::SmallVec;
 
 use crate::geom::{
-    EPS_POW_2_3, EPS_POW_3_4, POLY_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    EPS_POW_2_3, EPS_POW_3_4, SQRT_EPSILON,
     primitives::{diff_of_products, lerp_f64},
 };
 
 /// Relative leading-coefficient threshold below which a normalized `O(1)` polynomial drops degree
-/// (`64 * ε`, matching Higham's `γ_n` bound for degree-≤ 9 evaluation).
-const DEGENERATE_COEFF_TOL: f64 = POLY_ROUNDOFF_EPSILON;
+/// (`40·ε`, covering squared canonical-frame coefficient noise from upstream curve mappings).
+pub(in crate::geom) const DEGENERATE_COEFF_TOL: f64 = 40.0 * f64::EPSILON;
 
 /// Residual floor for accepting a tangential (zero-derivative) or boundary root on a normalized
 /// `O(1)` polynomial (`ε^(2/3) ≈ 2.9e-11`).
 const NORMALIZED_ZERO_TOL: f64 = EPS_POW_2_3;
 
-/// Tighter zero threshold (`64 * ε`) for detecting a root landing directly on an exact de
-/// Casteljau dyadic split point.
-const SPLIT_ZERO_TOL: f64 = POLY_ROUNDOFF_EPSILON;
+/// Worst-case degree-9 de Casteljau evaluation roundoff (`14·ε`) on normalized `[-1, 1]`
+/// coefficients, used to filter noise when inspecting neighbor differences at a dyadic split.
+const BERNSTEIN_EVAL_TOL: f64 = 14.0 * f64::EPSILON;
 
 /// Relative deduplication distance between distinct roots (`ε^(2/3) ≈ 2.9e-11`).
 const ROOT_DEDUP_TOL: f64 = EPS_POW_2_3;
@@ -939,14 +939,14 @@ pub(in crate::geom) fn solve_bernstein_on_unit_interval(coeffs: &[f64]) -> Small
         let (left, right) = split_bernstein_half(&b);
         // Check if `mid` itself is a root (odd or even multiplicity) using the exact
         // left/right Bernstein control polygons, without firing on monotone flat tails.
-        // Scale the neighbor-difference threshold relative to `max(|b_mid|, ε * max_sub)`
-        // so both tiny sub-`SPLIT_ZERO_TOL` flat bands and noisy zero-bands around exact
-        // dyadic high-multiplicity roots find the true leading nonzero terms on each side.
+        // Uses `NORMALIZED_ZERO_TOL` consistently with non-dyadic extrema so a tangent root
+        // landing directly on `0.5` (where `left` and `right` are each monotone) is not dropped
+        // when upstream polynomial assembly noise exceeds `BERNSTEIN_EVAL_TOL`.
         if let Some(&b_mid) = left.last()
-            && b_mid.abs() <= SPLIT_ZERO_TOL
+            && b_mid.abs() <= NORMALIZED_ZERO_TOL
         {
             let rel_tol = (16.0 * b_mid.abs())
-                .max(16.0 * f64::EPSILON * max_sub)
+                .max(BERNSTEIN_EVAL_TOL * max_sub)
                 .max(f64::MIN_POSITIVE);
             if let Some(&left_near) = left
                 .iter()

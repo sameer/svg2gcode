@@ -1,5 +1,6 @@
 [workspace]
 members = ["g_code", "cli", "web", "star", "epilog"]
+exclude = ["fuzz"]
 default-members = ["cli"]
 resolver = "2"
 

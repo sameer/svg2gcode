@@ -5,7 +5,7 @@ use std::f64::consts::{PI, TAU};
 use smallvec::SmallVec;
 
 use crate::geom::{
-    EPS_POW_3_4, POLY_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    CROSS_ROUNDOFF_EPSILON, EPS_POW_3_4, SAMPLE_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{
         Arc, ArcFlags, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc,
         roots::{solve_quadratic, solve_quartic_on},
@@ -13,6 +13,9 @@ use crate::geom::{
     primitives::{Angle, Point, Vector, diff_of_products, vector},
     traits::ParamCurve,
 };
+
+/// Coordinate-quantization tolerance floor for `split_range` + `sample` (`10·ε`).
+const FLATTEN_COORD_ROUNDOFF: f64 = 2.0 * SAMPLE_ROUNDOFF_EPSILON;
 
 /// A single output primitive produced by [`FlattenWithArcs`].
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -60,7 +63,7 @@ impl SvgArc {
         let un = u * inv_scale;
         let vn = v * inv_scale;
         let cross = un.cross(vn);
-        if cross.abs() <= POLY_ROUNDOFF_EPSILON * (u_len * inv_scale) * (v_len * inv_scale) {
+        if cross.abs() <= CROSS_ROUNDOFF_EPSILON * (u_len * inv_scale) * (v_len * inv_scale) {
             return None;
         }
 
@@ -487,7 +490,7 @@ impl FlattenWithArcs for QuadraticBezierSegment {
         }
         let tolerance = tolerance
             .max(SQRT_EPSILON * extent)
-            .max(crate::geom::EVAL_ROUNDOFF_EPSILON * coord_scale);
+            .max(FLATTEN_COORD_ROUNDOFF * coord_scale);
         outside_in_flatten(self, tolerance, Self::try_fit, acc);
     }
 }
@@ -734,7 +737,7 @@ impl FlattenWithArcs for CubicBezierSegment {
         // `16ε * coord_scale` (absorbs coordinate ULP quantization noise in `split_range()`).
         let tolerance = tolerance
             .max(SQRT_EPSILON * extent)
-            .max(crate::geom::EVAL_ROUNDOFF_EPSILON * coord_scale);
+            .max(FLATTEN_COORD_ROUNDOFF * coord_scale);
         if self.approx_linear(tolerance) {
             if self.to != self.from {
                 acc.push(ArcOrLineSegment::Line(self.baseline()));
@@ -1010,7 +1013,7 @@ impl FlattenWithArcs for Arc {
         let coord_scale = arc.center.x.abs().max(arc.center.y.abs()).max(max_radius);
         let tolerance = tolerance
             .max(SQRT_EPSILON * max_radius)
-            .max(crate::geom::EVAL_ROUNDOFF_EPSILON * coord_scale);
+            .max(FLATTEN_COORD_ROUNDOFF * coord_scale);
         outside_in_flatten(arc, tolerance, Self::try_fit, acc);
     }
 }
@@ -1260,7 +1263,7 @@ mod tests {
             .max(1.0);
         let dist = approx_max_deviation_with_ts(&cbs, &segments, &cbs_critical_ts(&cbs));
         assert!(
-            dist <= tolerance + crate::geom::EVAL_ROUNDOFF_EPSILON * coord_scale,
+            dist <= tolerance + super::FLATTEN_COORD_ROUNDOFF * coord_scale,
             "Hausdorff distance {dist} exceeds tolerance {tolerance} for {cbs:?}"
         );
 
@@ -1285,9 +1288,9 @@ mod tests {
             let q_extent = (qbs.ctrl - qbs.from).length();
             let eff_tol = tolerance
                 .max(crate::geom::SQRT_EPSILON * q_extent)
-                .max(crate::geom::EVAL_ROUNDOFF_EPSILON * q_scale);
+                .max(super::FLATTEN_COORD_ROUNDOFF * q_scale);
             assert!(
-                0.5 * q_extent <= eff_tol + crate::geom::EVAL_ROUNDOFF_EPSILON * q_scale,
+                0.5 * q_extent <= eff_tol + super::FLATTEN_COORD_ROUNDOFF * q_scale,
                 "empty QBS arc flattening exceeded tolerance: qbs={qbs:?}, tol={tolerance}"
             );
         } else {
@@ -1298,7 +1301,7 @@ mod tests {
             }
             let q_dist = approx_max_deviation_with_ts(&qbs, &q_segments, &qbs_apex_ts(&qbs));
             assert!(
-                q_dist <= tolerance + crate::geom::EVAL_ROUNDOFF_EPSILON * q_scale,
+                q_dist <= tolerance + super::FLATTEN_COORD_ROUNDOFF * q_scale,
                 "QBS Hausdorff distance {q_dist} exceeds tolerance {tolerance} for {qbs:?}"
             );
         }
@@ -1379,7 +1382,7 @@ mod tests {
 
         let dist = approx_max_deviation_with_ts(&raw_arc, &segments, &arc_axis_ts(&raw_arc));
         assert!(
-            dist <= tolerance + crate::geom::EVAL_ROUNDOFF_EPSILON * coord_scale,
+            dist <= tolerance + super::FLATTEN_COORD_ROUNDOFF * coord_scale,
             "Hausdorff distance {dist} exceeds tolerance {tolerance}; raw_arc={raw_arc:?}, segments={segments:?}"
         );
     }
@@ -1445,13 +1448,13 @@ mod tests {
                 let scale = center.x.abs().max(center.y.abs()).max(rx_mag).max(1.0);
                 let eff_tol = tolerance
                     .max(crate::geom::SQRT_EPSILON * rx_mag)
-                    .max(crate::geom::EVAL_ROUNDOFF_EPSILON * scale);
+                    .max(super::FLATTEN_COORD_ROUNDOFF * scale);
                 for [a, b] in segs.array_windows::<2>() {
                     assert_eq!(a.to(), b.from(), "high-eccentricity join discontinuity");
                 }
                 let err = approx_max_deviation_with_ts(&arc, &segs, &arc_axis_ts(&arc));
                 assert!(
-                    err <= eff_tol + crate::geom::EVAL_ROUNDOFF_EPSILON * scale,
+                    err <= eff_tol + super::FLATTEN_COORD_ROUNDOFF * scale,
                     "high-eccentricity ellipse err={err} > eff_tol={eff_tol} for {arc:?}"
                 );
             }
@@ -1490,7 +1493,7 @@ mod tests {
                     .max((cbs.to - cbs.ctrl2).length());
                 let eff_tol = tolerance
                     .max(crate::geom::SQRT_EPSILON * ext)
-                    .max(crate::geom::EVAL_ROUNDOFF_EPSILON * scale);
+                    .max(super::FLATTEN_COORD_ROUNDOFF * scale);
                 if segs.is_empty() {
                     assert_eq!(cbs.from, cbs.to);
                     assert!(cbs.approx_linear(eff_tol));
@@ -1502,7 +1505,7 @@ mod tests {
                     }
                     let err = approx_max_deviation_with_ts(&cbs, &segs, &cbs_critical_ts(&cbs));
                     assert!(
-                        err <= eff_tol + crate::geom::EVAL_ROUNDOFF_EPSILON * scale,
+                        err <= eff_tol + super::FLATTEN_COORD_ROUNDOFF * scale,
                         "edge cubic err={err} > eff_tol={eff_tol} for {cbs:?}"
                     );
                 }
@@ -1537,7 +1540,7 @@ mod tests {
                     .max((qbs.to - qbs.ctrl).length());
                 let eff_tol = tolerance
                     .max(crate::geom::SQRT_EPSILON * ext)
-                    .max(crate::geom::EVAL_ROUNDOFF_EPSILON * scale);
+                    .max(super::FLATTEN_COORD_ROUNDOFF * scale);
                 if segs.is_empty() {
                     assert_eq!(qbs.from, qbs.to);
                     assert!(qbs.approx_linear(eff_tol));
@@ -1549,7 +1552,7 @@ mod tests {
                     }
                     let err = approx_max_deviation_with_ts(&qbs, &segs, &qbs_apex_ts(&qbs));
                     assert!(
-                        err <= eff_tol + crate::geom::EVAL_ROUNDOFF_EPSILON * scale,
+                        err <= eff_tol + super::FLATTEN_COORD_ROUNDOFF * scale,
                         "far qbs err={err} > eff_tol={eff_tol} for {qbs:?}"
                     );
                 }

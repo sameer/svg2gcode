@@ -15,11 +15,13 @@ use super::{
     bezier::{BezierCurve, enforce_bezout_bound},
 };
 use crate::geom::{
-    EPS_POW_1_4, EPS_POW_2_3, EPS_POW_3_4, EVAL_ROUNDOFF_EPSILON, POLY_ROUNDOFF_EPSILON,
-    SQRT_EPSILON,
+    EPS_POW_1_4, EPS_POW_2_3, EPS_POW_3_4, SAMPLE_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{
         Arc, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc,
-        roots::{bernstein_mul, solve_bernstein_on_unit_interval, solve_quartic, solve_quartic_on},
+        roots::{
+            DEGENERATE_COEFF_TOL, bernstein_mul, solve_bernstein_on_unit_interval, solve_quartic,
+            solve_quartic_on,
+        },
     },
     primitives::{Angle, Box2D, Point, Transform, Vector, vector},
     traits::{BoundingBox, ParamCurve},
@@ -30,6 +32,18 @@ const NEWTON_MAX_ITERATIONS: usize = 16;
 
 /// Convergence tolerance for Newton's method solvers (`ε^(3/4) ≈ 1.8e-12`).
 const NEWTON_EPSILON: f64 = EPS_POW_3_4;
+
+/// Composed canonical-space position roundoff (`19·ε`) for mapping a sampled curve point into
+/// `UnitCircleFrame` (curve sampling + arc-center reconstruction + center subtraction + 2-FMA
+/// rotation/scaling).
+const UNIT_FRAME_ROUNDOFF: f64 = 19.0 * f64::EPSILON;
+
+/// Radial polynomial roundoff (`40·ε`) for `|Q(t)|² - 1` built from `UnitCircleFrame`-mapped
+/// Bézier control points (`2 × UNIT_FRAME_ROUNDOFF` plus polynomial assembly).
+const ARC_BEZIER_POLY_ROUNDOFF: f64 = 40.0 * f64::EPSILON;
+
+/// Pairwise curve-evaluation residual tolerance (`10·ε`).
+const PAIR_EVAL_ROUNDOFF: f64 = 2.0 * SAMPLE_ROUNDOFF_EPSILON;
 
 /// Coordinate transformation mapping world space into the canonical unit-circle space
 /// of an ellipse, coupled with the angular bounds and analytical roundoff of the arc.
@@ -44,8 +58,8 @@ struct UnitCircleFrame {
     start_angle: Angle,
     sweep_angle: Angle,
     /// Analytical canonical-space position roundoff:
-    /// `EVAL_ROUNDOFF_EPSILON * max(coord_scale / min_radius, 1)` (capped at `ε^(1/4)`).
-    /// World-space `P - center` at magnitude `coord_scale` has `O(16ε · coord_scale)` roundoff,
+    /// `UNIT_FRAME_ROUNDOFF * max(coord_scale / min_radius, 1)` (capped at `ε^(1/4)`).
+    /// World-space `P - center` at magnitude `coord_scale` has `O(19ε · coord_scale)` roundoff,
     /// which scaling by `1 / min_radius` amplifies into canonical unit-circle space.
     unit_roundoff: f64,
 }
@@ -61,9 +75,9 @@ impl UnitCircleFrame {
         let coord_scale =
             arc.center.x.abs().max(arc.center.y.abs()) + arc.radii.x.abs().max(arc.radii.y.abs());
         let unit_roundoff = if min_radius > 0.0 {
-            (EVAL_ROUNDOFF_EPSILON * (coord_scale / min_radius).max(1.0)).min(EPS_POW_1_4)
+            (UNIT_FRAME_ROUNDOFF * (coord_scale / min_radius).max(1.0)).min(EPS_POW_1_4)
         } else {
-            EVAL_ROUNDOFF_EPSILON
+            UNIT_FRAME_ROUNDOFF
         };
         Self {
             center: arc.center,
@@ -171,7 +185,7 @@ impl UnitCircleFrame {
             .max(1.0);
         let radial_tol = self
             .unit_roundoff
-            .max(EVAL_ROUNDOFF_EPSILON * seg_scale)
+            .max(PAIR_EVAL_ROUNDOFF * seg_scale)
             .min(EPS_POW_1_4);
         let snap_tol = (2.0 * radial_tol).sqrt();
         let line_dir = canonical_segment.to_vector();
@@ -348,7 +362,7 @@ fn intersect_unit_circle_bezier<C: BezierCurve>(
         .chain(&by)
         .fold(1.0_f64, |acc, &v| acc.max(v.abs()));
     let radial_tol = (to_unit.unit_roundoff * 4.0)
-        .max(POLY_ROUNDOFF_EPSILON * bezier_scale)
+        .max(ARC_BEZIER_POLY_ROUNDOFF * bezier_scale)
         .min(EPS_POW_1_4);
 
     let unit_box = Box2D::new(Point::new(-1.0, -1.0), Point::new(1.0, 1.0));
@@ -467,7 +481,7 @@ fn intersect_arc_bezier<C: BezierCurve>(svg_arc: &SvgArc, curve: &C) -> SmallVec
     let max_r = arc.radii.x.abs().max(arc.radii.y.abs());
     let margin = (4.0 * svg_arc_center_roundoff(&arc, coord_scale))
         .min(EPS_POW_1_4 * max_r)
-        .max(EVAL_ROUNDOFF_EPSILON * coord_scale);
+        .max(PAIR_EVAL_ROUNDOFF * coord_scale);
     if !b1.intersects_with_margin(&b2, margin) {
         return smallvec![];
     }
@@ -527,7 +541,7 @@ fn svg_arc_center_roundoff(arc: &Arc, coord_scale: f64) -> f64 {
     } else {
         mag.sin().abs().max(SQRT_EPSILON)
     };
-    EVAL_ROUNDOFF_EPSILON * coord_scale / sin_factor
+    UNIT_FRAME_ROUNDOFF * coord_scale / sin_factor
 }
 
 /// Finds the parameterized intersections of two world-space circular arcs.
@@ -741,7 +755,7 @@ fn refine_arc_arc(arc1: &Arc, arc2: &Arc, mut t: f64, mut u: f64) -> Option<(f64
     let center_roundoff = svg_arc_center_roundoff(arc1, coord_scale)
         .max(svg_arc_center_roundoff(arc2, coord_scale))
         .min(EPS_POW_1_4 * min_radius);
-    let linear_tolerance = (EVAL_ROUNDOFF_EPSILON * coord_scale)
+    let linear_tolerance = (PAIR_EVAL_ROUNDOFF * coord_scale)
         .max(EPS_POW_3_4 * max_radius)
         .max(center_roundoff);
 
@@ -856,7 +870,7 @@ fn intersect_elliptical_arcs(arc1: &Arc, arc2: &Arc) -> SmallVec<[(f64, f64); 3]
     // q4 drops below `solve_quartic`'s leading-coefficient threshold (`64 * ε`, so
     // `solve_quartic` returns ≤ 3 roots). The pole is a single point on the ellipse, so
     // seed only the closer of the two seam endpoints (0.0 or 1.0).
-    if sweep2.abs() >= TAU - SQRT_EPSILON && q4.abs() <= POLY_ROUNDOFF_EPSILON * q_max {
+    if sweep2.abs() >= TAU - SQRT_EPSILON && q4.abs() <= DEGENERATE_COEFF_TOL * q_max {
         let p0 = to_unit1.map_point(arc2.sample(0.0));
         let p1 = to_unit1.map_point(arc2.sample(1.0));
         let err0 = (p0.to_vector().square_length() - 1.0).abs();
@@ -944,7 +958,7 @@ impl Intersections<SvgArc> for SvgArc {
             .max(svg_arc_center_roundoff(&arc2, coord_scale));
         let margin = (4.0 * center_drift)
             .min(EPS_POW_1_4 * r_scale)
-            .max(EVAL_ROUNDOFF_EPSILON * coord_scale);
+            .max(PAIR_EVAL_ROUNDOFF * coord_scale);
         if !b1.intersects_with_margin(&b2, margin) {
             return smallvec![];
         }
@@ -1098,7 +1112,7 @@ mod tests {
                 tc.event("near_miss/arc_line_far_endpoint");
                 let r = tc.draw(coord(0.5, 20.0));
                 let offset = 10.0_f64.powf(tc.draw(coord(0.0, 9.0)));
-                let roundoff = EVAL_ROUNDOFF_EPSILON * (offset + r);
+                let roundoff = UNIT_FRAME_ROUNDOFF * (offset + r);
                 // Stay well above the linear O(δ) roundoff band (and below the O(√δ) band).
                 let min_gap = (20.0 * roundoff).max(1e-7 * r);
                 let gap = r * 10.0_f64.powf(tc.draw(coord((min_gap / r).log10(), -2.0)));
@@ -1159,7 +1173,7 @@ mod tests {
                 } else {
                     mag.sin().abs().max(SQRT_EPSILON)
                 };
-                let min_ang = (20.0 * EVAL_ROUNDOFF_EPSILON * ratio / sin_factor).max(1e-7);
+                let min_ang = (20.0 * UNIT_FRAME_ROUNDOFF * ratio / sin_factor).max(1e-7);
                 if min_ang >= 1e-2 {
                     return;
                 }

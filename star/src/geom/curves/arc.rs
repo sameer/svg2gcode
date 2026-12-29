@@ -4,12 +4,16 @@ use std::{
 };
 
 use crate::geom::{
-    EVAL_ROUNDOFF_EPSILON,
     primitives::{
         Angle, Box2D, Point, Transform, Vector, diff_of_products, point, sum_of_products, vector,
     },
     traits::{BoundingBox, ParamCurve, Transformable},
 };
+
+/// Relative semi-axis equality threshold for circular arcs and Blinn 2×2 SVD circle snapping:
+/// worst-case `|s1 - s2| / s1` (`<= 14·ε`) for a rotated/scaled circle under 2-FMA matrix
+/// assembly and `hypot`-based SVD.
+const CIRCLE_SNAP_REL_TOL: f64 = 14.0 * f64::EPSILON;
 
 /// Flags distinguishing the four possible elliptical arcs between two endpoints.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -106,7 +110,7 @@ impl Arc {
     pub const fn is_circular(&self) -> bool {
         let rx = self.radii.x.abs();
         let ry = self.radii.y.abs();
-        (rx - ry).abs() <= EVAL_ROUNDOFF_EPSILON * rx
+        (rx - ry).abs() <= CIRCLE_SNAP_REL_TOL * rx
     }
 }
 
@@ -420,7 +424,7 @@ impl Transformable for SvgArc {
                     (rot_norm - refl_norm).abs()
                 };
                 // Check if the image is (almost) a circle, matching `Arc::is_circular()`.
-                if (s1 - s2).abs() <= EVAL_ROUNDOFF_EPSILON * s1 {
+                if (s1 - s2).abs() <= CIRCLE_SNAP_REL_TOL * s1 {
                     (Angle::zero(), Vector::splat(rot_norm.hypot(refl_norm)))
                 } else {
                     let ax = Angle::radians(f64::midpoint(

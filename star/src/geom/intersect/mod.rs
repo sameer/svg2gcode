@@ -7,11 +7,14 @@ use bezier::BezierCurve;
 use smallvec::{SmallVec, smallvec};
 
 use crate::geom::{
-    EPS_POW_2_3, EVAL_ROUNDOFF_EPSILON, POLY_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    CROSS_ROUNDOFF_EPSILON, EPS_POW_2_3, SAMPLE_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc},
     primitives::Point,
     traits::{BoundingBox, ParamCurve},
 };
+
+/// Pairwise curve-evaluation residual tolerance (`10·ε`, two independently sampled endpoints).
+const PAIR_ROUNDOFF_EPSILON: f64 = 2.0 * SAMPLE_ROUNDOFF_EPSILON;
 
 /// Computes exact parametric `(t, u) ∈ [0, 1]²` intersections between `self` and `Rhs`.
 ///
@@ -77,14 +80,14 @@ impl Intersections<LineSegment> for LineSegment {
 
         let self_len = self_sq.sqrt();
         let rhs_len = rhs_sq.sqrt();
-        let snap_tol = EVAL_ROUNDOFF_EPSILON * coord_scale;
+        let snap_tol = PAIR_ROUNDOFF_EPSILON * coord_scale;
         if b1.intersects_with_margin(&b2, snap_tol) {
             let v1 = self.to_vector();
             let v2 = rhs.to_vector();
             let det = v1.cross(v2);
             // Directional noise in `v1, v2` is `O(ε · coord_scale)`, so `det = v1 × v2` has
             // roundoff `O(ε · coord_scale · (|v1| + |v2|))` in addition to `O(ε · |v1| · |v2|)`.
-            let det_tol = POLY_ROUNDOFF_EPSILON
+            let det_tol = CROSS_ROUNDOFF_EPSILON
                 * (self_len * rhs_len).max(coord_scale * (self_len + rhs_len));
             if det.abs() > det_tol {
                 let diff = rhs.from - self.from;
@@ -123,7 +126,7 @@ impl Intersections<LineSegment> for LineSegment {
 
         // Parallel: test the shorter segment's endpoints against the longer segment's line
         // (the longer line has the smaller directional roundoff `ε · coord_scale / |v|`).
-        let dist_tol = (POLY_ROUNDOFF_EPSILON * self_len.max(rhs_len)).max(snap_tol);
+        let dist_tol = (CROSS_ROUNDOFF_EPSILON * self_len.max(rhs_len)).max(snap_tol);
         let collinear = if self_len >= rhs_len {
             let line1 = self.to_line();
             line1.distance_to_point(rhs.from) <= dist_tol
@@ -179,9 +182,9 @@ fn filter_line_segment_roots(
 ) -> SmallVec<[(f64, f64); 3]> {
     let line_vec = line_seg.to_vector();
     let line_len_sq = line_vec.square_length();
-    let residual_tol = (EPS_POW_2_3 * world_extent).max(EVAL_ROUNDOFF_EPSILON * coord_scale);
+    let residual_tol = (EPS_POW_2_3 * world_extent).max(PAIR_ROUNDOFF_EPSILON * coord_scale);
     let residual_tol_sq = residual_tol * residual_tol;
-    let endpoint_tol = EVAL_ROUNDOFF_EPSILON * coord_scale;
+    let endpoint_tol = PAIR_ROUNDOFF_EPSILON * coord_scale;
     let endpoint_tol_sq = endpoint_tol * endpoint_tol;
     let check_t = |t: f64, tol_sq: f64| -> Option<(f64, f64)> {
         if !(-SQRT_EPSILON..=1.0 + SQRT_EPSILON).contains(&t) {
@@ -259,7 +262,7 @@ fn intersect_bezier_line<C: BezierCurve>(
         .max(b2.max.x.abs())
         .max(b2.min.y.abs())
         .max(b2.max.y.abs());
-    if !b1.intersects_with_margin(&b2, EVAL_ROUNDOFF_EPSILON * coord_scale) {
+    if !b1.intersects_with_margin(&b2, PAIR_ROUNDOFF_EPSILON * coord_scale) {
         return smallvec![];
     }
     let line_vec = line_seg.to_vector();
@@ -275,7 +278,7 @@ fn intersect_bezier_line<C: BezierCurve>(
     let union = b1.union(&b2);
     let extent = union.width().max(union.height());
     let collinear_tol =
-        (EPS_POW_2_3 * extent).max(EVAL_ROUNDOFF_EPSILON * coord_scale) * line_vec.length();
+        (EPS_POW_2_3 * extent).max(PAIR_ROUNDOFF_EPSILON * coord_scale) * line_vec.length();
     if max_dist <= collinear_tol {
         return smallvec![];
     }
