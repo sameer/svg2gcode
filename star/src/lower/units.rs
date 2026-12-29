@@ -23,19 +23,21 @@ pub enum DimensionHint {
     Other,
 }
 
+/// Parse the first length in the given attribute.
+pub fn parse_length_attr(node: Node, attr: &str) -> Option<Length> {
+    node.attribute(attr)
+        .map(LengthListParser::from)
+        .and_then(|mut parser| parser.next())
+        .transpose()
+        .ok()
+        .flatten()
+}
+
 impl ViewportState {
     /// Convenience function for converting a length attribute to user units
     pub fn length_attr_to_user_units(&self, node: Node, attr: &str) -> Option<f64> {
-        let l = node
-            .attribute(attr)
-            .map(LengthListParser::from)
-            .and_then(|mut parser| parser.next())
-            .transpose()
-            .ok()
-            .flatten()?;
-
         Some(self.length_to_user_units(
-            l,
+            parse_length_attr(node, attr)?,
             match attr {
                 "x" | "x1" | "x2" | "cx" | "rx" | "width" => DimensionHint::Horizontal,
                 "y" | "y1" | "y2" | "cy" | "ry" | "height" => DimensionHint::Vertical,
