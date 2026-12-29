@@ -112,7 +112,7 @@ pub fn quadratic_bezier(tc: &TestCase, bounds: Box2D) -> QuadraticBezierSegment 
 
 #[hegel::composite]
 pub fn cubic_bezier(tc: &TestCase, bounds: Box2D) -> CubicBezierSegment {
-    let mut seg = match tc.draw(gs::integers::<u8>().min_value(0).max_value(5)) {
+    let mut seg = match tc.draw(gs::integers::<u8>().min_value(0).max_value(6)) {
         // Zero endpoint tangent (cusp) or coincident interior controls
         2 => {
             tc.event("cubic/cusp");
@@ -182,6 +182,44 @@ pub fn cubic_bezier(tc: &TestCase, bounds: Box2D) -> CubicBezierSegment {
             );
             c
         }
+        // Interior cusp (δ == 0) or self-intersecting loop (δ > 0) at t = 0.5
+        6 => {
+            let is_loop = tc.draw(gs::booleans());
+            tc.event(if is_loop {
+                "cubic/self_loop"
+            } else {
+                "cubic/interior_cusp"
+            });
+            let delta = if is_loop {
+                tc.draw(coord(0.1, 1.5))
+            } else {
+                0.0
+            };
+            let h = tc.draw(coord(0.5, 2.0));
+            let s = tc.draw(coord(0.2, bounds.size().x.min(bounds.size().y) * 0.15));
+            let rot = Angle::radians(tc.draw(coord(0.0, TAU)));
+            let center = tc.draw(point_in(Box2D::new(
+                bounds.min.lerp(bounds.max, 0.25),
+                bounds.min.lerp(bounds.max, 0.75),
+            )));
+            let tf = Transform::scale(s, s)
+                .then_rotate(rot)
+                .then_translate(center - Point::zero());
+            let clamp_pt = |p: Point| {
+                point(
+                    p.x.clamp(bounds.min.x, bounds.max.x),
+                    p.y.clamp(bounds.min.y, bounds.max.y),
+                )
+            };
+            // Canonical symmetric cubic: derivative at t=0.5 is 3/4*(P3 - P0 + P2 - P1) = (-3/2*δ, 0).
+            // δ == 0 gives an exact interior cusp; δ > 0 gives an interior self-crossing loop.
+            CubicBezierSegment {
+                from: clamp_pt(tf.transform_point(point(-1.0, 0.0))),
+                ctrl1: clamp_pt(tf.transform_point(point(1.0 + delta, h))),
+                ctrl2: clamp_pt(tf.transform_point(point(-1.0 - delta, h))),
+                to: clamp_pt(tf.transform_point(point(1.0, 0.0))),
+            }
+        }
         // General uniform cubic
         _ => {
             tc.event("cubic/general");
@@ -219,7 +257,29 @@ pub fn svg_arc(tc: &TestCase, bounds: Box2D) -> SvgArc {
     let x_rotation = Angle::radians(tc.draw(coord(0.0, TAU)));
     let sign = if tc.draw(gs::booleans()) { 1.0 } else { -1.0 };
 
-    let (rx, ry, sweep_rad) = match tc.draw(gs::integers::<u8>().min_value(0).max_value(5)) {
+    let arc_kind = tc.draw(gs::integers::<u8>().min_value(0).max_value(7));
+    // Undersized radii (`λ > 1`, exercising SVG F.6.6 radius scale-up directly)
+    if arc_kind == 6 {
+        tc.event("arc/undersized_radii");
+        let seg = tc.draw(line_segment(bounds));
+        let half_chord = (seg.to - seg.from).length() * 0.5;
+        let shrink = tc.draw(coord(0.05, 0.9));
+        let aspect = tc.draw(coord(0.1, 1.0));
+        let rx = (half_chord * shrink).max(1e-6);
+        let ry = (rx * aspect).max(1e-6);
+        return SvgArc {
+            from: seg.from,
+            to: seg.to,
+            radii: vector(rx, ry),
+            x_rotation: Angle::radians(tc.draw(coord(0.0, TAU))),
+            flags: super::curves::ArcFlags {
+                large_arc: tc.draw(gs::booleans()),
+                sweep: tc.draw(gs::booleans()),
+            },
+        };
+    }
+
+    let (rx, ry, sweep_rad) = match arc_kind {
         // Exact circular arc (exercises Arc::is_circular() and intersect_circles)
         2 => {
             tc.event("arc/circle");
@@ -258,6 +318,13 @@ pub fn svg_arc(tc: &TestCase, bounds: Box2D) -> SvgArc {
                 (r, r, sweep)
             }
         }
+        // Micro-sweep arc (exercises `sweep < √ε` endpoint-snap capping)
+        7 => {
+            tc.event("arc/tiny_sweep");
+            let [rx, ry] = tc.draw(gs::arrays(coord(1.0_f64.min(max_r), max_r)));
+            let sweep = sign * 10.0_f64.powf(tc.draw(coord(-11.0, -6.0)));
+            (rx, ry, sweep)
+        }
         // General elliptical arc
         _ => {
             tc.event("arc/general");
@@ -275,19 +342,21 @@ pub fn svg_arc(tc: &TestCase, bounds: Box2D) -> SvgArc {
         x_rotation,
     };
     // Ensure endpoints are separated (avoiding degenerate zero-chord arcs while preserving
-    // nearly-full `|sweep| >= 2π - 1e-6` arcs whose chord is ~1e-7 * r).
-    let min_chord = if (TAU - sweep_rad.abs()).abs() <= 1e-3 {
-        1e-7
-    } else {
-        MIN_LEN
-    };
-    if (arc.to() - arc.from()).length() < min_chord {
-        // Choose a sweep whose chord is well-separated while keeping the arc's direction.
-        let safe_sweep = PI.copysign(if sweep_rad == 0.0 { sign } else { sweep_rad });
-        arc.sweep_angle = Angle::radians(safe_sweep);
-        if (arc.to() - arc.from()).length() < MIN_LEN {
-            // Endpoints fell on a very tiny minor axis; rotate start_angle by π/2 onto the major axis.
-            arc.start_angle = Angle::radians(start_angle.radians + std::f64::consts::FRAC_PI_2);
+    // nearly-full and micro-sweep arcs).
+    if arc_kind != 7 {
+        let min_chord = if (TAU - sweep_rad.abs()).abs() <= 1e-3 {
+            1e-7
+        } else {
+            MIN_LEN
+        };
+        if (arc.to() - arc.from()).length() < min_chord {
+            // Choose a sweep whose chord is well-separated while keeping the arc's direction.
+            let safe_sweep = PI.copysign(if sweep_rad == 0.0 { sign } else { sweep_rad });
+            arc.sweep_angle = Angle::radians(safe_sweep);
+            if (arc.to() - arc.from()).length() < MIN_LEN {
+                // Endpoints fell on a very tiny minor axis; rotate start_angle by π/2 onto the major axis.
+                arc.start_angle = Angle::radians(start_angle.radians + std::f64::consts::FRAC_PI_2);
+            }
         }
     }
 
@@ -319,6 +388,28 @@ pub fn svg_arc(tc: &TestCase, bounds: Box2D) -> SvgArc {
     arc.center = tc.draw(point_in(center_bounds));
 
     arc.to_svg_arc()
+}
+
+/// Straight-line `SvgArc` with at least one zero radius (`rx == 0` or `ry == 0`, per SVG F.6.2).
+#[hegel::composite]
+pub fn straight_line_svg_arc(tc: &TestCase, bounds: Box2D) -> SvgArc {
+    let seg = tc.draw(line_segment(bounds));
+    let r = tc.draw(coord(0.0, bounds.size().length() * 0.5));
+    let radii = if tc.draw(gs::booleans()) {
+        vector(0.0, r)
+    } else {
+        vector(r, 0.0)
+    };
+    SvgArc {
+        from: seg.from,
+        to: seg.to,
+        radii,
+        x_rotation: Angle::radians(tc.draw(coord(0.0, TAU))),
+        flags: super::curves::ArcFlags {
+            large_arc: tc.draw(gs::booleans()),
+            sweep: tc.draw(gs::booleans()),
+        },
+    }
 }
 
 /// Axis-aligned rectangle within `bounds` with width and height >= `min_extent`.

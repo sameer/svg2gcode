@@ -148,10 +148,10 @@ mod tests {
         let c_scale = cubic.bounding_box().size().length().max(1.0);
         assert!(
             cubic
-                .fast_bounding_box()
+                .control_polygon_bounds()
                 .inflate(1e-9 * c_scale, 1e-9 * c_scale)
                 .contains_box(&cubic.bounding_box()),
-            "exact cubic bbox not contained in control-polygon fast_bounding_box"
+            "exact cubic bbox not contained in control-polygon control_polygon_bounds"
         );
         assert!(
             (cubic.derivative(0.0) - (cubic.ctrl1 - cubic.from) * 3.0).length() <= 1e-10 * c_scale
@@ -228,10 +228,34 @@ mod tests {
 
         // 1. SvgArc -> Arc -> SvgArc roundtrip preserves geometry
         // (antipodal semicircles have O(sqrt(eps)) conditioning in sqrt(1 - lambda)).
-        let roundtrip = arc_svg.to_arc().to_svg_arc();
+        let arc = arc_svg.to_arc();
+        let roundtrip = arc.to_svg_arc();
         let scale = arc_svg.bounding_box().size().length().max(1.0);
+        assert!((roundtrip.to_arc().sample(t) - arc.sample(t)).length() <= 1e-5 * scale);
+
+        // 1b. Center-parameterized Arc -> SvgArc -> Arc roundtrip also preserves orientation
+        // under signed / opposite-sign radii (`rx * ry < 0` reflection).
+        let sx = if tc.draw(hegel::generators::booleans()) {
+            1.0
+        } else {
+            -1.0
+        };
+        let sy = if tc.draw(hegel::generators::booleans()) {
+            1.0
+        } else {
+            -1.0
+        };
+        let signed_arc = super::Arc {
+            radii: crate::geom::primitives::vector(arc.radii.x * sx, arc.radii.y * sy),
+            ..arc
+        };
+        if sx * sy < 0.0 {
+            tc.event("arc_roundtrip/reflected_radii");
+        }
+        let signed_rt = signed_arc.to_svg_arc().to_arc();
         assert!(
-            (roundtrip.to_arc().sample(t) - arc_svg.to_arc().sample(t)).length() <= 1e-5 * scale
+            (signed_rt.sample(t) - signed_arc.sample(t)).length() <= 1e-5 * scale,
+            "signed-radius Arc roundtrip mismatch: signed_arc={signed_arc:?}, rt={signed_rt:?}"
         );
 
         // 2. Under similarity transform, parameterization commutes pointwise

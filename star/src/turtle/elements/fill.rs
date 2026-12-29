@@ -86,9 +86,10 @@ impl Stroke {
     ///
     /// <https://en.wikipedia.org/wiki/Green%27s_theorem>
     fn signed_area(&self) -> f64 {
+        let origin = self.start_point();
         self.commands()
             .iter()
-            .map(SignedArea::signed_area)
+            .map(|cmd| cmd.signed_area_relative_to(origin))
             .sum::<f64>()
     }
 
@@ -156,13 +157,13 @@ impl Stroke {
 }
 
 impl SignedArea for DrawCommand {
-    /// Signed area under this command using Green's theorem.
-    fn signed_area(&self) -> f64 {
+    /// Signed area under this command using Green's theorem relative to `origin`.
+    fn signed_area_relative_to(&self, origin: Point) -> f64 {
         match self {
-            DrawCommand::LineTo(line) => line.signed_area(),
-            DrawCommand::Arc(svg_arc) => svg_arc.signed_area(),
-            DrawCommand::QuadraticBezier(qbs) => qbs.signed_area(),
-            DrawCommand::CubicBezier(cbs) => cbs.signed_area(),
+            DrawCommand::LineTo(line) => line.signed_area_relative_to(origin),
+            DrawCommand::Arc(svg_arc) => svg_arc.signed_area_relative_to(origin),
+            DrawCommand::QuadraticBezier(qbs) => qbs.signed_area_relative_to(origin),
+            DrawCommand::CubicBezier(cbs) => cbs.signed_area_relative_to(origin),
         }
     }
 }

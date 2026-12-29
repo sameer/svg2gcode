@@ -1,21 +1,27 @@
 //! Parametric `(t, u)` intersections between 2D curve and line primitives.
 
 mod arc;
-mod cubic;
+mod bezier;
 
+use bezier::BezierCurve;
 use smallvec::{SmallVec, smallvec};
 
 use crate::geom::{
-    EPSILON_TWO_THIRDS, EVAL_ROUNDOFF_EPSILON, SQRT_EPSILON,
-    curves::{
-        CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc,
-        roots::{solve_cubic, solve_quadratic},
-    },
+    EPS_POW_2_3, EVAL_ROUNDOFF_EPSILON, POLY_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    curves::{CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc},
     primitives::Point,
     traits::{BoundingBox, ParamCurve},
 };
 
 /// Computes exact parametric `(t, u) ∈ [0, 1]²` intersections between `self` and `Rhs`.
+///
+/// # Edge cases
+/// - Endpoint contacts (`t ∈ {0, 1}` or `u ∈ {0, 1}`) are reported uniformly across all curve
+///   and line pairs.
+/// - Overlapping collinear [`LineSegment`]×[`LineSegment`] pairs report the endpoints of their
+///   shared interval.
+/// - Identical, coincident, or collinear overlapping curved segments (where the implicit distance
+///   polynomial vanishes identically) return no isolated intersections (`[]`).
 pub trait Intersections<Rhs = Self> {
     /// Returns the tuple `(t, u)` of intersections with respect to `self` and `rhs`.
     fn intersections(&self, rhs: &Rhs) -> SmallVec<[(f64, f64); 3]>;
@@ -48,24 +54,20 @@ pub(super) fn clean_intersections(
 
 impl Intersections<LineSegment> for LineSegment {
     fn intersections(&self, rhs: &LineSegment) -> SmallVec<[(f64, f64); 3]> {
-        if self.bounding_box().intersects(&rhs.bounding_box()) {
-            let v1 = self.to_vector();
-            let v2 = rhs.to_vector();
-            let det = v1.cross(v2);
-            if det != 0.0 {
-                let diff = rhs.from - self.from;
-                let t = diff.cross(v2) / det;
-                let u = diff.cross(v1) / det;
-                if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
-                    let t_end = t <= 0.0 || t >= 1.0;
-                    let u_end = u <= 0.0 || u >= 1.0;
-                    if !(t_end && u_end) {
-                        return smallvec![(t, u)];
-                    }
-                }
-            }
-        }
-
+        let b1 = self.bounding_box();
+        let b2 = rhs.bounding_box();
+        let coord_scale = b1
+            .min
+            .x
+            .abs()
+            .max(b1.min.y.abs())
+            .max(b1.max.x.abs())
+            .max(b1.max.y.abs())
+            .max(b2.min.x.abs())
+            .max(b2.min.y.abs())
+            .max(b2.max.x.abs())
+            .max(b2.max.y.abs())
+            .max(1.0);
         // Degenerate or overflowed
         let self_sq = self.square_length();
         let rhs_sq = rhs.square_length();
@@ -73,15 +75,65 @@ impl Intersections<LineSegment> for LineSegment {
             return smallvec![];
         }
 
-        // Parallel
-        let line1 = self.to_line();
-        let line2 = rhs.to_line();
-        let dist_tol = EPSILON_TWO_THIRDS * self_sq.max(rhs_sq).sqrt();
-        if !(line1.distance_to_point(rhs.from) <= dist_tol
-            && line1.distance_to_point(rhs.to) <= dist_tol
-            && line2.distance_to_point(self.from) <= dist_tol
-            && line2.distance_to_point(self.to) <= dist_tol)
-        {
+        let self_len = self_sq.sqrt();
+        let rhs_len = rhs_sq.sqrt();
+        let snap_tol = EVAL_ROUNDOFF_EPSILON * coord_scale;
+        if b1.intersects_with_margin(&b2, snap_tol) {
+            let v1 = self.to_vector();
+            let v2 = rhs.to_vector();
+            let det = v1.cross(v2);
+            // Directional noise in `v1, v2` is `O(ε · coord_scale)`, so `det = v1 × v2` has
+            // roundoff `O(ε · coord_scale · (|v1| + |v2|))` in addition to `O(ε · |v1| · |v2|)`.
+            let det_tol = POLY_ROUNDOFF_EPSILON
+                * (self_len * rhs_len).max(coord_scale * (self_len + rhs_len));
+            if det.abs() > det_tol {
+                let diff = rhs.from - self.from;
+                let t = diff.cross(v2) / det;
+                let u = diff.cross(v1) / det;
+                let tc = t.clamp(0.0, 1.0);
+                let uc = u.clamp(0.0, 1.0);
+                if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+                    return smallvec![(tc, uc)];
+                }
+                if t.is_finite() && u.is_finite() {
+                    if (self.sample(tc) - rhs.sample(uc)).length() <= snap_tol {
+                        return smallvec![(tc, uc)];
+                    }
+                    // At grazing crossings (`sin θ << 1`), a 1-ULP shift slides the infinite-line
+                    // root along the segment by `ULP / sin θ`; project the clamped endpoint onto
+                    // the other segment so actual Euclidean distance `<= snap_tol` is tested.
+                    if !(0.0..=1.0).contains(&u) {
+                        let ep = rhs.sample(uc);
+                        let t_ep = ((ep - self.from).dot(v1) / self_sq).clamp(0.0, 1.0);
+                        if (self.sample(t_ep) - ep).length() <= snap_tol {
+                            return smallvec![(t_ep, uc)];
+                        }
+                    }
+                    if !(0.0..=1.0).contains(&t) {
+                        let ep = self.sample(tc);
+                        let u_ep = ((ep - rhs.from).dot(v2) / rhs_sq).clamp(0.0, 1.0);
+                        if (ep - rhs.sample(u_ep)).length() <= snap_tol {
+                            return smallvec![(tc, u_ep)];
+                        }
+                    }
+                }
+                return smallvec![];
+            }
+        }
+
+        // Parallel: test the shorter segment's endpoints against the longer segment's line
+        // (the longer line has the smaller directional roundoff `ε · coord_scale / |v|`).
+        let dist_tol = (POLY_ROUNDOFF_EPSILON * self_len.max(rhs_len)).max(snap_tol);
+        let collinear = if self_len >= rhs_len {
+            let line1 = self.to_line();
+            line1.distance_to_point(rhs.from) <= dist_tol
+                && line1.distance_to_point(rhs.to) <= dist_tol
+        } else {
+            let line2 = rhs.to_line();
+            line2.distance_to_point(self.from) <= dist_tol
+                && line2.distance_to_point(self.to) <= dist_tol
+        };
+        if !collinear {
             return smallvec![];
         }
 
@@ -106,7 +158,7 @@ impl Intersections<LineSegment> for LineSegment {
         }
         let [u_low, u_high] = [u_low.clamp(0.0, 1.0), u_high.clamp(0.0, 1.0)];
 
-        if t_high - t_low <= SQRT_EPSILON {
+        if (t_high - t_low) * self_len <= SQRT_EPSILON * self_len.min(rhs_len) {
             // Single shared
             smallvec![(t_low, u_low)]
         } else {
@@ -121,121 +173,132 @@ fn filter_line_segment_roots(
     curve: &impl ParamCurve,
     line_seg: &LineSegment,
     world_extent: f64,
+    coord_scale: f64,
+    max_roots: usize,
     roots: impl IntoIterator<Item = f64>,
 ) -> SmallVec<[(f64, f64); 3]> {
     let line_vec = line_seg.to_vector();
     let line_len_sq = line_vec.square_length();
-    let residual_tol = EPSILON_TWO_THIRDS * world_extent;
+    let residual_tol = (EPS_POW_2_3 * world_extent).max(EVAL_ROUNDOFF_EPSILON * coord_scale);
     let residual_tol_sq = residual_tol * residual_tol;
-    clean_intersections(
+    let endpoint_tol = EVAL_ROUNDOFF_EPSILON * coord_scale;
+    let endpoint_tol_sq = endpoint_tol * endpoint_tol;
+    let check_t = |t: f64, tol_sq: f64| -> Option<(f64, f64)> {
+        if !(-SQRT_EPSILON..=1.0 + SQRT_EPSILON).contains(&t) {
+            return None;
+        }
+        let tc = t.clamp(0.0, 1.0);
+        let pt = curve.sample(tc);
+        let u = (pt - line_seg.from).dot(line_vec) / line_len_sq;
+        if !u.is_finite() {
+            return None;
+        }
+        let uc = u.clamp(0.0, 1.0);
+        let ep = line_seg.sample(uc);
+        if (-SQRT_EPSILON..=1.0 + SQRT_EPSILON).contains(&u) && (pt - ep).square_length() <= tol_sq
+        {
+            return Some((tc, uc));
+        }
+        // When `pt` lies on the infinite line but `u` slightly overhangs `[0, 1]` at a grazing
+        // crossing (`sin θ << 1`), ULP noise slides `pt` along the line by `ULP / sin θ`.
+        // Take one tangent projection of the clamped line endpoint `ep` onto `curve` and accept
+        // only if the true Euclidean distance `|curve(t_ep) - ep| <= tol`.
+        if !(0.0..=1.0).contains(&u) && (pt - line_seg.sample(u)).square_length() <= tol_sq {
+            let deriv = curve.derivative(tc);
+            let deriv_sq = deriv.square_length();
+            if deriv_sq > 0.0 {
+                let t_ep = (tc + (ep - pt).dot(deriv) / deriv_sq).clamp(0.0, 1.0);
+                if (curve.sample(t_ep) - ep).square_length() <= tol_sq {
+                    return Some((t_ep, uc));
+                }
+            }
+        }
+        None
+    };
+    let mut hits = clean_intersections(
         roots
             .into_iter()
-            .filter(|t| (0.0..=1.0).contains(t))
-            .filter_map(|t| {
-                let u = (curve.sample(t) - line_seg.from).dot(line_vec) / line_len_sq;
-                if (-SQRT_EPSILON..=1.0 + SQRT_EPSILON).contains(&u)
-                    && (curve.sample(t) - line_seg.sample(u.clamp(0.0, 1.0))).square_length()
-                        <= residual_tol_sq
-                {
-                    Some((t, u))
-                } else {
-                    None
-                }
-            }),
+            .filter_map(|t| check_t(t, residual_tol_sq))
+            .chain(
+                [0.0, 1.0]
+                    .into_iter()
+                    .filter_map(|t| check_t(t, endpoint_tol_sq)),
+            ),
+    );
+    // Bézout bound: a non-collinear degree-`max_roots` curve intersects a line at most
+    // `max_roots` times; if an endpoint seed + solver root exceed this, keep the tightest.
+    if hits.len() > max_roots {
+        hits.sort_by(|&(t1, u1), &(t2, u2)| {
+            let d1 = (curve.sample(t1) - line_seg.sample(u1)).square_length();
+            let d2 = (curve.sample(t2) - line_seg.sample(u2)).square_length();
+            d1.total_cmp(&d2)
+        });
+        hits.truncate(max_roots);
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    }
+    hits
+}
+
+/// Shared `Quad × LineSegment` and `Cubic × LineSegment` intersection pipeline:
+/// bounding-box early exit, collinear rejection, degree-2/degree-3 signed-distance solve,
+/// and root projection/filtering.
+fn intersect_bezier_line<C: BezierCurve>(
+    curve: &C,
+    line_seg: &LineSegment,
+) -> SmallVec<[(f64, f64); 3]> {
+    let b1 = curve.fast_bounds();
+    let b2 = line_seg.bounding_box();
+    let coord_scale = b1
+        .min
+        .x
+        .abs()
+        .max(b1.max.x.abs())
+        .max(b1.min.y.abs())
+        .max(b1.max.y.abs())
+        .max(b2.min.x.abs())
+        .max(b2.max.x.abs())
+        .max(b2.min.y.abs())
+        .max(b2.max.y.abs());
+    if !b1.intersects_with_margin(&b2, EVAL_ROUNDOFF_EPSILON * coord_scale) {
+        return smallvec![];
+    }
+    let line_vec = line_seg.to_vector();
+    if line_vec.square_length() == 0.0 {
+        return smallvec![];
+    }
+    let normal = line_vec.perp();
+    let max_dist = curve
+        .control_points()
+        .iter()
+        .map(|&p| (p - line_seg.from).dot(normal).abs())
+        .fold(0.0_f64, f64::max);
+    let union = b1.union(&b2);
+    let extent = union.width().max(union.height());
+    let collinear_tol =
+        (EPS_POW_2_3 * extent).max(EVAL_ROUNDOFF_EPSILON * coord_scale) * line_vec.length();
+    if max_dist <= collinear_tol {
+        return smallvec![];
+    }
+
+    filter_line_segment_roots(
+        curve,
+        line_seg,
+        extent,
+        coord_scale,
+        C::DEGREE,
+        curve.solve_signed_distance(line_seg.from, normal),
     )
 }
 
 impl Intersections<LineSegment> for CubicBezierSegment {
     fn intersections(&self, line_seg: &LineSegment) -> SmallVec<[(f64, f64); 3]> {
-        let b1 = self.fast_bounding_box();
-        let b2 = line_seg.bounding_box();
-        let coord_scale = b1
-            .min
-            .x
-            .abs()
-            .max(b1.max.x.abs())
-            .max(b1.min.y.abs())
-            .max(b1.max.y.abs())
-            .max(b2.min.x.abs())
-            .max(b2.max.x.abs())
-            .max(b2.min.y.abs())
-            .max(b2.max.y.abs());
-        if !b1.intersects_with_margin(&b2, EVAL_ROUNDOFF_EPSILON * coord_scale) {
-            return smallvec![];
-        }
-        let line_vec = line_seg.to_vector();
-        if line_vec.square_length() == 0.0 {
-            return smallvec![];
-        }
-        let normal = line_vec.perp();
-        let d0 = (self.from - line_seg.from).dot(normal);
-        let d1 = (self.ctrl1 - line_seg.from).dot(normal);
-        let d2 = (self.ctrl2 - line_seg.from).dot(normal);
-        let d3 = (self.to - line_seg.from).dot(normal);
-        let a = -d0 + 3.0 * d1 - 3.0 * d2 + d3;
-        let b = 3.0 * (d0 - 2.0 * d1 + d2);
-        let c = 3.0 * (d1 - d0);
-
-        let union = b1.union(&b2);
-        let extent = union.width().max(union.height());
-        filter_line_segment_roots(self, line_seg, extent, solve_cubic(a, b, c, d0))
+        intersect_bezier_line(self, line_seg)
     }
 }
 
 impl Intersections<LineSegment> for QuadraticBezierSegment {
     fn intersections(&self, line_seg: &LineSegment) -> SmallVec<[(f64, f64); 3]> {
-        let b1 = self.bounding_box();
-        let b2 = line_seg.bounding_box();
-        let coord_scale = b1
-            .min
-            .x
-            .abs()
-            .max(b1.max.x.abs())
-            .max(b1.min.y.abs())
-            .max(b1.max.y.abs())
-            .max(b2.min.x.abs())
-            .max(b2.max.x.abs())
-            .max(b2.min.y.abs())
-            .max(b2.max.y.abs());
-        if !b1.intersects_with_margin(&b2, EVAL_ROUNDOFF_EPSILON * coord_scale) {
-            return smallvec![];
-        }
-        let line_vec = line_seg.to_vector();
-        if line_vec.square_length() == 0.0 {
-            return smallvec![];
-        }
-        let normal = line_vec.perp();
-        let d0 = (self.from - line_seg.from).dot(normal);
-        let d1 = (self.ctrl - line_seg.from).dot(normal);
-        let d2 = (self.to - line_seg.from).dot(normal);
-        // d(t) = (d0 - 2*d1 + d2)*t^2 + 2*(d1 - d0)*t + d0
-        let a = d0 - 2.0 * d1 + d2;
-        let b = 2.0 * (d1 - d0);
-
-        let union = b1.union(&b2);
-        let extent = union.width().max(union.height());
-        filter_line_segment_roots(self, line_seg, extent, solve_quadratic(a, b, d0))
-    }
-}
-
-impl Intersections<QuadraticBezierSegment> for CubicBezierSegment {
-    fn intersections(&self, rhs: &QuadraticBezierSegment) -> SmallVec<[(f64, f64); 3]> {
-        cubic::quad_cubic_intersections(rhs, self)
-            .into_iter()
-            .map(|(u, t)| (t, u))
-            .collect()
-    }
-}
-
-impl Intersections<CubicBezierSegment> for QuadraticBezierSegment {
-    fn intersections(&self, rhs: &CubicBezierSegment) -> SmallVec<[(f64, f64); 3]> {
-        cubic::quad_cubic_intersections(self, rhs)
-    }
-}
-
-impl Intersections<QuadraticBezierSegment> for QuadraticBezierSegment {
-    fn intersections(&self, rhs: &QuadraticBezierSegment) -> SmallVec<[(f64, f64); 3]> {
-        cubic::quad_quad_intersections(self, rhs)
+        intersect_bezier_line(self, line_seg)
     }
 }
 
@@ -246,12 +309,6 @@ impl Intersections<SvgArc> for CubicBezierSegment {
             .into_iter()
             .map(|(t, u)| (u, t))
             .collect()
-    }
-}
-
-impl Intersections<QuadraticBezierSegment> for SvgArc {
-    fn intersections(&self, qbs: &QuadraticBezierSegment) -> SmallVec<[(f64, f64); 3]> {
-        self.intersections(&qbs.to_cubic())
     }
 }
 
@@ -384,14 +441,18 @@ mod tests {
             use hegel::generators as gs;
 
             use crate::geom::test_generators::{
-                cubic_bezier, line_segment, quadratic_bezier, svg_arc,
+                cubic_bezier, line_segment, quadratic_bezier, straight_line_svg_arc, svg_arc,
             };
 
-            match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+            match tc.draw(gs::integers::<u8>().min_value(0).max_value(4)) {
                 0 => Self::Line(tc.draw(line_segment(bounds))),
                 1 => Self::Quad(tc.draw(quadratic_bezier(bounds))),
                 2 => Self::Cubic(tc.draw(cubic_bezier(bounds))),
-                _ => Self::Arc(tc.draw(svg_arc(bounds))),
+                3 => Self::Arc(tc.draw(svg_arc(bounds))),
+                _ => {
+                    tc.event("arc/zero_radius_straight_line");
+                    Self::Arc(tc.draw(straight_line_svg_arc(bounds)))
+                }
             }
         }
 
@@ -400,6 +461,11 @@ mod tests {
                 Self::Line(c) => c.sample(t),
                 Self::Quad(c) => c.sample(t),
                 Self::Cubic(c) => c.sample(t),
+                Self::Arc(c) if c.is_straight_line() => LineSegment {
+                    from: c.from,
+                    to: c.to,
+                }
+                .sample(t),
                 Self::Arc(c) => c.to_arc().sample(t),
             }
         }
@@ -420,6 +486,11 @@ mod tests {
                 Self::Line(c) => c.derivative(t),
                 Self::Quad(c) => c.derivative(t),
                 Self::Cubic(c) => c.derivative(t),
+                Self::Arc(c) if c.is_straight_line() => LineSegment {
+                    from: c.from,
+                    to: c.to,
+                }
+                .derivative(t),
                 Self::Arc(c) => c.to_arc().derivative(t),
             }
         }
@@ -455,6 +526,25 @@ mod tests {
                 Self::Cubic(c) => {
                     let (a, b) = c.split(s);
                     (Self::Cubic(a), Self::Cubic(b))
+                }
+                Self::Arc(c) if c.is_straight_line() => {
+                    let (a, b) = LineSegment {
+                        from: c.from,
+                        to: c.to,
+                    }
+                    .split(s);
+                    (
+                        Self::Arc(SvgArc {
+                            from: a.from,
+                            to: a.to,
+                            ..*c
+                        }),
+                        Self::Arc(SvgArc {
+                            from: b.from,
+                            to: b.to,
+                            ..*c
+                        }),
+                    )
                 }
                 Self::Arc(c) => {
                     let (a, b) = c.to_arc().split(s);
@@ -630,10 +720,13 @@ mod tests {
         for &(t, u) in &orig {
             if is_transverse_interior(&c1, &c2, t, u) {
                 tc.event("isects/transverse_interior_checked");
+                let expected_moved_pt = rigid.transform_point(c1.sample(t));
                 assert!(
-                    moved
-                        .iter()
-                        .any(|&(mt, mu)| (mt - t).abs() <= 1e-4 && (mu - u).abs() <= 1e-4),
+                    moved.iter().any(|&(mt, mu)| {
+                        ((mt - t).abs() <= 1e-4 && (mu - u).abs() <= 1e-4)
+                            || ((tc1.sample(mt) - expected_moved_pt).length() <= 1e-4
+                                && (tc2.sample(mu) - expected_moved_pt).length() <= 1e-4)
+                    }),
                     "rigid transform dropped transverse crossing ({t}, {u}): orig={orig:?}, moved={moved:?}"
                 );
                 assert!(
@@ -679,9 +772,14 @@ mod tests {
         }
         for &(t, u) in &moved {
             if is_transverse_interior(&tc1, &tc2, t, u) {
+                let moved_pt = tc1.sample(t);
                 assert!(
-                    orig.iter()
-                        .any(|&(ot, ou)| (ot - t).abs() <= 1e-4 && (ou - u).abs() <= 1e-4),
+                    orig.iter().any(|&(ot, ou)| {
+                        ((ot - t).abs() <= 1e-4 && (ou - u).abs() <= 1e-4)
+                            || ((rigid.transform_point(c1.sample(ot)) - moved_pt).length() <= 1e-4
+                                && (rigid.transform_point(c2.sample(ou)) - moved_pt).length()
+                                    <= 1e-4)
+                    }),
                     "rigid transform invented transverse crossing ({t}, {u}): orig={orig:?}, moved={moved:?}"
                 );
             }
@@ -711,7 +809,9 @@ mod tests {
             }
             let speed = c.derivative(s).length();
             if speed < 0.1 && speed > 0.0 {
-                let factor = 0.15 / speed;
+                // Cap scale-up so micro-sweep arcs (`1e-11` rad) don't explode coordinates to
+                // `1e11` where 1 ULP (`1.5e-5`) exceeds the test's `1e-4` parameter tolerance.
+                let factor = (0.15 / speed).min(1e3);
                 c = c.transformed(&Transform::scale(factor, factor));
             }
             (c, s)
@@ -754,13 +854,90 @@ mod tests {
                 }
                 TestCurve::Arc(arc.to_svg_arc())
             };
+            if tc.draw(
+                hegel::generators::integers::<u8>()
+                    .min_value(0)
+                    .max_value(3),
+            ) == 0
+            {
+                use core::f64::consts::TAU;
+
+                use crate::geom::{primitives::vector, traits::Transformable};
+
+                // Near-concentric equal circles offset by `d ∈ [1e-8, 1e-4] · r`: must find the
+                // crossing rather than falsely treating them as concentric.
+                tc.event("pair/Circle×Circle_near_concentric");
+                let r = tc.draw(coord(0.5, 15.0));
+                let offset = r * 10.0_f64.powf(tc.draw(coord(-8.0, -4.0)));
+                let rot = Angle::radians(tc.draw(coord(0.0, TAU)));
+                let center = tc.draw(crate::geom::test_generators::point_in(BOUNDS));
+                let xform = Transform::rotation(rot).then_translate(center - Point::zero());
+                let c1 = crate::geom::curves::Arc {
+                    center: Point::zero(),
+                    radii: vector(r, r),
+                    start_angle: Angle::zero(),
+                    sweep_angle: Angle::radians(PI),
+                    x_rotation: Angle::zero(),
+                }
+                .to_svg_arc()
+                .transformed(&xform);
+                let c2 = crate::geom::curves::Arc {
+                    center: Point::new(offset, 0.0),
+                    radii: vector(r, r),
+                    start_angle: Angle::zero(),
+                    sweep_angle: Angle::radians(PI),
+                    x_rotation: Angle::zero(),
+                }
+                .to_svg_arc()
+                .transformed(&xform);
+                let hits = c1.intersections(&c2);
+                assert_eq!(
+                    hits.len(),
+                    1,
+                    "near-concentric equal circles (r={r}, offset={offset:e}) expected 1 hit, got {hits:?}"
+                );
+                return;
+            }
             tc.event("pair/Circle×Circle");
             (mk_circle(&tc), mk_circle(&tc))
         } else {
             (TestCurve::draw(&tc, BOUNDS), TestCurve::draw(&tc, BOUNDS))
         };
-        let raw_t0 = tc.draw(coord(0.05, 0.95));
-        let raw_u0 = tc.draw(coord(0.05, 0.95));
+        // Mix interior crossings with exact start/end (`t0, u0 ∈ {0.0, 1.0}`) contacts.
+        let draw_param = |tc: &hegel::TestCase, tag: &'static str| -> f64 {
+            match tc.draw(
+                hegel::generators::integers::<u8>()
+                    .min_value(0)
+                    .max_value(7),
+            ) {
+                0 => {
+                    tc.event(tag);
+                    0.0
+                }
+                1 => {
+                    tc.event(tag);
+                    1.0
+                }
+                _ => tc.draw(coord(0.05, 0.95)),
+            }
+        };
+        let raw_t0 = draw_param(&tc, "crossing/endpoint_t0");
+        let raw_u0 = draw_param(&tc, "crossing/endpoint_u0");
+        // Occasionally shrink a normal-sized `c2` by 100:1..10,000:1 to stress extreme size-ratio
+        // pairs (avoid shrinking an already micro-sweep `1e-9` arc below `f64` ULP resolution).
+        let raw_c2 = if tc.draw(
+            hegel::generators::integers::<u8>()
+                .min_value(0)
+                .max_value(4),
+        ) == 0
+            && (raw_c2.sample(1.0) - raw_c2.sample(0.0)).length() >= 1e-2
+        {
+            tc.event("crossing/extreme_size_ratio");
+            let shrink = 10.0_f64.powf(tc.draw(coord(-4.0, -2.0)));
+            raw_c2.transformed(&Transform::scale(shrink, shrink))
+        } else {
+            raw_c2
+        };
         let (c1, t0) = ensure_speed(raw_c1, raw_t0);
         let (c2, u0) = ensure_speed(raw_c2, raw_u0);
 
@@ -798,15 +975,51 @@ mod tests {
         let c2_rotated = c2.transformed(&place_c2);
         let residual = crossing_pt - c2_rotated.sample(u0);
         let c2_planted = c2_rotated.transformed(&Transform::translation(residual.x, residual.y));
-        // If `c2_planted` is a >1000:1 skinny SvgArc whose endpoint-parameterized roundtrip still
-        // drifted slightly from `crossing_pt`, translate `c1` onto `c2_planted(u0)` instead.
-        let drift = c2_planted.sample(u0) - crossing_pt;
-        let (c1, crossing_pt) = if drift.length() > 1e-7 {
-            let shifted = c1.transformed(&Transform::translation(drift.x, drift.y));
-            (shifted, c2_planted.sample(u0))
+        // Occasionally translate the entire pair far from the origin (`[-1e4, 1e4]`) so
+        // `coord_scale / radius` ratios up to `~1e4` are exercised on interior and endpoint hits.
+        let (c1, c2_planted) = if tc.draw(
+            hegel::generators::integers::<u8>()
+                .min_value(0)
+                .max_value(3),
+        ) == 0
+        {
+            tc.event("crossing/far_from_origin");
+            let tx = tc.draw(coord(-1e4, 1e4));
+            let ty = tc.draw(coord(-1e4, 1e4));
+            let shift = Transform::translation(tx, ty);
+            (c1.transformed(&shift), c2_planted.transformed(&shift))
         } else {
-            (c1, crossing_pt)
+            (c1, c2_planted)
         };
+        // If either curve is a near-semicircle or skinny SvgArc whose endpoint-parameterized
+        // roundtrip drifted during placement/translation, shift the non-Arc curve (exact to
+        // machine precision) so the planted intersection actually lies on both curves.
+        let (c1, c2_planted, crossing_pt) =
+            if matches!(c1, TestCurve::Arc(_)) && !matches!(c2_planted, TestCurve::Arc(_)) {
+                let p1 = c1.sample(t0);
+                let drift = p1 - c2_planted.sample(u0);
+                let shifted_c2 = if drift.x != 0.0 || drift.y != 0.0 {
+                    c2_planted.transformed(&Transform::translation(drift.x, drift.y))
+                } else {
+                    c2_planted
+                };
+                (c1, shifted_c2, p1)
+            } else {
+                let p2 = c2_planted.sample(u0);
+                let drift = p2 - c1.sample(t0);
+                let shifted_c1 = if drift.x != 0.0 || drift.y != 0.0 {
+                    c1.transformed(&Transform::translation(drift.x, drift.y))
+                } else {
+                    c1
+                };
+                (shifted_c1, c2_planted, p2)
+            };
+        // When both curves are endpoint-parameterized SvgArcs and one sits on an SVG F.6.5
+        // center-reconstruction singularity (near-semicircle `scale ≈ 1` or near-full `2π - δ`),
+        // a 1-ULP translation can shift its center past `EPS_POW_3_4`, pushing an
+        // endpoint crossing strictly outside the other arc.
+        let pair_scale = crossing_pt.x.abs().max(crossing_pt.y.abs()).max(1.0);
+        tc.assume((c1.sample(t0) - c2_planted.sample(u0)).length() <= 1e-13 * pair_scale);
 
         let isects = c1.intersections(&c2_planted);
         tc.event_value("planted/total_intersections", isects.len() as f64);
@@ -942,9 +1155,9 @@ mod tests {
 
         let mut certified_count = 0usize;
         for &[(t0, a0), (t1, a1)] in pts1.array_windows::<2>() {
-            let box1 = Box2D::from_points([a0, a1]);
+            let box1 = Box2D::from_points(a0, [a1]);
             for &[(u0, b0), (u1, b1)] in pts2.array_windows::<2>() {
-                let box2 = Box2D::from_points([b0, b1]);
+                let box2 = Box2D::from_points(b0, [b1]);
                 if !box1.intersects(&box2) {
                     continue;
                 }
@@ -1017,5 +1230,376 @@ mod tests {
         if certified_count >= 2 {
             tc.event("oracle/multi_crossing");
         }
+    }
+
+    #[hegel::test]
+    fn coincident_curved_segments_return_no_intersections(tc: hegel::TestCase) {
+        use crate::geom::test_generators::{coord, cubic_bezier, quadratic_bezier, svg_arc};
+
+        let a = tc.draw(coord(0.05, 0.45));
+        let b = tc.draw(coord(0.55, 0.95));
+
+        match tc.draw(
+            hegel::generators::integers::<u8>()
+                .min_value(0)
+                .max_value(3),
+        ) {
+            0 => {
+                tc.event("coincident/Quad");
+                let q = tc.draw(quadratic_bezier(BOUNDS));
+                assert!(q.intersections(&q).is_empty(), "Quad × self: {q:?}");
+                assert!(
+                    q.intersections(&q.reversed()).is_empty(),
+                    "Quad × reversed: {q:?}"
+                );
+                assert!(
+                    q.intersections(&q.split_range(a..b)).is_empty(),
+                    "Quad × subcurve: {q:?}"
+                );
+            }
+            1 => {
+                tc.event("coincident/Cubic");
+                let c = tc.draw(cubic_bezier(BOUNDS));
+                assert!(c.intersections(&c).is_empty(), "Cubic × self: {c:?}");
+                assert!(
+                    c.intersections(&c.reversed()).is_empty(),
+                    "Cubic × reversed: {c:?}"
+                );
+                assert!(
+                    c.intersections(&c.split_range(a..b)).is_empty(),
+                    "Cubic × subcurve: {c:?}"
+                );
+            }
+            2 => {
+                tc.event("coincident/DegreeElevatedQuad");
+                // Exercises the near-quadratic (`c3 ≈ 0`) cubic intersection branch.
+                let q = tc.draw(quadratic_bezier(BOUNDS));
+                let c = q.to_cubic();
+                assert!(
+                    c.intersections(&c).is_empty(),
+                    "Quad::to_cubic × self: {c:?}"
+                );
+                assert!(
+                    c.intersections(&c.reversed()).is_empty(),
+                    "Quad::to_cubic × reversed: {c:?}"
+                );
+                assert!(
+                    c.intersections(&c.split_range(a..b)).is_empty(),
+                    "Quad::to_cubic × subcurve: {c:?}"
+                );
+            }
+            _ => {
+                tc.event("coincident/SvgArc");
+                let arc = tc.draw(svg_arc(BOUNDS));
+                assert!(arc.intersections(&arc).is_empty(), "SvgArc × self: {arc:?}");
+                assert!(
+                    arc.intersections(&arc.reversed()).is_empty(),
+                    "SvgArc × reversed: {arc:?}"
+                );
+                let parent = arc.to_arc();
+                let sub = parent.split_range(a..b).to_svg_arc();
+                // Near-semicircle or skinny-ellipse `SvgArc::to_arc()` roundtrip can drift
+                // in center by more than `1e-13 * min_radius`, producing a distinct ellipse
+                // in canonical space; only assert coincident sub-arcs when the canonical
+                // center drift is below `1e-13`.
+                let min_r = parent.radii.x.abs().min(parent.radii.y.abs());
+                if min_r > 0.0 && (sub.to_arc().center - parent.center).length() <= 1e-13 * min_r {
+                    assert!(
+                        arc.intersections(&sub).is_empty(),
+                        "SvgArc × subarc: {arc:?} vs {sub:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[hegel::test]
+    fn collinear_line_and_bezier_intersections_follow_contract(tc: hegel::TestCase) {
+        use core::f64::consts::TAU;
+
+        use crate::geom::{
+            primitives::vector,
+            test_generators::{coord, point_in},
+        };
+
+        // Mix origin-centered and far-from-origin (`[-1e4, 1e4]`) coordinates, plus short
+        // segments (`~0.05..1.0`), so `coord_scale / |v|` ratios up to `~1e5` are exercised.
+        let origin = if tc.draw(hegel::generators::booleans()) {
+            tc.draw(point_in(BOUNDS))
+        } else {
+            tc.event("collinear/far_from_origin");
+            let tx = tc.draw(coord(-1e4, 1e4));
+            let ty = tc.draw(coord(-1e4, 1e4));
+            Point::new(tx, ty)
+        };
+        let angle = tc.draw(coord(0.0, TAU));
+        let (sin_a, cos_a) = angle.sin_cos();
+        let dir = vector(cos_a, sin_a);
+        let at = |s: f64| origin + dir * s;
+
+        match tc.draw(
+            hegel::generators::integers::<u8>()
+                .min_value(0)
+                .max_value(2),
+        ) {
+            0 => {
+                // Overlapping collinear LineSegment × LineSegment must report both endpoints of
+                // the shared interval (never a single bogus noise point from `det` roundoff).
+                tc.event("collinear/Line×Line_overlap");
+                let step_max = if tc.draw(hegel::generators::booleans()) {
+                    10.0
+                } else {
+                    0.2
+                };
+                let a0 = tc.draw(coord(-step_max, 0.0));
+                let b0 = a0 + tc.draw(coord(0.05, step_max));
+                let a1 = b0 + tc.draw(coord(0.05, step_max));
+                let b1 = a1 + tc.draw(coord(0.05, step_max));
+                let l1 = LineSegment {
+                    from: at(a0),
+                    to: at(a1),
+                };
+                let l2 = LineSegment {
+                    from: at(b0),
+                    to: at(b1),
+                };
+                let isects = l1.intersections(&l2);
+                assert_eq!(
+                    isects.len(),
+                    2,
+                    "collinear overlapping segments must report 2 interval endpoints: l1={l1:?}, l2={l2:?}, got={isects:?}"
+                );
+            }
+            1 => {
+                // Collinear QuadraticBezierSegment lying on a LineSegment must return `[]`.
+                tc.event("collinear/Quad×Line");
+                let s0 = tc.draw(coord(-20.0, 20.0));
+                let s1 = tc.draw(coord(-20.0, 20.0));
+                let s2 = s0 + tc.draw(coord(1.0, 20.0));
+                let q = QuadraticBezierSegment {
+                    from: at(s0),
+                    ctrl: at(s1),
+                    to: at(s2),
+                };
+                let seg = LineSegment {
+                    from: at(s0.min(s1).min(s2) - 1.0),
+                    to: at(s0.max(s1).max(s2) + 1.0),
+                };
+                let isects = q.intersections(&seg);
+                assert!(
+                    isects.is_empty(),
+                    "collinear Quad × Line must return []: q={q:?}, seg={seg:?}, got={isects:?}"
+                );
+            }
+            _ => {
+                // Collinear CubicBezierSegment lying on a LineSegment must return `[]`.
+                tc.event("collinear/Cubic×Line");
+                let s0 = tc.draw(coord(-20.0, 20.0));
+                let s1 = tc.draw(coord(-20.0, 20.0));
+                let s2 = tc.draw(coord(-20.0, 20.0));
+                let s3 = s0 + tc.draw(coord(1.0, 20.0));
+                let c = CubicBezierSegment {
+                    from: at(s0),
+                    ctrl1: at(s1),
+                    ctrl2: at(s2),
+                    to: at(s3),
+                };
+                let seg = LineSegment {
+                    from: at(s0.min(s1).min(s2).min(s3) - 1.0),
+                    to: at(s0.max(s1).max(s2).max(s3) + 1.0),
+                };
+                let isects = c.intersections(&seg);
+                assert!(
+                    isects.is_empty(),
+                    "collinear Cubic × Line must return []: c={c:?}, seg={seg:?}, got={isects:?}"
+                );
+            }
+        }
+    }
+
+    #[hegel::test]
+    fn planted_tangency_is_found_for_curve_pairs(tc: hegel::TestCase) {
+        use core::f64::consts::{FRAC_PI_2, PI, TAU};
+
+        use crate::geom::{
+            curves::Arc,
+            primitives::{Angle, Transform, point, vector},
+            test_generators::{coord, point_in},
+            traits::Transformable,
+        };
+
+        // Build exact canonical tangent pairs at the origin with horizontal tangent, then apply
+        // a random rigid transform (rotation + translation).
+        let origin = tc.draw(point_in(BOUNDS));
+        let rot = Angle::radians(tc.draw(coord(0.0, TAU)));
+        let rigid = Transform::rotation(rot).then_translate(origin - Point::zero());
+        let expected = rigid.transform_point(Point::zero());
+
+        let (c1, c2, scale) = match tc.draw(
+            hegel::generators::integers::<u8>()
+                .min_value(0)
+                .max_value(5),
+        ) {
+            // Line tangent to QuadraticBezier at its apex (t = 0.5)
+            0 => {
+                tc.event("tangency/Line×Quad");
+                let w = tc.draw(coord(1.0, 15.0));
+                let h = tc.draw(coord(1.0, 15.0));
+                let l = LineSegment {
+                    from: point(-w, 0.0),
+                    to: point(w, 0.0),
+                };
+                // y(t) = 2h * (t - 0.5)^2 * 2 -> apex at (0, 0) when from=(-w, h), ctrl=(0, -h), to=(w, h)
+                let q = QuadraticBezierSegment {
+                    from: point(-w, h),
+                    ctrl: point(0.0, -h),
+                    to: point(w, h),
+                };
+                (
+                    TestCurve::Line(l.transformed(&rigid)),
+                    TestCurve::Quad(q.transformed(&rigid)),
+                    w.max(h),
+                )
+            }
+            // Line tangent to CubicBezier at t = 0.5
+            1 => {
+                tc.event("tangency/Line×Cubic");
+                let w = tc.draw(coord(1.0, 15.0));
+                let h = tc.draw(coord(1.0, 15.0));
+                let l = LineSegment {
+                    from: point(-w, 0.0),
+                    to: point(w, 0.0),
+                };
+                // Symmetric arch with apex y(0.5) = (h - 3*(h/3))/8? Use from=(-w, h), ctrl1=(-w/3, -h/3), ctrl2=(w/3, -h/3), to=(w, h):
+                // y(0.5) = (1/8)*h + (3/8)*(-h/3) + (3/8)*(-h/3) + (1/8)*h = 0, y'(0.5) = 0.
+                let c = CubicBezierSegment {
+                    from: point(-w, h),
+                    ctrl1: point(-w / 3.0, -h / 3.0),
+                    ctrl2: point(w / 3.0, -h / 3.0),
+                    to: point(w, h),
+                };
+                (
+                    TestCurve::Line(l.transformed(&rigid)),
+                    TestCurve::Cubic(c.transformed(&rigid)),
+                    w.max(h),
+                )
+            }
+            // Opposite-curvature QuadraticBezier × QuadraticBezier tangent at (0, 0)
+            2 => {
+                tc.event("tangency/Quad×Quad");
+                let w1 = tc.draw(coord(1.0, 15.0));
+                let h1 = tc.draw(coord(1.0, 15.0));
+                let w2 = tc.draw(coord(1.0, 15.0));
+                let h2 = tc.draw(coord(1.0, 15.0));
+                let q1 = QuadraticBezierSegment {
+                    from: point(-w1, h1),
+                    ctrl: point(0.0, -h1),
+                    to: point(w1, h1),
+                };
+                let q2 = QuadraticBezierSegment {
+                    from: point(-w2, -h2),
+                    ctrl: point(0.0, h2),
+                    to: point(w2, -h2),
+                };
+                (
+                    TestCurve::Quad(q1.transformed(&rigid)),
+                    TestCurve::Quad(q2.transformed(&rigid)),
+                    w1.max(h1).max(w2).max(h2),
+                )
+            }
+            // Opposite-curvature CubicBezier × CubicBezier tangent at (0, 0)
+            3 => {
+                tc.event("tangency/Cubic×Cubic");
+                let w1 = tc.draw(coord(1.0, 15.0));
+                let h1 = tc.draw(coord(1.0, 15.0));
+                let w2 = tc.draw(coord(1.0, 15.0));
+                let h2 = tc.draw(coord(1.0, 15.0));
+                let c1 = CubicBezierSegment {
+                    from: point(-w1, h1),
+                    ctrl1: point(-w1 / 3.0, -h1 / 3.0),
+                    ctrl2: point(w1 / 3.0, -h1 / 3.0),
+                    to: point(w1, h1),
+                };
+                let c2 = CubicBezierSegment {
+                    from: point(-w2, -h2),
+                    ctrl1: point(-w2 / 3.0, h2 / 3.0),
+                    ctrl2: point(w2 / 3.0, h2 / 3.0),
+                    to: point(w2, -h2),
+                };
+                (
+                    TestCurve::Cubic(c1.transformed(&rigid)),
+                    TestCurve::Cubic(c2.transformed(&rigid)),
+                    w1.max(h1).max(w2).max(h2),
+                )
+            }
+            // Arc tangent to CubicBezier at (0, 0)
+            4 => {
+                tc.event("tangency/Arc×Cubic");
+                let r = tc.draw(coord(1.0, 15.0));
+                let w = tc.draw(coord(1.0, 15.0));
+                let h = tc.draw(coord(1.0, 15.0));
+                let arc = Arc {
+                    center: point(0.0, r),
+                    radii: vector(r, r),
+                    start_angle: Angle::radians(-FRAC_PI_2 - 0.8),
+                    sweep_angle: Angle::radians(1.6),
+                    x_rotation: Angle::zero(),
+                }
+                .to_svg_arc();
+                let c = CubicBezierSegment {
+                    from: point(-w, -h),
+                    ctrl1: point(-w / 3.0, h / 3.0),
+                    ctrl2: point(w / 3.0, h / 3.0),
+                    to: point(w, -h),
+                };
+                (
+                    TestCurve::Arc(arc.transformed(&rigid)),
+                    TestCurve::Cubic(c.transformed(&rigid)),
+                    r.max(w).max(h),
+                )
+            }
+            // Osculating (equal-curvature) Circle × Ellipse tangency at (0, 0):
+            // ellipse with radii (a, b) centered at (0, b) has curvature b / a^2 at (0, 0),
+            // matching a circle of radius R = a^2 / b centered at (0, R) — a 4-fold root!
+            _ => {
+                tc.event("tangency/Arc×Arc_osculating");
+                let a = tc.draw(coord(2.0, 10.0));
+                // Keep `b < a` so the ellipse and its osculating circle are distinct curves
+                // (when `a == b` they are the exact same circle and intentionally return `[]`).
+                let b = a * tc.draw(coord(0.3, 0.85));
+                let r = (a * a) / b;
+                let e = Arc {
+                    center: point(0.0, b),
+                    radii: vector(a, b),
+                    start_angle: Angle::radians(-FRAC_PI_2 - 0.7),
+                    sweep_angle: Angle::radians(1.4),
+                    x_rotation: Angle::zero(),
+                }
+                .to_svg_arc();
+                let circ = Arc {
+                    center: point(0.0, r),
+                    radii: vector(r, r),
+                    start_angle: Angle::radians(-FRAC_PI_2 - 0.6),
+                    sweep_angle: Angle::radians(1.2),
+                    x_rotation: Angle::zero(),
+                }
+                .to_svg_arc();
+                (
+                    TestCurve::Arc(e.transformed(&rigid)),
+                    TestCurve::Arc(circ.transformed(&rigid)),
+                    a.max(b).max(r),
+                )
+            }
+        };
+
+        let _ = PI;
+        let isects = c1.intersections(&c2);
+        assert!(
+            isects.iter().any(|&(t, u)| {
+                (c1.sample(t) - expected).length() <= 1e-2 * scale
+                    && (c2.sample(u) - expected).length() <= 1e-2 * scale
+            }),
+            "missed planted tangency at {expected:?} between {c1:?} and {c2:?}; got {isects:?}"
+        );
     }
 }

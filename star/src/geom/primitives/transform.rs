@@ -1,6 +1,6 @@
 use super::{
     box2d::Box2D,
-    vec::{Angle, Point, Vector, diff_of_products},
+    vec::{Angle, Point, Vector, diff_of_products, sum_of_products},
 };
 use crate::geom::traits::Transformable;
 
@@ -74,26 +74,26 @@ impl Transform {
 
     /// Returns the transform applying `self` followed by `other`.
     #[inline]
-    pub const fn then(&self, other: &Self) -> Self {
+    pub fn then(&self, other: &Self) -> Self {
         Self {
-            m11: self.m11 * other.m11 + self.m12 * other.m21,
-            m12: self.m11 * other.m12 + self.m12 * other.m22,
-            m21: self.m21 * other.m11 + self.m22 * other.m21,
-            m22: self.m21 * other.m12 + self.m22 * other.m22,
-            m31: self.m31 * other.m11 + self.m32 * other.m21 + other.m31,
-            m32: self.m31 * other.m12 + self.m32 * other.m22 + other.m32,
+            m11: sum_of_products(self.m11, other.m11, self.m12, other.m21),
+            m12: sum_of_products(self.m11, other.m12, self.m12, other.m22),
+            m21: sum_of_products(self.m21, other.m11, self.m22, other.m21),
+            m22: sum_of_products(self.m21, other.m12, self.m22, other.m22),
+            m31: sum_of_products(self.m31, other.m11, self.m32, other.m21) + other.m31,
+            m32: sum_of_products(self.m31, other.m12, self.m32, other.m22) + other.m32,
         }
     }
 
     /// Translates by `offset` *before* applying `self`.
     #[inline]
-    pub const fn pre_translate(&self, offset: Vector) -> Self {
+    pub fn pre_translate(&self, offset: Vector) -> Self {
         Self::translation(offset.x, offset.y).then(self)
     }
 
     /// Translates by `offset` *after* applying `self`.
     #[inline]
-    pub const fn then_translate(&self, offset: Vector) -> Self {
+    pub fn then_translate(&self, offset: Vector) -> Self {
         self.then(&Self::translation(offset.x, offset.y))
     }
 
@@ -103,7 +103,7 @@ impl Transform {
     }
 
     #[inline]
-    pub const fn then_scale(&self, sx: f64, sy: f64) -> Self {
+    pub fn then_scale(&self, sx: f64, sy: f64) -> Self {
         self.then(&Self::scale(sx, sy))
     }
 
@@ -116,18 +116,29 @@ impl Transform {
     /// Returns the inverse transform, or `None` if `self` is singular or non-finite.
     pub fn inverse(&self) -> Option<Self> {
         let det = self.determinant();
-        if det == 0.0 || !det.is_finite() {
+        if det == 0.0 || !det.is_finite() || !self.m31.is_finite() || !self.m32.is_finite() {
             return None;
         }
         let inv_det = 1.0 / det;
-        Some(Self {
+        let inv = Self {
             m11: self.m22 * inv_det,
             m12: -self.m12 * inv_det,
             m21: -self.m21 * inv_det,
             m22: self.m11 * inv_det,
             m31: diff_of_products(self.m21, self.m32, self.m22, self.m31) * inv_det,
             m32: diff_of_products(self.m12, self.m31, self.m11, self.m32) * inv_det,
-        })
+        };
+        if inv.m11.is_finite()
+            && inv.m12.is_finite()
+            && inv.m21.is_finite()
+            && inv.m22.is_finite()
+            && inv.m31.is_finite()
+            && inv.m32.is_finite()
+        {
+            Some(inv)
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -342,5 +353,13 @@ mod tests {
     fn singular_transform_has_no_inverse() {
         assert_eq!(Transform::scale(0.0, 2.0).inverse(), None);
         assert_eq!(Transform::new(1.0, 2.0, 2.0, 4.0, 5.0, 6.0).inverse(), None);
+        assert_eq!(
+            Transform::new(1.0, 0.0, 0.0, 1.0, f64::NAN, 0.0).inverse(),
+            None
+        );
+        assert_eq!(
+            Transform::new(1.0, 0.0, 0.0, 1.0, 0.0, f64::INFINITY).inverse(),
+            None
+        );
     }
 }

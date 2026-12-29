@@ -51,7 +51,7 @@ impl CubicBezierSegment {
     }
 
     /// Conservative axis-aligned bounding box of the control polygon.
-    pub const fn fast_bounding_box(&self) -> Box2D {
+    pub const fn control_polygon_bounds(&self) -> Box2D {
         let min_x = self
             .from
             .x
@@ -162,18 +162,28 @@ impl ParamCurve for CubicBezierSegment {
     }
 
     fn split_range(&self, t_range: Range<f64>) -> Self {
+        // Exact cubic blossom evaluation `b(t0,t0,t0), b(t0,t0,t1), b(t0,t1,t1), b(t1,t1,t1)`:
+        // pure convex combinations (no division, preserves convex-hull containment on tiny spans).
         let t0 = t_range.start;
         let t1 = t_range.end;
-        let from = self.sample(t0);
-        let to = self.sample(t1);
-        let dt = (t1 - t0) / 3.0;
-        let ctrl1 = from + self.derivative(t0) * dt;
-        let ctrl2 = to - self.derivative(t1) * dt;
+
+        let a0 = self.from.lerp(self.ctrl1, t0);
+        let a1 = self.ctrl1.lerp(self.ctrl2, t0);
+        let a2 = self.ctrl2.lerp(self.to, t0);
+        let b0 = a0.lerp(a1, t0);
+        let b1 = a1.lerp(a2, t0);
+
+        let c0 = self.from.lerp(self.ctrl1, t1);
+        let c1 = self.ctrl1.lerp(self.ctrl2, t1);
+        let c2 = self.ctrl2.lerp(self.to, t1);
+        let d0 = c0.lerp(c1, t1);
+        let d1 = c1.lerp(c2, t1);
+
         Self {
-            from,
-            ctrl1,
-            ctrl2,
-            to,
+            from: b0.lerp(b1, t0),
+            ctrl1: b0.lerp(b1, t1),
+            ctrl2: d0.lerp(d1, t0),
+            to: d0.lerp(d1, t1),
         }
     }
 

@@ -30,18 +30,18 @@ const POLY_ROUNDOFF_EPSILON: f64 = 64.0 * f64::EPSILON;
 ///
 /// `ε^(1/4) = 2^-13 ≈ 1.22e-4`: quartic-multiplicity root perturbation scale (pre-Newton
 /// candidate parameter margin around `[0, 1]`).
-const EPSILON_QUARTER: f64 = 1.0 / (2_u32.pow(13) as f64);
+const EPS_POW_1_4: f64 = 1.0 / (2_u32.pow(13) as f64);
 
 /// `ε^(1/2) = 2^-26 ≈ 1.49e-8`: double-root / tangency parameter perturbation under `O(ε)` noise.
 const SQRT_EPSILON: f64 = 1.0 / (2_u32.pow(26) as f64);
 
 /// `ε^(2/3) ≈ 2^-35 ≈ 2.91e-11`: residual/tangency threshold at an extremum with `O(ε^(1/3))`
 /// location error.
-const EPSILON_TWO_THIRDS: f64 = SQRT_EPSILON / (2_u32.pow(9) as f64);
+const EPS_POW_2_3: f64 = SQRT_EPSILON / (2_u32.pow(9) as f64);
 
 /// `ε^(3/4) = 2^-39 ≈ 1.82e-12`: Newton convergence and degeneracy threshold for normalized
 /// `O(1)` polynomial systems.
-const EPSILON_THREE_QUARTERS: f64 = SQRT_EPSILON / (2_u32.pow(13) as f64);
+const EPS_POW_3_4: f64 = SQRT_EPSILON / (2_u32.pow(13) as f64);
 
 #[cfg(test)]
 mod tests {
@@ -192,6 +192,9 @@ mod tests {
         let quad = tc.draw(quadratic_bezier(BOUNDS));
         let s_quad = check_bbox_and_area_scaling(&quad, scale, &scale_tf, 1e-8);
         check_flatten_scaling(&quad, &s_quad, scale, tol);
+        if (quad.to - quad.from).length() >= 1e-2 {
+            check_arc_flatten_scaling(&quad, &s_quad, s_quad.from, s_quad.to, scale, tol);
+        }
 
         let cubic = tc.draw(cubic_bezier(BOUNDS));
         let s_cubic = check_bbox_and_area_scaling(&cubic, scale, &scale_tf, 1e-8);
@@ -253,16 +256,20 @@ mod tests {
             let _ = black_box(Flatten::flattened(&valid_cubic, tol));
             let _ = black_box(Flatten::flattened(&valid_arc, tol));
             let _ = black_box(Flatten::flattened(&valid_svg_arc, tol));
+            let _ = black_box(FlattenWithArcs::flattened(&valid_quad, tol));
             let _ = black_box(FlattenWithArcs::flattened(&valid_cubic, tol));
             let _ = black_box(FlattenWithArcs::flattened(&valid_arc, tol));
             let _ = black_box(FlattenWithArcs::flattened(&valid_svg_arc, tol));
         }
 
         // Sub-ULP tolerances on huge coordinates must terminate cleanly without exploding.
+        let huge_quad = valid_quad.transformed(&Transform::scale(1e12, 1e12));
         let huge_cubic = valid_cubic.transformed(&Transform::scale(1e12, 1e12));
         let huge_arc = valid_svg_arc.transformed(&Transform::scale(1e12, 1e12));
+        assert!(Flatten::flattened(&huge_quad, 1e-6).len() < 50_000);
         assert!(Flatten::flattened(&huge_cubic, 1e-6).len() < 50_000);
         assert!(Flatten::flattened(&huge_arc, 1e-6).len() < 50_000);
+        assert!(FlattenWithArcs::flattened(&huge_quad, 1e-6).len() < 50_000);
         assert!(FlattenWithArcs::flattened(&huge_cubic, 1e-6).len() < 50_000);
         assert!(FlattenWithArcs::flattened(&huge_arc, 1e-6).len() < 50_000);
 
@@ -303,6 +310,7 @@ mod tests {
             let _ = black_box(Flatten::flattened(&cubic, 0.01));
             let _ = black_box(Flatten::flattened(&arc, 0.01));
             let _ = black_box(Flatten::flattened(&svg_arc, 0.01));
+            let _ = black_box(FlattenWithArcs::flattened(&quad, 0.01));
             let _ = black_box(FlattenWithArcs::flattened(&cubic, 0.01));
             let _ = black_box(FlattenWithArcs::flattened(&arc, 0.01));
             let _ = black_box(FlattenWithArcs::flattened(&svg_arc, 0.01));

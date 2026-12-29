@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::CubicBezierSegment;
+use super::{CubicBezierSegment, LineSegment};
 use crate::geom::{
     primitives::{Box2D, Point, Transform, Vector, point},
     traits::{BoundingBox, ParamCurve, Transformable},
@@ -25,6 +25,15 @@ impl QuadraticBezierSegment {
     fn y(&self, t: f64) -> f64 {
         let inv = 1.0 - t;
         inv * inv * self.from.y + 2.0 * inv * t * self.ctrl.y + t * t * self.to.y
+    }
+
+    /// Straight chord connecting `from` to `to`.
+    #[must_use]
+    pub const fn baseline(&self) -> LineSegment {
+        LineSegment {
+            from: self.from,
+            to: self.to,
+        }
     }
 
     /// Degree-elevates this quadratic Bézier to an exact equivalent cubic Bézier.
@@ -78,15 +87,21 @@ impl ParamCurve for QuadraticBezierSegment {
     }
 
     fn split_range(&self, t_range: Range<f64>) -> Self {
+        // Exact quadratic blossom evaluation `b(t0,t0), b(t0,t1), b(t1,t1)`:
+        // pure convex combinations (no division, preserves convex-hull containment on tiny spans).
         let t0 = t_range.start;
         let t1 = t_range.end;
-        let from = self.sample(t0);
-        let to = self.sample(t1);
-        let ctrl = self
-            .from
-            .lerp(self.ctrl, t0)
-            .lerp(self.ctrl.lerp(self.to, t0), t1);
-        Self { from, ctrl, to }
+
+        let a0 = self.from.lerp(self.ctrl, t0);
+        let a1 = self.ctrl.lerp(self.to, t0);
+        let b0 = self.from.lerp(self.ctrl, t1);
+        let b1 = self.ctrl.lerp(self.to, t1);
+
+        Self {
+            from: a0.lerp(a1, t0),
+            ctrl: a0.lerp(a1, t1),
+            to: b0.lerp(b1, t1),
+        }
     }
 
     #[inline]

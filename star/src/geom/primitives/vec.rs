@@ -13,6 +13,33 @@ pub(in crate::geom) fn diff_of_products(a: f64, b: f64, c: f64, d: f64) -> f64 {
     a.mul_add(b, -cd) + err
 }
 
+/// Computes `a * b + c * d` without catastrophic cancellation using Kahan's 2-FMA algorithm.
+#[inline]
+pub(in crate::geom) fn sum_of_products(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    diff_of_products(a, b, -c, d)
+}
+
+/// Exact, monotonic linear interpolation (C++20 P0811R3): exact at `t ∈ {0, 1}` and when `a == b`,
+/// monotonic in `t`, and NaN-preserving.
+#[inline]
+fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    #[allow(clippy::float_cmp)]
+    if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) {
+        t * b + (1.0 - t) * a
+    } else if t == 1.0 {
+        b
+    } else {
+        let x = t.mul_add(b - a, a);
+        if (t > 1.0) == (b > a) {
+            if x < b { b } else { x }
+        } else if x > b {
+            b
+        } else {
+            x
+        }
+    }
+}
+
 /// A 2D point in Cartesian coordinates.
 #[must_use]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -63,11 +90,10 @@ impl Point {
 
     /// Linearly interpolates between `self` (`t = 0`) and `other` (`t = 1`).
     #[inline]
-    pub const fn lerp(self, other: Self, t: f64) -> Self {
-        let inv = 1.0 - t;
+    pub fn lerp(self, other: Self, t: f64) -> Self {
         Self {
-            x: inv * self.x + t * other.x,
-            y: inv * self.y + t * other.y,
+            x: lerp_f64(self.x, other.x, t),
+            y: lerp_f64(self.y, other.y, t),
         }
     }
 }
@@ -155,9 +181,10 @@ impl Vector {
         }
     }
 
+    /// 2D dot product `self.x * other.x + self.y * other.y` (via Kahan 2-FMA).
     #[inline]
-    pub const fn dot(self, other: Self) -> f64 {
-        self.x * other.x + self.y * other.y
+    pub fn dot(self, other: Self) -> f64 {
+        sum_of_products(self.x, other.x, self.y, other.y)
     }
 
     /// 2D scalar cross product `self.x * other.y - self.y * other.x` (via Kahan 2-FMA).

@@ -39,12 +39,14 @@ impl<'a, 'input> PatternElement<'a, 'input> {
             return;
         };
         let container_bbox = rest.iter().fold(first.outer.bounding_box(), |bbox, fp| {
-            Box2D::from_points([
+            Box2D::from_points(
                 bbox.min,
-                bbox.max,
-                fp.outer.bounding_box().min,
-                fp.outer.bounding_box().max,
-            ])
+                [
+                    bbox.max,
+                    fp.outer.bounding_box().min,
+                    fp.outer.bounding_box().max,
+                ],
+            )
         });
 
         // TODO: does this handle xlink:href on a pattern correctly?
