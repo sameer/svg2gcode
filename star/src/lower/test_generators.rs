@@ -119,15 +119,20 @@ impl SvgNode {
 pub struct SvgDoc {
     pub width: f64,
     pub height: f64,
+    pub unit: &'static str,
     pub clip_paths: Vec<(&'static str, Box2D)>,
     pub children: Vec<SvgNode>,
 }
 
 impl SvgDoc {
+    pub fn is_physical_unit(&self) -> bool {
+        matches!(self.unit, "mm" | "cm" | "in" | "pt" | "pc")
+    }
+
     pub fn to_xml(&self) -> String {
         let mut out = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="{}mm" height="{}mm" viewBox="0 0 {} {}">"#,
-            self.width, self.height, self.width, self.height
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="{}{}" height="{}{}" viewBox="0 0 {} {}">"#,
+            self.width, self.unit, self.height, self.unit, self.width, self.height
         );
         if !self.clip_paths.is_empty() {
             out.push_str("<defs>");
@@ -233,6 +238,7 @@ pub fn svg_node(tc: &TestCase, max_depth: u8, bounds: Box2D) -> SvgNode {
 pub fn svg_doc(tc: &TestCase, max_depth: u8) -> SvgDoc {
     let width = tc.draw(coord(20.0, 200.0));
     let height = tc.draw(coord(20.0, 200.0));
+    let unit = tc.draw(gs::sampled_from(&["mm", "cm", "in", "pt", "pc", "px", ""]));
     let bounds = Box2D::new(point(0.0, 0.0), point(width, height));
 
     let clip_paths: Vec<_> = CLIP_IDS
@@ -249,6 +255,7 @@ pub fn svg_doc(tc: &TestCase, max_depth: u8) -> SvgDoc {
     SvgDoc {
         width,
         height,
+        unit,
         clip_paths,
         children,
     }

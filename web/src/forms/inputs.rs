@@ -66,7 +66,7 @@ form_input! {
     }
     Dpi {
         "Dots per Inch",
-        "Used for scaling visual units (pixels, points, picas, etc.)",
+        "Used for scaling pixel and unitless SVG units",
         dpi,
         settings.conversion.inner.dpi,
     }
