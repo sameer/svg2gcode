@@ -87,9 +87,13 @@ fn square_dimension_override_produces_expected_gcode() {
         .iter_emit_tokens()
         .collect::<Vec<_>>();
 
+    let dimensionless = include_str!("../tests/square_dimensionless.svg");
+    let percentage = dimensionless.replacen("<svg", r#"<svg width="100%" height="100%""#, 1);
+
     for square in [
         include_str!("../tests/square.svg"),
-        include_str!("../tests/square_dimensionless.svg"),
+        dimensionless,
+        percentage.as_str(),
     ] {
         assert_close(
             get_actual(square, false, [Some(side_length); 2]),
@@ -141,6 +145,26 @@ fn square_viewport_produces_expected_gcode() {
     let actual = get_actual(square_viewport, false, [None; 2]);
 
     assert_close(actual, expected);
+}
+
+#[test]
+fn square_percentage_dimensions_are_relative_to_view_box() {
+    let square = include_str!("../tests/square_dimensionless.svg");
+    for (percentage, absolute) in [
+        (r#"width="100%" height="100%""#, r#"width="10" height="10""#),
+        (r#"width="100%""#, r#"width="10" height="10""#),
+        (r#"width="50%" height="50%""#, r#"width="5" height="5""#),
+        // The absolute dimension determines the other
+        (r#"width="100%" height="20""#, r#"width="20" height="20""#),
+    ] {
+        let [percentage, absolute] = [percentage, absolute]
+            .map(|dimensions| square.replacen("<svg", &format!("<svg {dimensions}"), 1));
+
+        assert_close(
+            get_actual(&percentage, false, [None; 2]),
+            get_actual(&absolute, false, [None; 2]),
+        );
+    }
 }
 
 #[test]

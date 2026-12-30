@@ -5,7 +5,7 @@ use std::str::FromStr;
 use log::warn;
 use roxmltree::Node;
 use smallvec::SmallVec;
-use svgtypes::{AspectRatio, ViewBox};
+use svgtypes::{AspectRatio, Length, LengthUnit, ViewBox};
 
 use crate::{
     geom::primitives::{Box2D, Point, Transform, vector},
@@ -13,7 +13,7 @@ use crate::{
         ConversionVisitor,
         style::{CssRules, calculate_presentation_attr},
         transform::get_viewport_transform,
-        units::DimensionHint,
+        units::{DimensionHint, parse_length_attr},
         visit::parse_view_box,
     },
     turtle::{CoordinateSystem, Turtle},
@@ -296,20 +296,35 @@ fn push_viewport_bounds_and_clip<'a, 'input, T: Turtle>(
 pub fn svg_explicit_dimensions(
     node: Node,
     viewport: &ViewportState,
-    dimensions: [Option<svgtypes::Length>; 2],
+    dimensions: [Option<Length>; 2],
 ) -> [Option<f64>; 2] {
-    let mut size = ["width", "height"].map(|attr| viewport.length_attr_to_user_units(node, attr));
+    let mut size = ["width", "height"].map(|attr| parse_length_attr(node, attr));
+    let mut root_viewport = None;
     // SVG root only
     if node.parent_element().is_none() {
-        let overrides = [
-            dimensions[0].map(|l| viewport.length_to_user_units(l, DimensionHint::Horizontal)),
-            dimensions[1].map(|l| viewport.length_to_user_units(l, DimensionHint::Vertical)),
-        ];
-        for (orig, ovr) in size.iter_mut().zip(overrides) {
+        for (orig, ovr) in size.iter_mut().zip(dimensions) {
             *orig = ovr.or(*orig);
         }
+
+        // There is no outer viewport to resolve percentages against, use the viewBox instead.
+        // If the other dimension is absolute, leave it to the aspect ratio.
+        let is_percentage = |l: Length| l.unit == LengthUnit::Percent;
+        if let [Some(width), Some(height)] = size
+            && is_percentage(width) != is_percentage(height)
+        {
+            size = size.map(|l| l.filter(|&l| !is_percentage(l)));
+        }
+        root_viewport = parse_view_box(node).map(|vb| ViewportState {
+            dim_stack: vec![[vb.w, vb.h]],
+        });
     }
-    size
+
+    let viewport = root_viewport.as_ref().unwrap_or(viewport);
+    let [width, height] = size;
+    [
+        width.map(|l| viewport.length_to_user_units(l, DimensionHint::Horizontal)),
+        height.map(|l| viewport.length_to_user_units(l, DimensionHint::Vertical)),
+    ]
 }
 
 fn is_overflow_hidden<'input>(
