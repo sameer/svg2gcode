@@ -20,7 +20,7 @@ use svg2gcode::{
     config::{ConversionOptions, Settings, SupportedFunctionality, Version},
     svg_to_gcode,
 };
-use svgtypes::LengthListParser;
+use svgtypes::Length;
 
 #[derive(Debug, Parser)]
 #[command(name = "svg2gcode", version, author, about)]
@@ -32,7 +32,7 @@ struct Opt {
     #[arg(long)]
     feedrate: Option<f64>,
     /// Dots per Inch (DPI)
-    /// Used for scaling visual units (pixels, points, picas, etc.)
+    /// Used for scaling pixel and unitless SVG units
     #[arg(long)]
     dpi: Option<f64>,
     #[arg(alias = "tool_on_sequence", long = "on")]
@@ -251,10 +251,12 @@ fn main() -> io::Result<()> {
                     if dimension_str.is_empty() {
                         None
                     } else {
-                        LengthListParser::from(dimension_str)
-                            .next()
-                            .transpose()
-                            .expect("could not parse dimension")
+                        Some(
+                            dimension_str
+                                .trim()
+                                .parse::<Length>()
+                                .expect("could not parse dimension"),
+                        )
                     }
                 })
                 .zip(dimensions.iter_mut())

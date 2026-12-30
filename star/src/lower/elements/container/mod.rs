@@ -13,7 +13,7 @@ use crate::{
         ConversionVisitor,
         style::{CssRules, calculate_presentation_attr},
         transform::get_viewport_transform,
-        units::{DimensionHint, parse_length_attr},
+        units::{CSS_DEFAULT_DPI, DimensionHint, parse_length_attr},
         visit::parse_view_box,
     },
     turtle::{CoordinateSystem, Turtle},
@@ -32,13 +32,32 @@ mod pattern;
 /// State of the viewport when rendering
 ///
 /// <https://www.w3.org/TR/SVG/coords.html>
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ViewportState {
+    /// Dots per inch for converting physical lengths into user units.
+    dpi: f64,
     /// Tracks width/height for percentage conversions.
     dim_stack: Vec<[f64; 2]>,
 }
 
+impl Default for ViewportState {
+    fn default() -> Self {
+        Self::new(CSS_DEFAULT_DPI)
+    }
+}
+
 impl ViewportState {
+    pub fn new(dpi: f64) -> Self {
+        Self {
+            dpi,
+            dim_stack: Vec::new(),
+        }
+    }
+
+    pub fn dpi(&self) -> f64 {
+        self.dpi
+    }
+
     pub fn current_dims(&self) -> Option<[f64; 2]> {
         self.dim_stack.last().copied()
     }
@@ -315,6 +334,7 @@ pub fn svg_explicit_dimensions(
             size = size.map(|l| l.filter(|&l| !is_percentage(l)));
         }
         root_viewport = parse_view_box(node).map(|vb| ViewportState {
+            dpi: viewport.dpi(),
             dim_stack: vec![[vb.w, vb.h]],
         });
     }

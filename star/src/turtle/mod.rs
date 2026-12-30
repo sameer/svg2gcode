@@ -730,6 +730,7 @@ mod tests {
         let y1 = tc.draw(coord(y0 + 1.0, page_height + 50.0));
         let origin_x = tc.draw(coord(-20.0, 20.0));
         let origin_y = tc.draw(coord(-20.0, 20.0));
+        let dpi = tc.draw(coord(25.4, 300.0));
         let coordinate_system = if tc.draw(gs::booleans()) {
             CoordinateSystem::YUp
         } else {
@@ -744,6 +745,7 @@ mod tests {
         let doc = roxmltree::Document::parse(&svg).unwrap();
 
         let config = ConversionConfig {
+            dpi,
             origin: [Some(origin_x), Some(origin_y)],
             ..ConversionConfig::default()
         };

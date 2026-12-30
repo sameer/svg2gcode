@@ -41,7 +41,9 @@ pub use selector::validate as validate_selector_filter;
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct ConversionConfig {
-    /// Dots per inch for pixels, picas, points, etc.
+    /// Dots per inch for scaling pixel and unitless SVG units.
+    ///
+    /// Physical units (`mm`, `cm`, `in`, `pt`, `pc`) remain invariant regardless of DPI.
     pub dpi: f64,
     /// Set the position in millimeters of the page's origin corner (see [`CoordinateSystem`]).
     ///
@@ -69,7 +71,7 @@ const fn zero_origin() -> [Option<f64>; 2] {
 impl Default for ConversionConfig {
     fn default() -> Self {
         Self {
-            dpi: 96.0,
+            dpi: units::CSS_DEFAULT_DPI,
             origin: zero_origin(),
             extra_attribute_name: None,
             optimize_path_order: false,
@@ -176,7 +178,7 @@ pub fn svg_to_turtle<T: Turtle>(
             name_stack: vec![],
             selector_filter: selector_filter.clone(),
             css_rules: &css_rules,
-            viewport: ViewportState::default(),
+            viewport: ViewportState::new(config.dpi),
             expansions: ExpansionState::default(),
             use_state: UseState::default(),
             visiting: vec![],
@@ -230,7 +232,7 @@ pub fn svg_to_turtle<T: Turtle>(
         name_stack: vec![],
         selector_filter: selector_filter.clone(),
         css_rules: &css_rules,
-        viewport: ViewportState::default(),
+        viewport: ViewportState::new(config.dpi),
         expansions: ExpansionState::default(),
         use_state: UseState::default(),
         visiting: vec![],
@@ -283,7 +285,7 @@ fn svg_to_optimized_strokes<'a, 'input>(
         name_stack: vec![],
         selector_filter,
         css_rules,
-        viewport: ViewportState::default(),
+        viewport: ViewportState::new(config.dpi),
         expansions: ExpansionState::default(),
         use_state: UseState::default(),
         visiting: vec![],
@@ -381,10 +383,12 @@ mod pipeline_tests {
     use hegel::{TestCase, generators as gs};
 
     use super::{test_generators::svg_doc, *};
+    use crate::turtle::elements::test_generators::coord;
 
     #[hegel::test]
     fn svg_to_turtle_emits_finite_strokes(tc: TestCase) {
-        let xml = tc.draw(svg_doc(3)).to_xml();
+        let generated = tc.draw(svg_doc(3));
+        let xml = generated.to_xml();
         let doc = Document::parse(&xml).unwrap();
 
         let coord_sys = if tc.draw(gs::booleans()) {
@@ -393,19 +397,34 @@ mod pipeline_tests {
             CoordinateSystem::YDown
         };
         let optimize_path_order = tc.draw(gs::booleans());
-        let config = ConversionConfig {
+        let dpi = tc.draw(coord(25.4, 600.0));
+        let base_config = ConversionConfig {
             optimize_path_order,
             ..ConversionConfig::default()
         };
+        let dpi_config = ConversionConfig {
+            dpi,
+            ..base_config.clone()
+        };
 
-        let turtle = svg_to_turtle(
+        let base_strokes = svg_to_turtle(
             &doc,
-            &config,
+            &base_config,
             ConversionOptions::default(),
             StrokeCollectingTurtle::default(),
             coord_sys,
-        );
-        for stroke in turtle.into_strokes() {
+        )
+        .into_strokes();
+        let dpi_strokes = svg_to_turtle(
+            &doc,
+            &dpi_config,
+            ConversionOptions::default(),
+            StrokeCollectingTurtle::default(),
+            coord_sys,
+        )
+        .into_strokes();
+
+        for stroke in &dpi_strokes {
             let bb = stroke.bounding_box();
             assert!(
                 bb.min.x.is_finite()
@@ -414,6 +433,47 @@ mod pipeline_tests {
                     && bb.max.y.is_finite(),
                 "non-finite stroke bbox {bb:?} from SVG:\n{xml}"
             );
+        }
+
+        // Physical root units (mm, cm, in, pt, pc) are invariant across DPI;
+        // pixel and unitless root units scale inversely with DPI.
+        let expected_scale = if generated.is_physical_unit() {
+            1.0
+        } else {
+            units::CSS_DEFAULT_DPI / dpi
+        };
+        let union_bbox = |strokes: &[Stroke]| {
+            strokes
+                .iter()
+                .map(Stroke::bounding_box)
+                .reduce(|a, b| a.union(&b))
+        };
+        match (union_bbox(&base_strokes), union_bbox(&dpi_strokes)) {
+            (Some(base_bb), Some(dpi_bb)) => {
+                let scale = dpi_bb
+                    .size()
+                    .length()
+                    .max(base_bb.size().length() * expected_scale)
+                    .max(1.0);
+                let tol = 1e-4 * scale;
+                for (actual, expected) in [
+                    (dpi_bb.min.x, base_bb.min.x * expected_scale),
+                    (dpi_bb.min.y, base_bb.min.y * expected_scale),
+                    (dpi_bb.max.x, base_bb.max.x * expected_scale),
+                    (dpi_bb.max.y, base_bb.max.y * expected_scale),
+                ] {
+                    assert!(
+                        (actual - expected).abs() <= tol,
+                        "DPI scaling mismatch (unit={:?}, dpi={dpi}, expected_scale={expected_scale}): actual={dpi_bb:?}, base={base_bb:?}\n{xml}",
+                        generated.unit
+                    );
+                }
+            }
+            (None, None) => {}
+            (base_bb, dpi_bb) => panic!(
+                "stroke presence changed across DPI (unit={:?}, dpi={dpi}): base={base_bb:?}, dpi={dpi_bb:?}\n{xml}",
+                generated.unit
+            ),
         }
     }
 }
