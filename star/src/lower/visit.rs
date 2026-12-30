@@ -24,6 +24,8 @@ use crate::{
 const LINE_TAG_NAME: &str = "line";
 pub const DEFS_TAG_NAME: &str = "defs";
 const MARKER_TAG_NAME: &str = "marker";
+const GROUP_TAG_NAME: &str = "g";
+const ANCHOR_TAG_NAME: &str = "a";
 const TEXT_TAG_NAME: &str = "text";
 const TEXT_PATH_TAG_NAME: &str = "textPath";
 const VIEW_TAG_NAME: &str = "view";
@@ -278,6 +280,19 @@ impl<'a, 'input, T: Turtle> XmlVisitor<'a, 'input> for ConversionVisitor<'a, 'in
             return;
         }
 
+        // Containers are handled above and draw nothing themselves
+        if matches!(
+            node.tag_name().name(),
+            SVG_TAG_NAME
+                | GROUP_TAG_NAME
+                | ANCHOR_TAG_NAME
+                | USE_TAG_NAME
+                | SYMBOL_TAG_NAME
+                | MARKER_TAG_NAME
+                | PATTERN_TAG_NAME
+        ) {
+            return;
+        }
         let elem = match SimpleElement::new(node) {
             Ok(elem) => elem,
             Err(err) => {
