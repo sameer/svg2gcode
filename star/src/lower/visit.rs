@@ -2,7 +2,7 @@ use std::{iter, str::FromStr};
 
 use log::warn;
 use roxmltree::{Document, Node};
-use svgtypes::ViewBox;
+use svgtypes::{Length, ViewBox};
 
 use super::{
     ConversionVisitor, TemplatedExpansion,
@@ -187,6 +187,19 @@ pub fn depth_first_visit<'a, 'input, V: XmlVisitor<'a, 'input>>(
     }
 }
 
+fn is_zero_opacity(val: &str) -> bool {
+    let num = val.trim().strip_suffix('%').unwrap_or(val).trim();
+    num.parse::<f64>().is_ok_and(|n| n <= 0.)
+}
+
+fn is_zero_length(val: &str) -> bool {
+    Length::from_str(val.trim()).is_ok_and(|l| l.number <= 0.)
+}
+
+fn is_none_or_transparent(val: &str) -> bool {
+    val.eq_ignore_ascii_case("none") || val.eq_ignore_ascii_case("transparent")
+}
+
 impl<'a, 'input, T: Turtle> XmlVisitor<'a, 'input> for ConversionVisitor<'a, 'input, T> {
     fn visiting_mut(&mut self) -> &mut Vec<roxmltree::NodeId> {
         &mut self.visiting
@@ -203,6 +216,9 @@ impl<'a, 'input, T: Turtle> XmlVisitor<'a, 'input> for ConversionVisitor<'a, 'in
         is_renderable(node, expanding_template)
             && get_node_presentation_attr(node, "display", self.css_rules)
                 .is_none_or(|v| !v.eq_ignore_ascii_case("none"))
+            && (expanding_template == Some(TemplatedExpansion::ClipPath)
+                || get_node_presentation_attr(node, "opacity", self.css_rules)
+                    .is_none_or(|v| !is_zero_opacity(v)))
             && (!node.has_tag_name(SVG_TAG_NAME)
                 || svg_explicit_dimensions(node, &self.viewport, self.options.dimensions)
                     .into_iter()
@@ -254,10 +270,29 @@ impl<'a, 'input, T: Turtle> XmlVisitor<'a, 'input> for ConversionVisitor<'a, 'in
             return;
         }
 
+        let is_hidden = calculate_presentation_attr(
+            node,
+            "visibility",
+            self.css_rules,
+            self.use_state.as_slice(),
+        )
+        .is_some_and(|v| v.eq_ignore_ascii_case("hidden") || v.eq_ignore_ascii_case("collapse"));
+        if is_hidden {
+            return;
+        }
+
         let fill_attr =
             calculate_presentation_attr(node, "fill", self.css_rules, self.use_state.as_slice());
+        let fill_opacity_zero = calculate_presentation_attr(
+            node,
+            "fill-opacity",
+            self.css_rules,
+            self.use_state.as_slice(),
+        )
+        .is_some_and(is_zero_opacity);
         // SVGs fill by default
-        let has_fill_attr = fill_attr != Some("none");
+        let has_fill_attr =
+            !fill_opacity_zero && fill_attr.is_none_or(|attr| !is_none_or_transparent(attr));
         let fill_rule = calculate_presentation_attr(
             node,
             "fill-rule",
@@ -265,17 +300,37 @@ impl<'a, 'input, T: Turtle> XmlVisitor<'a, 'input> for ConversionVisitor<'a, 'in
             self.use_state.as_slice(),
         )
         .map_or_default(|v| {
-            if v == "evenodd" {
+            if v.eq_ignore_ascii_case("evenodd") {
                 FillRule::EvenOdd
             } else {
                 FillRule::NonZero
             }
         });
 
+        let stroke_opacity_zero = calculate_presentation_attr(
+            node,
+            "stroke-opacity",
+            self.css_rules,
+            self.use_state.as_slice(),
+        )
+        .is_some_and(is_zero_opacity);
+        let stroke_width_zero = calculate_presentation_attr(
+            node,
+            "stroke-width",
+            self.css_rules,
+            self.use_state.as_slice(),
+        )
+        .is_some_and(is_zero_length);
         // Default to false which is spec compliant.
-        let has_stroke_attr =
-            calculate_presentation_attr(node, "stroke", self.css_rules, self.use_state.as_slice())
-                .is_some_and(|attr| attr != "none");
+        let has_stroke_attr = !stroke_opacity_zero
+            && !stroke_width_zero
+            && calculate_presentation_attr(
+                node,
+                "stroke",
+                self.css_rules,
+                self.use_state.as_slice(),
+            )
+            .is_some_and(|attr| !is_none_or_transparent(attr));
 
         if !(has_stroke_attr || has_fill_attr || node.tag_name().name() == "image") {
             return;
@@ -344,5 +399,111 @@ impl<'a, 'input, T: Turtle> XmlVisitor<'a, 'input> for ConversionVisitor<'a, 'in
         if let Some(container) = ContainerElement::new(node) {
             container.exit(self);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use roxmltree::Document;
+
+    use crate::{
+        lower::{ConversionConfig, ConversionOptions, svg_to_turtle},
+        turtle::{
+            CoordinateSystem, Turtle,
+            elements::{Shape, Stroke},
+        },
+    };
+
+    #[derive(Debug, Default)]
+    struct RecordingTurtle {
+        strokes: Vec<Stroke>,
+        fills: Vec<Shape>,
+    }
+
+    impl Turtle for RecordingTurtle {
+        fn begin(&mut self) {}
+        fn end(&mut self) {}
+        fn stroke(&mut self, stroke: Stroke) {
+            self.strokes.push(stroke);
+        }
+        fn fill(&mut self, shape: Shape) {
+            self.fills.push(shape);
+        }
+    }
+
+    fn run(svg: &str) -> RecordingTurtle {
+        let doc = Document::parse(svg).unwrap();
+        let config = ConversionConfig {
+            dpi: 25.4,
+            origin: [None, None],
+            ..Default::default()
+        };
+        svg_to_turtle(
+            &doc,
+            &config,
+            ConversionOptions::default(),
+            RecordingTurtle::default(),
+            CoordinateSystem::YDown,
+        )
+    }
+
+    #[test]
+    fn visibility_hides_nodes_but_allows_visible_descendants() {
+        let res = run(r#"
+            <svg width="100" height="100" viewBox="0 0 100 100">
+                <g visibility="hidden">
+                    <line x1="0" y1="10" x2="50" y2="10" stroke="black"/>
+                    <line x1="0" y1="20" x2="50" y2="20" stroke="black" visibility="visible"/>
+                </g>
+                <rect x="0" y="0" width="10" height="10" visibility="collapse" stroke="black"/>
+            </svg>
+        "#);
+        let [stroke] = res.strokes.as_slice() else {
+            panic!("expected 1 stroke, got {}", res.strokes.len());
+        };
+        assert!((stroke.start_point().y - 20.0).abs() < 1e-6);
+        assert!(res.fills.is_empty());
+    }
+
+    #[test]
+    fn zero_opacity_hides_subtree_but_not_clip_path_or_use_target() {
+        let res = run(r##"
+            <svg width="100" height="100" viewBox="0 0 100 100">
+                <defs>
+                    <clipPath id="c">
+                        <rect x="10" y="0" width="20" height="100" opacity="0"/>
+                    </clipPath>
+                </defs>
+                <g opacity="0">
+                    <line id="l" x1="0" y1="50" x2="100" y2="50" stroke="black" opacity="1"/>
+                </g>
+                <line x1="0" y1="10" x2="100" y2="10" stroke="black" opacity="0%"/>
+                <use href="#l" clip-path="url(#c)"/>
+            </svg>
+        "##);
+        // Only the <use> instance renders, clipped to [10, 30] by the opacity="0" clip rect.
+        let [stroke] = res.strokes.as_slice() else {
+            panic!("expected 1 stroke, got {}", res.strokes.len());
+        };
+        assert!((stroke.start_point().x - 10.0).abs() < 1e-6);
+        assert!((stroke.end_point().x - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn invisible_stroke_and_fill_attributes_are_suppressed() {
+        let res = run(r#"
+            <svg width="100" height="100" viewBox="0 0 100 100">
+                <line x1="0" y1="0" x2="10" y2="0" stroke="black" stroke-width="0"/>
+                <line x1="0" y1="1" x2="10" y2="1" stroke="black" stroke-width="0mm"/>
+                <line x1="0" y1="2" x2="10" y2="2" stroke="black" stroke-opacity="0"/>
+                <line x1="0" y1="3" x2="10" y2="3" stroke="transparent"/>
+                <line x1="0" y1="4" x2="10" y2="4" stroke="NONE"/>
+                <rect x="0" y="0" width="10" height="10" fill="transparent"/>
+                <rect x="0" y="0" width="10" height="10" fill="NONE"/>
+                <rect x="0" y="0" width="10" height="10" fill="black" fill-opacity="0"/>
+            </svg>
+        "#);
+        assert!(res.strokes.is_empty());
+        assert!(res.fills.is_empty());
     }
 }
