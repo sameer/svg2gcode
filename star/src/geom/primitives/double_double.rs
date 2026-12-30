@@ -57,8 +57,8 @@ impl DoubleDouble {
     pub const ZERO: Self = Self { hi: 0.0, lo: 0.0 };
     pub const ONE: Self = Self { hi: 1.0, lo: 0.0 };
     pub const TWO: Self = Self { hi: 2.0, lo: 0.0 };
-    /// Conservative unit roundoff scale for double-double (`2^-104 ≈ 4.93e-32`).
-    pub const EPSILON_F64: f64 = f64::EPSILON * f64::EPSILON;
+    /// Conservative effective unit roundoff scale for double-double (`2^-104 = 4·u² ≈ 4.93e-32`).
+    pub const EPSILON: Self = Self::from_f64(f64::EPSILON * f64::EPSILON);
 
     #[inline]
     pub const fn from_f64(x: f64) -> Self {
@@ -136,7 +136,7 @@ impl DoubleDouble {
 
     /// Exact integer-power-of-two scaling (no mantissa rounding unless subnormal/overflow).
     #[inline]
-    pub fn mul_pow2(self, scale: f64) -> Self {
+    pub const fn mul_pow2(self, scale: f64) -> Self {
         let hi = self.hi * scale;
         let lo = self.lo * scale;
         if hi.is_finite() && lo.is_finite() {

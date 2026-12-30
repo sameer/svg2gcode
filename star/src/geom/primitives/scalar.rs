@@ -12,8 +12,8 @@ use super::{DoubleDouble, Point, Vector, diff_of_products, lerp_f64, sum_of_prod
 use crate::geom::{EPS_POW_2_3, EPS_POW_3_4, SQRT_EPSILON};
 
 /// Relative leading-coefficient threshold below which a normalized `O(1)` `f64` polynomial
-/// drops degree (`40·ε`).
-const DEGENERATE_COEFF_TOL: f64 = 40.0 * f64::EPSILON;
+/// drops degree (`18·ε`, covering `f64` distance-extrema `q4` and cubic power-basis roundoff).
+const DEGENERATE_COEFF_TOL: f64 = 18.0 * f64::EPSILON;
 
 /// Internal floating-point scalar trait implemented for [`f64`] and [`DoubleDouble`].
 pub(in crate::geom) trait Scalar:
@@ -183,17 +183,17 @@ impl Scalar for DoubleDouble {
     const NAN: Self = Self::from_f64(f64::NAN);
     const MIN_POSITIVE: Self = Self::from_f64(f64::MIN_POSITIVE);
     const MANTISSA_BITS: u32 = 106;
-    /// Leading-coefficient drop threshold for ~106-bit normalized polynomials (`512·ε_dd ≈ 2.5e-29`).
-    const DEGENERATE_COEFF_TOL: Self = Self::from_f64(512.0 * Self::EPSILON_F64);
+    /// Leading-coefficient drop threshold for ~106-bit normalized polynomials (`256·ε_dd ≈ 1.26e-29`).
+    const DEGENERATE_COEFF_TOL: Self = Self::EPSILON.mul_pow2(256.0);
     /// Residual floor for accepting tangential (non-sign-changing extremum) roots on polynomials
     /// built from `f64`-quantized curve inputs (`ε_64^(3/4) ≈ 1.82e-12`).
     const NORMALIZED_ZERO_TOL: Self = Self::from_f64(EPS_POW_3_4);
     /// Worst-case degree-9 de Casteljau evaluation roundoff in `DoubleDouble` (`32·ε_dd ≈ 1.58e-30`).
-    const BERNSTEIN_EVAL_TOL: Self = Self::from_f64(32.0 * Self::EPSILON_F64);
+    const BERNSTEIN_EVAL_TOL: Self = Self::EPSILON.mul_pow2(32.0);
     /// Relative root deduplication tolerance (`2^-69 ≈ 1.69e-21`).
     const ROOT_DEDUP_TOL: Self = Self::from_f64(1.0 / (2_u128.pow(69) as f64));
-    /// Bracket convergence tolerance (`2^-70 ≈ 8.47e-22`, >17 bits past `f64` precision).
-    const BRACKET_REL_TOL: Self = Self::from_f64(1.0 / (2_u128.pow(70) as f64));
+    /// Bracket convergence tolerance (`4·ε_dd = 2^-102 ≈ 1.97e-31`, mirroring `f64::BRACKET_REL_TOL`).
+    const BRACKET_REL_TOL: Self = Self::EPSILON.mul_pow2(4.0);
     /// Double-root resolution scale in `DoubleDouble` (`ε_dd^(1/2) = 2^-52 = f64::EPSILON`).
     const UNIT_DEDUP_TOL: Self = Self::from_f64(f64::EPSILON);
     /// `ε_dd^(3/4) = 2^-78 ≈ 3.31e-24`.

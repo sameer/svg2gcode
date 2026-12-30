@@ -13,10 +13,10 @@ use smallvec::{SmallVec, smallvec};
 use super::{
     Intersections,
     bezier::{BezierCurve, enforce_bezout_bound, eval_bezier, eval_bezier_deriv},
-    clean_intersections, clean_intersections_with_tol,
+    clean_intersections,
 };
 use crate::geom::{
-    EPS_POW_1_4, EPS_POW_2_3, EPS_POW_3_4, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    EPS_POW_2_3, EPS_POW_3_4, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{
         Arc, CubicBezierSegment, DoubleDoubleArc, LineSegment, QuadraticBezierSegment, SvgArc,
         polish_curve_pair,
@@ -32,9 +32,13 @@ use crate::geom::{
 /// the canonical `UnitCircleFrame` (bounded by the `f64` point's own sampling error).
 const UNIT_FRAME_ROUNDOFF: f64 = 4.0 * f64::EPSILON;
 
-/// Radial verification tolerance (`6·ε`) for `|Q(t)| - 1` when checking `f64`-evaluated arc/Bézier
-/// contacts after polynomial solving.
-const ARC_BEZIER_POLY_ROUNDOFF: f64 = 6.0 * f64::EPSILON;
+/// Radial verification tolerance (`2·ε`) for `|Q(t)| - 1` when checking `f64`-evaluated arc/Bézier
+/// contacts after ~106-bit [`DoubleDouble`] polynomial solving.
+const ARC_BEZIER_POLY_ROUNDOFF: f64 = 2.0 * f64::EPSILON;
+
+/// Upper sanity cap (`0.01%` of radius) on canonical-space roundoff and world-space center drift
+/// so extreme `coord_scale / min_radius` or `1 / sin(sweep)` ratios never inflate tolerances to `O(1)`.
+const MAX_ROUNDOFF_FRACTION: f64 = 1e-4;
 
 /// Coordinate transformation mapping world space into the canonical unit-circle space of an
 /// ellipse in ~106-bit [`DoubleDouble`], coupled with the angular bounds and analytical roundoff
@@ -48,7 +52,7 @@ struct UnitCircleFrame {
     start_angle: Angle,
     sweep_angle: Angle,
     /// Analytical canonical-space position roundoff:
-    /// `UNIT_FRAME_ROUNDOFF * max(coord_scale / min_radius, 1)` (capped at `ε^(1/4)`).
+    /// `UNIT_FRAME_ROUNDOFF * max(coord_scale / min_radius, 1)` (capped at `MAX_ROUNDOFF_FRACTION`).
     unit_roundoff: f64,
 }
 
@@ -60,7 +64,7 @@ impl UnitCircleFrame {
         let max_radius = rx.max(ry).to_f64();
         let coord_scale = arc.center.x.abs().max(arc.center.y.abs()).to_f64() + max_radius;
         let unit_roundoff = if min_radius > 0.0 {
-            (UNIT_FRAME_ROUNDOFF * (coord_scale / min_radius).max(1.0)).min(EPS_POW_1_4)
+            (UNIT_FRAME_ROUNDOFF * (coord_scale / min_radius).max(1.0)).min(MAX_ROUNDOFF_FRACTION)
         } else {
             UNIT_FRAME_ROUNDOFF
         };
@@ -172,15 +176,15 @@ impl UnitCircleFrame {
     ) -> Option<f64> {
         let deriv_len = deriv.length();
         // Crossing angle `sin(θ)` between the curve tangent and the unit-circle tangent equals
-        // `|unit_deriv · radial_normal|`; angular uncertainty is linear (`4·δ / sin θ`) for
-        // transverse crossings and `√(2δ)` only at tangency (`sin θ -> 0`).
+        // `|unit_deriv · radial_normal|`; angular uncertainty is linear (`2·δ / sin θ` for two
+        // curves each perturbed by `δ`) for transverse crossings and `√(2δ)` at tangency.
         let sin_theta = if deriv_len > 0.0 {
             (deriv.dot(canon_pt.to_vector()) / deriv_len).abs().min(1.0)
         } else {
             0.0
         };
         let angle_snap = if sin_theta > SQRT_EPSILON {
-            (4.0 * radial_tol / sin_theta).min(snap_tol)
+            (2.0 * radial_tol / sin_theta).min(snap_tol)
         } else {
             snap_tol
         };
@@ -217,7 +221,7 @@ impl UnitCircleFrame {
         let radial_tol = self
             .unit_roundoff
             .max(PAIR_ROUNDOFF_EPSILON * seg_scale)
-            .min(EPS_POW_1_4);
+            .min(MAX_ROUNDOFF_FRACTION);
         let snap_tol = (2.0 * radial_tol).sqrt();
         let line_dir = canonical_segment.to_vector();
         Self::intersect_unit_circle_line(&canonical_segment, radial_tol, snap_tol)
@@ -327,8 +331,8 @@ impl UnitCircleFrame {
         u_init: DoubleDouble,
     ) -> DoubleDouble {
         const MAX_ITERS: usize = 16;
-        const F_TOL: DoubleDouble = DoubleDouble::from_f64(2.0 * DoubleDouble::EPSILON_F64);
-        let tight = DoubleDouble::from_f64(EPS_POW_3_4);
+        const F_TOL: DoubleDouble = DoubleDouble::EPSILON.mul_pow2(2.0);
+        let tight = <DoubleDouble as Scalar>::TIGHT_TOL;
         let mut u = u_init.clamp(DoubleDouble::ZERO, DoubleDouble::ONE);
         let mut pt = eval_bezier(ctrl, u);
         let mut f_u = pt.unit_circle_residual();
@@ -422,9 +426,10 @@ fn intersect_unit_circle_bezier(
         .iter()
         .chain(&by)
         .fold(1.0_f64, |acc, v| acc.max(v.abs().to_f64()));
-    let radial_tol = (to_unit.unit_roundoff * 4.0)
+    let radial_tol = to_unit
+        .unit_roundoff
         .max(ARC_BEZIER_POLY_ROUNDOFF * bezier_scale)
-        .min(EPS_POW_1_4);
+        .min(MAX_ROUNDOFF_FRACTION);
 
     let mut min_pt = Point::new(f64::INFINITY, f64::INFINITY);
     let mut max_pt = Point::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -526,8 +531,8 @@ fn intersect_arc_bezier<C: BezierCurve>(svg_arc: &SvgArc, curve: &C) -> SmallVec
         .max(b2.min.y.abs())
         .max(b2.max.y.abs());
     let max_r = arc.radii.x.abs().max(arc.radii.y.abs());
-    let margin = (4.0 * svg_arc_center_roundoff(&arc, coord_scale))
-        .min(EPS_POW_1_4 * max_r)
+    let margin = (2.0 * svg_arc_center_roundoff(&arc, coord_scale))
+        .min(MAX_ROUNDOFF_FRACTION * max_r)
         .max(PAIR_ROUNDOFF_EPSILON * coord_scale);
     if !b1.intersects_with_margin(&b2, margin) {
         return smallvec![];
@@ -540,7 +545,7 @@ fn intersect_arc_bezier<C: BezierCurve>(svg_arc: &SvgArc, curve: &C) -> SmallVec
         .map(|pt| to_unit.map_coords(Vec2::from_point(pt)))
         .collect();
     let raw = intersect_unit_circle_bezier(&to_unit, &ctrl, 0);
-    let results = clean_intersections_with_tol(raw, 4.0 * SQRT_EPSILON);
+    let results = clean_intersections(raw);
     enforce_bezout_bound(&arc, curve, results, 2 * C::DEGREE)
 }
 
@@ -728,12 +733,12 @@ fn intersect_circles(
     let to_unit2 = UnitCircleFrame::from_arc(exact2);
 
     // Analytical position uncertainty of the circle-circle intersection point `p`:
-    // radial/center roundoff is `δ_world = 4 · center_roundoff`; dividing by `sin(θ)` (crossing
-    // angle, approximated by `half_chord / min_r`) amplifies transverse uncertainty linearly,
-    // transitioning smoothly to `√(2 · r_i · unit_roundoff)` at tangency (`sin(θ) -> 0`).
+    // two circles each drifting by `center_roundoff` give `δ_world = 2 · center_roundoff`;
+    // dividing by `sin(θ)` (approximated by `half_chord / min_r`) amplifies transverse
+    // uncertainty linearly, transitioning smoothly to `√(2 · unit_roundoff)` at tangency.
     let min_r = r1.min(r2);
     let sin_theta = (half_chord_len / min_r).min(1.0);
-    let delta_world = 4.0 * center_roundoff;
+    let delta_world = 2.0 * center_roundoff;
     let snap_for = |r: f64, to_canon: &UnitCircleFrame| -> f64 {
         let tangent_snap = to_canon.angle_snap_radians();
         if sin_theta > SQRT_EPSILON {
@@ -782,7 +787,7 @@ fn refine_arc_arc(arc1: &Arc, arc2: &Arc, t: f64, u: f64) -> Option<(f64, f64)> 
         .max(arc2.center.y.abs());
     let center_roundoff = svg_arc_center_roundoff(arc1, coord_scale)
         .max(svg_arc_center_roundoff(arc2, coord_scale))
-        .min(EPS_POW_1_4 * min_radius);
+        .min(MAX_ROUNDOFF_FRACTION * min_radius);
     let linear_tolerance = (PAIR_ROUNDOFF_EPSILON * coord_scale)
         .max(EPS_POW_3_4 * max_radius)
         .max(center_roundoff);
@@ -973,8 +978,8 @@ impl Intersections<SvgArc> for SvgArc {
             .max(arc2.radii.y.abs());
         let center_drift = svg_arc_center_roundoff(&arc1, coord_scale)
             .max(svg_arc_center_roundoff(&arc2, coord_scale));
-        let margin = (4.0 * center_drift)
-            .min(EPS_POW_1_4 * r_scale)
+        let margin = (2.0 * center_drift)
+            .min(MAX_ROUNDOFF_FRACTION * r_scale)
             .max(PAIR_ROUNDOFF_EPSILON * coord_scale);
         if !b1.intersects_with_margin(&b2, margin) {
             return smallvec![];

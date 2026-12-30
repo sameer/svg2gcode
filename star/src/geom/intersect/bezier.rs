@@ -37,12 +37,11 @@ const CANDIDATE_PARAM_MARGIN: f64 = EPS_POW_1_4;
 const BEZOUT_DEGENERATE_TOL: f64 = EPS_POW_3_4;
 
 /// Relative threshold below which a normalized cubic's `t^3` term or a single coordinate axis's
-/// power-basis polynomial is negligible (`14·ε`).
-const NEAR_QUADRATIC_TOL: f64 = 14.0 * f64::EPSILON;
+/// power-basis polynomial is negligible (`18·ε`, covering `Quad::to_cubic` degree-elevation error).
+const NEAR_QUADRATIC_TOL: f64 = 18.0 * f64::EPSILON;
 
 /// Worst-case ~106-bit Bernstein Bézout resultant cancellation noise floor (`256·ε_dd`).
-const BEZOUT_RESULTANT_ROUNDOFF: DoubleDouble =
-    DoubleDouble::from_f64(256.0 * DoubleDouble::EPSILON_F64);
+const BEZOUT_RESULTANT_ROUNDOFF: DoubleDouble = DoubleDouble::EPSILON.mul_pow2(256.0);
 
 /// Classifies a normalized Bézier segment as either collinear (with its dominant direction
 /// vector for direct line-curve intersection) or curved (with its cross-product conditioning
@@ -350,16 +349,16 @@ pub(super) fn eval_bezier_deriv(
     eval_bezier(&diffs, t)
 }
 
-/// Filters out spurious other-branch roots whose 2D distance to `target` exceeds
-/// `CANDIDATE_PARAM_MARGIN` (in normalized `[-1, 1]²` space), and deduplicates remaining
-/// candidates from both coordinate axes within `SQRT_EPSILON`, keeping the closer one.
+/// Filters out spurious other-branch roots whose 2D distance to `target` exceeds the pre-polish
+/// displacement scale (`CANDIDATE_PARAM_MARGIN` on normalized `[-1, 1]²` curves with `O(1)` speed),
+/// and deduplicates remaining candidates from both coordinate axes within `S::UNIT_DEDUP_TOL`.
 fn filter_and_dedup_params<S: Scalar>(
     eval: impl Fn(S) -> Vec2<S>,
     target: Vec2<S>,
     raw: SmallVec<[S; 6]>,
 ) -> SmallVec<[f64; 6]> {
     let max_err_sq = S::from_f64(CANDIDATE_PARAM_MARGIN * CANDIDATE_PARAM_MARGIN);
-    let dedup = S::from_f64(SQRT_EPSILON);
+    let dedup = S::UNIT_DEDUP_TOL;
     let mut out = SmallVec::<[S; 6]>::new();
     for t in raw {
         if !t.is_finite() {
@@ -692,7 +691,7 @@ impl BezoutResultant {
             .chain(&term2)
             .map(|v| v.abs())
             .fold(DoubleDouble::ZERO, DoubleDouble::max);
-        let eps = DoubleDouble::from_f64(EPS_POW_2_3.max(norm_roundoff));
+        let eps = DoubleDouble::from_f64(EPS_POW_3_4.max(norm_roundoff));
         // Exact perturbation bound on `det(M_2(p + Δp))` for `|Δp| <= eps`:
         // `|Δ(l21 * l10)| <= eps * |l21| * qbs_scale`, `|Δ(l20^2)| <= eps^2 * qbs_scale^2`.
         let coincident_floor = (eps * l21.abs() * qbs_scale).max(eps * eps * qbs_scale * qbs_scale);
@@ -714,7 +713,7 @@ impl BezoutResultant {
         params_c1: impl Fn(Vec2<DoubleDouble>) -> SmallVec<[f64; 6]>,
     ) -> SmallVec<[(f64, f64); 3]> {
         let cancel_floor = BEZOUT_RESULTANT_ROUNDOFF * self.term_scale;
-        let eps = EPS_POW_2_3.max(norm_roundoff);
+        let eps = EPS_POW_3_4.max(norm_roundoff);
         let eps_s = DoubleDouble::from_f64(eps);
 
         for c in &mut self.coeffs {
