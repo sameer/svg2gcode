@@ -152,6 +152,7 @@ impl<'a, 'input> ClipPathElement<'a, 'input> {
 
         let pushed_layers = push_clip_for_node(visitor, clip_node, None);
 
+        let saved_use_state = std::mem::take(&mut visitor.use_state);
         visitor.clip_paths.collecting = Some(Vec::new());
         visitor.expansions.push(TemplatedExpansion::ClipPath);
         for child in clip_node.children() {
@@ -161,6 +162,7 @@ impl<'a, 'input> ClipPathElement<'a, 'input> {
             .expansions
             .pop_expected(TemplatedExpansion::ClipPath);
         let shapes = visitor.clip_paths.collecting.take().unwrap_or_default();
+        visitor.use_state = saved_use_state;
 
         visitor.visiting.pop();
         visitor.terrarium.pop_transform();
@@ -241,7 +243,9 @@ fn local_element_bbox<'a, 'input, T: Turtle>(
     if node.has_tag_name(USE_TAG_NAME) {
         let referenced = resolve_href(node.document(), node)?;
         if !bbox_visitor.visiting.contains(&referenced.id()) {
+            bbox_visitor.set_use_target(Some(referenced.id()));
             bbox_visitor.visit_dfs(referenced, Some(TemplatedExpansion::Use));
+            bbox_visitor.set_use_target(None);
         }
     } else if matches!(node.tag_name().name(), "g" | SVG_TAG_NAME | SYMBOL_TAG_NAME) {
         for child in node.children() {
