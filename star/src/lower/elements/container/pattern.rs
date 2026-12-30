@@ -179,6 +179,8 @@ impl<'a, 'input> PatternElement<'a, 'input> {
         visitor.viewport.push_dims(pattern_viewport_dims);
 
         // Apply the pattern by repeated translation. Clipping crops the border patterns to the container.
+        // Pattern children inherit from the <pattern>'s own DOM ancestors, not an enclosing <use>.
+        let saved_use_state = std::mem::take(&mut visitor.use_state);
         visitor.visiting.push(pattern_id);
         for col in min_col..=max_col {
             for row in min_row..=max_row {
@@ -200,6 +202,7 @@ impl<'a, 'input> PatternElement<'a, 'input> {
         }
 
         visitor.visiting.pop();
+        visitor.use_state = saved_use_state;
         visitor.viewport.pop_dims();
         visitor.terrarium.pop_clip_layer();
     }

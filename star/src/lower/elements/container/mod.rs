@@ -52,17 +52,35 @@ impl ViewportState {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct UseEntry {
+    pub use_id: roxmltree::NodeId,
+    /// Root node of the referenced target while expanding this `<use>`'s shadow tree.
+    pub target_id: Option<roxmltree::NodeId>,
+    pub size: [Option<f64>; 2],
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UseState {
-    /// Tracks use node IDs and any width/height override.
-    stack: SmallVec<[(roxmltree::NodeId, [Option<f64>; 2]); Self::EXPECTED_MAX_DEPTH]>,
+    /// Tracks active `<use>` shadow-tree scopes and any width/height override.
+    stack: SmallVec<[UseEntry; Self::EXPECTED_MAX_DEPTH]>,
 }
 
 impl UseState {
     const EXPECTED_MAX_DEPTH: usize = 3;
 
-    fn push(&mut self, id: roxmltree::NodeId, size: [Option<f64>; 2]) {
-        self.stack.push((id, size));
+    fn push(&mut self, use_id: roxmltree::NodeId, size: [Option<f64>; 2]) {
+        self.stack.push(UseEntry {
+            use_id,
+            target_id: None,
+            size,
+        });
+    }
+
+    pub fn set_current_target(&mut self, target_id: Option<roxmltree::NodeId>) {
+        if let Some(entry) = self.stack.last_mut() {
+            entry.target_id = target_id;
+        }
     }
 
     fn pop(&mut self) {
@@ -70,10 +88,10 @@ impl UseState {
     }
 
     fn current_size(&self) -> [Option<f64>; 2] {
-        self.stack.last().map_or([None, None], |&(_, size)| size)
+        self.stack.last().map_or([None, None], |entry| entry.size)
     }
 
-    pub fn as_slice(&self) -> &[(roxmltree::NodeId, [Option<f64>; 2])] {
+    pub fn as_slice(&self) -> &[UseEntry] {
         &self.stack
     }
 }

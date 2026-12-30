@@ -54,6 +54,7 @@ impl ExpansionState {
 
 pub trait XmlVisitor<'a, 'input> {
     fn visiting_mut(&mut self) -> &mut Vec<roxmltree::NodeId>;
+    fn set_use_target(&mut self, target: Option<roxmltree::NodeId>);
 
     fn visit_dfs(
         &mut self,
@@ -80,8 +81,10 @@ pub trait XmlVisitor<'a, 'input> {
                 if self.visiting_mut().contains(&referenced.id()) {
                     warn!("Cyclic <use> detected: {node:?}");
                 } else {
+                    self.set_use_target(Some(referenced.id()));
                     // Expand the target
                     self.visit_dfs(referenced, Some(TemplatedExpansion::Use));
+                    self.set_use_target(None);
                 }
                 self.visit_exit(node);
                 self.visiting_mut().pop();
@@ -185,6 +188,10 @@ pub fn depth_first_visit<'a, 'input, V: XmlVisitor<'a, 'input>>(
 impl<'a, 'input, T: Turtle> XmlVisitor<'a, 'input> for ConversionVisitor<'a, 'input, T> {
     fn visiting_mut(&mut self) -> &mut Vec<roxmltree::NodeId> {
         &mut self.visiting
+    }
+
+    fn set_use_target(&mut self, target: Option<roxmltree::NodeId>) {
+        self.use_state.set_current_target(target);
     }
     fn should_visit(
         &self,
