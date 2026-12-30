@@ -7,14 +7,11 @@ use bezier::BezierCurve;
 use smallvec::{SmallVec, smallvec};
 
 use crate::geom::{
-    CROSS_ROUNDOFF_EPSILON, EPS_POW_2_3, SAMPLE_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    CROSS_ROUNDOFF_EPSILON, EPS_POW_2_3, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc},
     primitives::Point,
     traits::{BoundingBox, ParamCurve},
 };
-
-/// Pairwise curve-evaluation residual tolerance (`10·ε`, two independently sampled endpoints).
-const PAIR_ROUNDOFF_EPSILON: f64 = 2.0 * SAMPLE_ROUNDOFF_EPSILON;
 
 /// Computes exact parametric `(t, u) ∈ [0, 1]²` intersections between `self` and `Rhs`.
 ///
@@ -36,9 +33,10 @@ pub trait Intersections<Rhs = Self> {
     }
 }
 
-/// Clamps finite pairs to `[0, 1]` and deduplicates within `√ε` (double-root parameter resolution).
-pub(super) fn clean_intersections(
+/// Clamps finite pairs to `[0, 1]` and deduplicates within `tol` in parameter space.
+pub(super) fn clean_intersections_with_tol(
     pairs: impl IntoIterator<Item = (f64, f64)>,
+    tol: f64,
 ) -> SmallVec<[(f64, f64); 3]> {
     let mut out: SmallVec<[(f64, f64); 3]> = SmallVec::new();
     for (t, u) in pairs {
@@ -46,13 +44,21 @@ pub(super) fn clean_intersections(
             continue;
         }
         let (t, u) = (t.clamp(0.0, 1.0), u.clamp(0.0, 1.0));
-        if !out.iter().any(|&(other_t, other_u)| {
-            (other_t - t).abs() < SQRT_EPSILON && (other_u - u).abs() < SQRT_EPSILON
-        }) {
+        if !out
+            .iter()
+            .any(|&(other_t, other_u)| (other_t - t).abs() < tol && (other_u - u).abs() < tol)
+        {
             out.push((t, u));
         }
     }
     out
+}
+
+/// Clamps finite pairs to `[0, 1]` and deduplicates within `√ε` (double-root parameter resolution).
+pub(super) fn clean_intersections(
+    pairs: impl IntoIterator<Item = (f64, f64)>,
+) -> SmallVec<[(f64, f64); 3]> {
+    clean_intersections_with_tol(pairs, SQRT_EPSILON)
 }
 
 impl Intersections<LineSegment> for LineSegment {

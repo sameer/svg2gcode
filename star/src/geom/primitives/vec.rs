@@ -19,6 +19,28 @@ pub(in crate::geom) fn sum_of_products(a: f64, b: f64, c: f64, d: f64) -> f64 {
     diff_of_products(a, b, -c, d)
 }
 
+/// Computes `v.x² + v.y² - 1.0` without catastrophic cancellation near the unit circle.
+///
+/// Orders `a = max(|v.x|, |v.y|)` and `b = min(|v.x|, |v.y|)` so `a² ∈ [0.5, 1.0]` on the unit
+/// circle (making `aa - 1.0` bit-exact by Sterbenz's lemma) and retains both FMA squaring
+/// remainders `ea, eb` via `TwoProd`.
+#[inline]
+pub(in crate::geom) fn unit_circle_residual(v: Vector) -> f64 {
+    let (a, b) = if v.x.abs() >= v.y.abs() {
+        (v.x, v.y)
+    } else {
+        (v.y, v.x)
+    };
+    let aa = a * a;
+    if !aa.is_finite() {
+        return aa;
+    }
+    let ea = a.mul_add(a, -aa);
+    let bb = b * b;
+    let eb = b.mul_add(b, -bb);
+    ((aa - 1.0) + bb) + (ea + eb)
+}
+
 /// Exact, monotonic linear interpolation (C++20 P0811R3): exact at `t ∈ {0, 1}` and when `a == b`,
 /// monotonic in `t`, and NaN-preserving.
 #[inline]
@@ -199,6 +221,15 @@ impl Vector {
         Self {
             x: -self.y,
             y: self.x,
+        }
+    }
+
+    /// Linearly interpolates between `self` (`t = 0`) and `other` (`t = 1`).
+    #[inline]
+    pub fn lerp(self, other: Self, t: f64) -> Self {
+        Self {
+            x: lerp_f64(self.x, other.x, t),
+            y: lerp_f64(self.y, other.y, t),
         }
     }
 
@@ -401,7 +432,7 @@ mod tests {
 
     use hegel::TestCase;
 
-    use super::{Angle, diff_of_products, point, vector};
+    use super::{Angle, diff_of_products, point, unit_circle_residual, vector};
     use crate::geom::test_generators::coord;
 
     #[hegel::test]
@@ -422,6 +453,27 @@ mod tests {
             (fwd + rev).abs() <= 4.0 * f64::EPSILON * fwd.abs().max(1.0),
             "antisymmetry failed: fwd={fwd}, rev={rev}"
         );
+
+        // unit_circle_residual: exact axis/symmetry/sign invariance, near-circle accuracy, overflow-safe
+        let theta = tc.draw(coord(0.0, TAU));
+        let delta = tc.draw(coord(-1e-6, 1e-6));
+        let (s, c) = theta.sin_cos();
+        let r = 1.0 + delta;
+        let v = vector(r * c, r * s);
+        let res = unit_circle_residual(v);
+        assert_eq!(res, unit_circle_residual(vector(v.y, v.x)));
+        assert_eq!(res, unit_circle_residual(vector(-v.x, v.y)));
+        assert_eq!(res, unit_circle_residual(vector(v.x, -v.y)));
+        let expected = delta * (2.0 + delta);
+        assert!(
+            (res - expected).abs() <= 8.0 * f64::EPSILON,
+            "unit_circle_residual drift: res={res:e}, expected={expected:e}, v={v:?}"
+        );
+        // Even below `√ε` where naive `square_length() - 1.0` cancels completely to `0.0`,
+        // `unit_circle_residual` recovers the exact `b²` term.
+        let tiny = 2.0_f64.powi(-30);
+        assert_eq!(unit_circle_residual(vector(1.0, tiny)), tiny * tiny);
+        assert!(unit_circle_residual(vector(1e200, 1.0)).is_infinite());
     }
 
     #[hegel::test]
@@ -450,12 +502,16 @@ mod tests {
         let (s2, c2) = pos.sin_cos();
         assert!((s1 - s2).abs() <= 1e-12 && (c1 - c2).abs() <= 1e-12);
 
-        // Point lerp endpoints, symmetry, and distance proportionality
+        // Point & Vector lerp endpoints, symmetry, and distance proportionality
         let p0 = point(tc.draw(coord(-1e3, 1e3)), tc.draw(coord(-1e3, 1e3)));
         let p1 = point(tc.draw(coord(-1e3, 1e3)), tc.draw(coord(-1e3, 1e3)));
         let t = tc.draw(coord(0.0, 1.0));
         assert_eq!(p0.lerp(p1, 0.0), p0);
         assert_eq!(p0.lerp(p1, 1.0), p1);
+        assert_eq!(
+            p0.to_vector().lerp(p1.to_vector(), t),
+            p0.lerp(p1, t).to_vector()
+        );
         let seg_len = (p1 - p0).length().max(1.0);
         let p_t = p0.lerp(p1, t);
         assert!((p_t - p1.lerp(p0, 1.0 - t)).length() <= 1e-11 * seg_len);

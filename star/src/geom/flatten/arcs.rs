@@ -5,7 +5,7 @@ use std::f64::consts::{PI, TAU};
 use smallvec::SmallVec;
 
 use crate::geom::{
-    CROSS_ROUNDOFF_EPSILON, EPS_POW_3_4, SAMPLE_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    CROSS_ROUNDOFF_EPSILON, EPS_POW_3_4, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{
         Arc, ArcFlags, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc,
         roots::{solve_quadratic, solve_quartic_on},
@@ -13,9 +13,6 @@ use crate::geom::{
     primitives::{Angle, Point, Vector, diff_of_products, vector},
     traits::ParamCurve,
 };
-
-/// Coordinate-quantization tolerance floor for `split_range` + `sample` (`10·ε`).
-const FLATTEN_COORD_ROUNDOFF: f64 = 2.0 * SAMPLE_ROUNDOFF_EPSILON;
 
 /// A single output primitive produced by [`FlattenWithArcs`].
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -97,7 +94,7 @@ impl SvgArc {
 
 /// Approximates a 2D curve by a continuous sequence of circular arcs and line segments
 /// whose Hausdorff distance from the true curve is at most the effective tolerance
-/// `max(tolerance, √ε · extent, 16ε · coord_scale)` (the IEEE-754 conditioning floor).
+/// `max(tolerance, √ε · extent, 8ε · coord_scale)` (the IEEE-754 conditioning floor).
 /// Non-positive or non-finite tolerances fall back to the direct chord/baseline.
 ///
 /// <https://en.wikipedia.org/wiki/Hausdorff_distance>
@@ -317,6 +314,147 @@ fn outside_in_flatten<C: ParamCurve>(
     acc.extend(right_segs.into_iter().rev());
 }
 
+/// Returns whether every point in `pts` lies within `limit` of finite segment `baseline`
+/// (overflow- and underflow-safe).
+fn points_within_baseline_limit(baseline: LineSegment, pts: &[Point], limit: f64) -> bool {
+    if limit.is_infinite() {
+        return true;
+    }
+    let limit_sq = limit * limit;
+    let use_sq = limit_sq > 0.0 && limit_sq.is_finite();
+    pts.iter().all(|&p| {
+        let delta = baseline.closest_point(p) - p;
+        if use_sq {
+            let d_sq = delta.square_length();
+            if d_sq.is_finite() {
+                return d_sq <= limit_sq;
+            }
+        }
+        delta.length() <= limit
+    })
+}
+
+/// Checks whether a degree-`(N - 1)` Bernstein polynomial stays within `[min_sq, max_sq]` on
+/// `[0, 1]`, tightening the convex-hull certificate via up to `depth` scalar de Casteljau
+/// halvings (`4^depth` tighter bounds with zero extra geometric splits).
+fn bernstein_in_range<const N: usize>(c: [f64; N], min_sq: f64, max_sq: f64, depth: u8) -> bool {
+    if c.into_iter().all(|bk| bk >= min_sq && bk <= max_sq) {
+        return true;
+    }
+    let Some(&first) = c.first() else {
+        return true;
+    };
+    let Some(&last) = c.last() else {
+        return true;
+    };
+    // Endpoint values are exact polynomial values: if either exceeds bounds, fail early.
+    if depth == 0 || first < min_sq || first > max_sq || last < min_sq || last > max_sq {
+        return false;
+    }
+    let mut work = c;
+    let mut left = [0.0; N];
+    let mut right = [0.0; N];
+    for level in 0..N {
+        if let (Some(&w0), Some(dst)) = (work.first(), left.get_mut(level)) {
+            *dst = w0;
+        }
+        let r_idx = N - 1 - level;
+        if let (Some(&wn), Some(dst)) = (work.get(r_idx), right.get_mut(r_idx)) {
+            *dst = wn;
+        }
+        for i in 0..r_idx {
+            if let (Some(&a), Some(&b)) = (work.get(i), work.get(i + 1))
+                && let Some(slot) = work.get_mut(i)
+            {
+                *slot = f64::midpoint(a, b);
+            }
+        }
+    }
+    bernstein_in_range(left, min_sq, max_sq, depth - 1)
+        && bernstein_in_range(right, min_sq, max_sq, depth - 1)
+}
+
+struct NormalizedCircularArc<const N: usize> {
+    q: [Vector; N],
+    min_sq: f64,
+    max_sq: f64,
+}
+
+/// Validates circular `svg_arc` (finite center, `|sweep| < π`, non-near-straight radius) and
+/// normalizes Bézier control points `pts` into unit-radius center-relative vectors, verifying
+/// every interior control point lies inside the arc's angular sector.
+fn normalize_bezier_to_circular_arc<const N: usize>(
+    pts: [Point; N],
+    svg_arc: &SvgArc,
+    tolerance: f64,
+) -> Option<NormalizedCircularArc<N>> {
+    let arc = svg_arc.to_arc();
+    let sweep = arc.sweep_angle.radians;
+    if !arc.center.x.is_finite() || !arc.center.y.is_finite() || sweep.abs() >= PI {
+        return None;
+    }
+    let r = arc.radii.x.abs();
+    // Reject near-straight arcs where `r * ε^(3/4)` exceeds `tolerance` (leaving `ε^(1/4)`
+    // headroom above `r² * ε` roundoff in `q·q`, so they split and emit as line segments instead).
+    if r == 0.0 || !r.is_finite() || r * EPS_POW_3_4 > tolerance {
+        return None;
+    }
+    // Normalize vectors by `r` so `q_i · q_j` and `q_0 × q_i` are O(1) and never overflow/underflow.
+    let inv_r = 1.0 / r;
+    let q = pts.map(|p| (p - arc.center) * inv_r);
+    if !q.iter().all(|v| v.x.is_finite() && v.y.is_finite()) {
+        return None;
+    }
+
+    let sign = if sweep >= 0.0 { 1.0 } else { -1.0 };
+    let q_first = *q.first()?;
+    let q_last = *q.last()?;
+    if let Some(interior) = q.get(1..N.saturating_sub(1))
+        && !interior
+            .iter()
+            .all(|&qi| sign * q_first.cross(qi) >= 0.0 && sign * qi.cross(q_last) >= 0.0)
+    {
+        return None;
+    }
+
+    let rel_tol = tolerance * inv_r;
+    let r_min = (1.0 - rel_tol).max(0.0);
+    let r_max = 1.0 + rel_tol;
+    Some(NormalizedCircularArc {
+        q,
+        min_sq: r_min * r_min,
+        max_sq: r_max * r_max,
+    })
+}
+
+/// Shared single-span line/circular-arc fitter for quadratic and cubic Bézier segments.
+fn try_fit_bezier<C: ParamCurve>(
+    curve: &C,
+    from: Point,
+    to: Point,
+    is_degenerate: bool,
+    is_linear: bool,
+    within_arc_tolerance: impl FnOnce(&SvgArc) -> bool,
+) -> FitResult {
+    if is_degenerate {
+        return FitResult::ZeroLength;
+    }
+    if is_linear {
+        return if to == from {
+            FitResult::ZeroLength
+        } else {
+            FitResult::Emit(ArcOrLineSegment::Line(LineSegment { from, to }))
+        };
+    }
+    if let Some(svg_arc) =
+        SvgArc::from_three_points(from, curve.sample(0.5), to).filter(within_arc_tolerance)
+    {
+        FitResult::Emit(ArcOrLineSegment::Arc(svg_arc))
+    } else {
+        FitResult::NeedsSplit
+    }
+}
+
 impl QuadraticBezierSegment {
     /// Returns whether this QBS lies within `tolerance` of its finite baseline.
     ///
@@ -324,74 +462,22 @@ impl QuadraticBezierSegment {
     /// baseline to `ctrl`, `dist(Q(t), baseline) <= 2t(1-t)·||ctrl - x|| <= 0.5·||ctrl - x||`
     /// (sharp at `t = 0.5`).
     fn approx_linear(&self, tolerance: f64) -> bool {
-        if !tolerance.is_finite() || tolerance <= 0.0 {
-            return false;
-        }
-        let baseline = self.baseline();
-        let limit = tolerance * 2.0;
-        if limit.is_infinite() {
-            return true;
-        }
-        let limit_sq = limit * limit;
-        let base_sq = baseline.square_length();
-        if !base_sq.is_finite() || !limit_sq.is_finite() {
-            let base_vec = baseline.to_vector();
-            let base_len = base_vec.length();
-            let dist = if base_len == 0.0 {
-                (self.ctrl - self.from).length()
-            } else {
-                let dir = base_vec / base_len;
-                let proj = (self.ctrl - self.from).dot(dir).clamp(0.0, base_len);
-                (self.from + dir * proj - self.ctrl).length()
-            };
-            return dist <= limit;
-        }
-        let dist_sq = if base_sq == 0.0 {
-            (self.ctrl - self.from).square_length()
-        } else {
-            (baseline.closest_point(self.ctrl) - self.ctrl).square_length()
-        };
-        dist_sq <= limit_sq
+        tolerance.is_finite()
+            && tolerance > 0.0
+            && points_within_baseline_limit(self.baseline(), &[self.ctrl], tolerance * 2.0)
     }
 
     /// Verifies that this QBS lies within `tolerance` of circular `svg_arc` using an exact
     /// degree-4 Bernstein radial certificate tightened by 2-level scalar de Casteljau halving.
     fn within_arc_tolerance(&self, svg_arc: &SvgArc, tolerance: f64) -> bool {
-        let arc = svg_arc.to_arc();
-        let sweep = arc.sweep_angle.radians;
-        if !arc.center.x.is_finite() || !arc.center.y.is_finite() || sweep.abs() >= PI {
+        let Some(NormalizedCircularArc {
+            q: [q0, q1, q2],
+            min_sq,
+            max_sq,
+        }) = normalize_bezier_to_circular_arc([self.from, self.ctrl, self.to], svg_arc, tolerance)
+        else {
             return false;
-        }
-
-        let r = arc.radii.x.abs();
-        if r == 0.0 || !r.is_finite() || r * EPS_POW_3_4 > tolerance {
-            return false;
-        }
-        let inv_r = 1.0 / r;
-        let q0 = (self.from - arc.center) * inv_r;
-        let q1 = (self.ctrl - arc.center) * inv_r;
-        let q2 = (self.to - arc.center) * inv_r;
-        if !q0.x.is_finite()
-            || !q0.y.is_finite()
-            || !q1.x.is_finite()
-            || !q1.y.is_finite()
-            || !q2.x.is_finite()
-            || !q2.y.is_finite()
-        {
-            return false;
-        }
-
-        let sign = if sweep >= 0.0 { 1.0 } else { -1.0 };
-        if sign * q0.cross(q1) < 0.0 || sign * q1.cross(q2) < 0.0 {
-            return false;
-        }
-
-        let rel_tol = tolerance * inv_r;
-        let r_min = (1.0 - rel_tol).max(0.0);
-        let r_max = 1.0 + rel_tol;
-        let min_sq = r_min * r_min;
-        let max_sq = r_max * r_max;
-
+        };
         let b = [
             q0.dot(q0),
             q0.dot(q1),
@@ -399,35 +485,7 @@ impl QuadraticBezierSegment {
             q1.dot(q2),
             q2.dot(q2),
         ];
-        fn bernstein4_in_range(c: [f64; 5], min_sq: f64, max_sq: f64, depth: u8) -> bool {
-            if c.into_iter().all(|bk| bk >= min_sq && bk <= max_sq) {
-                return true;
-            }
-            let [b0, b1, b2, b3, b4] = c;
-            if depth == 0 || b0 < min_sq || b0 > max_sq || b4 < min_sq || b4 > max_sq {
-                return false;
-            }
-            let m = f64::midpoint;
-            let c0 = m(b0, b1);
-            let c1 = m(b1, b2);
-            let c2 = m(b2, b3);
-            let c3 = m(b3, b4);
-
-            let d0 = m(c0, c1);
-            let d1 = m(c1, c2);
-            let d2 = m(c2, c3);
-
-            let e0 = m(d0, d1);
-            let e1 = m(d1, d2);
-
-            let mid = m(e0, e1);
-
-            let left = [b0, c0, d0, e0, mid];
-            let right = [mid, e1, d2, c3, b4];
-            bernstein4_in_range(left, min_sq, max_sq, depth - 1)
-                && bernstein4_in_range(right, min_sq, max_sq, depth - 1)
-        }
-        bernstein4_in_range(b, min_sq, max_sq, 2)
+        bernstein_in_range(b, min_sq, max_sq, 2)
     }
 
     fn is_degenerate(&self) -> bool {
@@ -435,23 +493,14 @@ impl QuadraticBezierSegment {
     }
 
     fn try_fit(&self, tolerance: f64) -> FitResult {
-        if self.is_degenerate() {
-            return FitResult::ZeroLength;
-        }
-        if self.approx_linear(tolerance) {
-            return if self.to == self.from {
-                FitResult::ZeroLength
-            } else {
-                FitResult::Emit(ArcOrLineSegment::Line(self.baseline()))
-            };
-        }
-        if let Some(svg_arc) = SvgArc::from_three_points(self.from, self.sample(0.5), self.to)
-            .filter(|svg_arc| self.within_arc_tolerance(svg_arc, tolerance))
-        {
-            FitResult::Emit(ArcOrLineSegment::Arc(svg_arc))
-        } else {
-            FitResult::NeedsSplit
-        }
+        try_fit_bezier(
+            self,
+            self.from,
+            self.to,
+            self.is_degenerate(),
+            self.approx_linear(tolerance),
+            |svg_arc| self.within_arc_tolerance(svg_arc, tolerance),
+        )
     }
 }
 
@@ -490,7 +539,7 @@ impl FlattenWithArcs for QuadraticBezierSegment {
         }
         let tolerance = tolerance
             .max(SQRT_EPSILON * extent)
-            .max(FLATTEN_COORD_ROUNDOFF * coord_scale);
+            .max(PAIR_ROUNDOFF_EPSILON * coord_scale);
         outside_in_flatten(self, tolerance, Self::try_fit, acc);
     }
 }
@@ -498,121 +547,35 @@ impl FlattenWithArcs for QuadraticBezierSegment {
 impl CubicBezierSegment {
     /// Returns whether this CBS lies within `tolerance` of its baseline.
     pub(super) fn approx_linear(&self, tolerance: f64) -> bool {
-        // Some helpful math:
-        //
-        // Take each point in the Bezier's equation and find the closest point to it
-        // on the baseline:
-        //
-        // from --> from (0)
-        // ctrl1 --> x (d1)
-        // ctrl2 --> y (d2)
-        // to --> to (0)
-        //
-        // Can construct a parameterized equation using these points:
-        // f(t) = w1*to + w2*x + w3*y + w4*from
-        // where the weights are the same as those in the Bezier sample function B(t):
-        // w1 = (1-t)^3, w2 = 3(1-t)^2t, w3 = 3(1-t)t^2, w4 = t^3
-        //
-        // To calculate dist(B(t), baseline) we use f(t):
-        // ||B(t) - f(t)|| = ||w1 (from - from) + w2(ctrl1 - x) + w3(ctrl2 - y) + w4(to - to)||
-        //                 = ||w2(ctrl1 - x) + w3(ctrl2 - y)||
-        //
-        // Set an upper bound on the error by inequality:
-        // ||w2(ctrl1 - x) + w3(ctrl2 - y)|| <= ||w2(ctrl1 - x)|| + ||w3(ctrl2 - y)||
-        //                                   <= w2 ||ctrl1 - x|| + w3 ||ctrl2 - y||
-        //
-        // A more conservative upper bound allows us to factor:
-        //                                   <= (w2 + w3) * max(||ctrl1 - x||, ||ctrl2 - y||)
-        // Substituting, we get:
-        // w2 + w3 = 3(1-t)^2 * t + 3(1-t)t^2 = 3t(1-t)((1 - t) + t) = 3t(1 - t)
-        //
-        // The maximum value of 3t(1 - t) with t in [0, 1] is 0.75 at t = 0.5.
-        // So we arrive at the conservative upper bound:
-        // dist(B(t), baseline) <= 0.75 * max(||ctrl1 - x||, ||ctrl2 - y||)
-        // which is satisfied whenever both ||ctrl1 - x|| <= (4/3)*tol and ||ctrl2 - y|| <= (4/3)*tol.
-        if !tolerance.is_finite() || tolerance <= 0.0 {
-            return false;
-        }
-        let baseline = self.baseline();
-        let limit = tolerance * (4.0 / 3.0);
-        if limit.is_infinite() {
-            // `tolerance > 0.75 * f64::MAX`: any finite CBS is within tolerance of its baseline.
-            return true;
-        }
-        let limit_sq = limit * limit;
-        let base_sq = baseline.square_length();
-        if !base_sq.is_finite() || !limit_sq.is_finite() {
-            // Overflow-free projection onto the baseline via unit direction and `hypot`.
-            let base_vec = baseline.to_vector();
-            let base_len = base_vec.length();
-            let dist = |p: Point| {
-                if base_len == 0.0 {
-                    (p - self.from).length()
-                } else {
-                    let dir = base_vec / base_len;
-                    let proj = (p - self.from).dot(dir).clamp(0.0, base_len);
-                    (self.from + dir * proj - p).length()
-                }
-            };
-            return dist(self.ctrl1) <= limit && dist(self.ctrl2) <= limit;
-        }
-
-        let dist_sq = |p: Point| {
-            if base_sq == 0.0 {
-                // Chord is actually a single point
-                (p - self.from).square_length()
-            } else {
-                (baseline.closest_point(p) - p).square_length()
-            }
-        };
-
-        dist_sq(self.ctrl1) <= limit_sq && dist_sq(self.ctrl2) <= limit_sq
+        // For `B(t) = (1-t)³·from + 3(1-t)²t·ctrl1 + 3(1-t)t²·ctrl2 + t³·to`, letting `x, y` be
+        // the closest points on the baseline to `ctrl1, ctrl2`:
+        //   dist(B(t), baseline) <= 3t(1-t)·max(||ctrl1 - x||, ||ctrl2 - y||)
+        //                        <= 0.75·max(||ctrl1 - x||, ||ctrl2 - y||)
+        // (attaining 0.75 at t = 0.5), so both distances <= (4/3)·tolerance is sufficient.
+        tolerance.is_finite()
+            && tolerance > 0.0
+            && points_within_baseline_limit(
+                self.baseline(),
+                &[self.ctrl1, self.ctrl2],
+                tolerance * (4.0 / 3.0),
+            )
     }
 
-    /// Verifies that this CBS lies within `tolerance` of `svg_arc`.
+    /// Verifies that this CBS lies within `tolerance` of `svg_arc` using an exact degree-6
+    /// Bernstein radial certificate tightened by 2-level scalar de Casteljau halving.
     fn within_arc_tolerance(&self, svg_arc: &SvgArc, tolerance: f64) -> bool {
-        let arc = svg_arc.to_arc();
-        let sweep = arc.sweep_angle.radians;
-        if !arc.center.x.is_finite() || !arc.center.y.is_finite() || sweep.abs() >= PI {
+        let Some(NormalizedCircularArc {
+            q: [q0, q1, q2, q3],
+            min_sq,
+            max_sq,
+        }) = normalize_bezier_to_circular_arc(
+            [self.from, self.ctrl1, self.ctrl2, self.to],
+            svg_arc,
+            tolerance,
+        )
+        else {
             return false;
-        }
-
-        let r = arc.radii.x.abs();
-        // Reject near-straight arcs where `r * ε^(3/4)` exceeds `tolerance` (leaving `ε^(1/4)`
-        // headroom above `r² * ε` roundoff in `q·q`, so they split and emit as line segments instead).
-        if r == 0.0 || !r.is_finite() || r * EPS_POW_3_4 > tolerance {
-            return false;
-        }
-        // Normalize vectors by `r` so `q_i · q_j` and `q_0 × q_i` are O(1) and never overflow/underflow.
-        let inv_r = 1.0 / r;
-        let q0 = (self.from - arc.center) * inv_r;
-        let q1 = (self.ctrl1 - arc.center) * inv_r;
-        let q2 = (self.ctrl2 - arc.center) * inv_r;
-        let q3 = (self.to - arc.center) * inv_r;
-        if !q0.x.is_finite()
-            || !q0.y.is_finite()
-            || !q1.x.is_finite()
-            || !q1.y.is_finite()
-            || !q2.x.is_finite()
-            || !q2.y.is_finite()
-            || !q3.x.is_finite()
-            || !q3.y.is_finite()
-        {
-            return false;
-        }
-
-        let sign = if sweep >= 0.0 { 1.0 } else { -1.0 };
-        let in_sector = |q: Vector| sign * q0.cross(q) >= 0.0 && sign * q.cross(q3) >= 0.0;
-        if !in_sector(q1) || !in_sector(q2) {
-            return false;
-        }
-
-        let rel_tol = tolerance * inv_r;
-        let r_min = (1.0 - rel_tol).max(0.0);
-        let r_max = 1.0 + rel_tol;
-        let min_sq = r_min * r_min;
-        let max_sq = r_max * r_max;
-
+        };
         let b = [
             q0.dot(q0),
             q0.dot(q1),
@@ -622,51 +585,7 @@ impl CubicBezierSegment {
             q2.dot(q3),
             q3.dot(q3),
         ];
-        // Tighten the degree-6 Bernstein convex-hull certificate via up to 2 scalar de Casteljau
-        // halvings (4×–16× tighter bounds with zero extra geometric splits).
-        fn bernstein6_in_range(c: [f64; 7], min_sq: f64, max_sq: f64, depth: u8) -> bool {
-            if c.into_iter().all(|bk| bk >= min_sq && bk <= max_sq) {
-                return true;
-            }
-            let [b0, b1, b2, b3, b4, b5, b6] = c;
-            // Endpoint values are exact polynomial values: if either exceeds bounds, fail early.
-            if depth == 0 || b0 < min_sq || b0 > max_sq || b6 < min_sq || b6 > max_sq {
-                return false;
-            }
-            let m = f64::midpoint;
-            let c0 = m(b0, b1);
-            let c1 = m(b1, b2);
-            let c2 = m(b2, b3);
-            let c3 = m(b3, b4);
-            let c4 = m(b4, b5);
-            let c5 = m(b5, b6);
-
-            let d0 = m(c0, c1);
-            let d1 = m(c1, c2);
-            let d2 = m(c2, c3);
-            let d3 = m(c3, c4);
-            let d4 = m(c4, c5);
-
-            let e0 = m(d0, d1);
-            let e1 = m(d1, d2);
-            let e2 = m(d2, d3);
-            let e3 = m(d3, d4);
-
-            let f0 = m(e0, e1);
-            let f1 = m(e1, e2);
-            let f2 = m(e2, e3);
-
-            let g0 = m(f0, f1);
-            let g1 = m(f1, f2);
-
-            let mid = m(g0, g1);
-
-            let left = [b0, c0, d0, e0, f0, g0, mid];
-            let right = [mid, g1, f2, e3, d4, c5, b6];
-            bernstein6_in_range(left, min_sq, max_sq, depth - 1)
-                && bernstein6_in_range(right, min_sq, max_sq, depth - 1)
-        }
-        bernstein6_in_range(b, min_sq, max_sq, 2)
+        bernstein_in_range(b, min_sq, max_sq, 2)
     }
 
     /// Checks if all control points of this CBS are equal.
@@ -675,23 +594,14 @@ impl CubicBezierSegment {
     }
 
     fn try_fit(&self, tolerance: f64) -> FitResult {
-        if self.is_degenerate() {
-            return FitResult::ZeroLength;
-        }
-        if self.approx_linear(tolerance) {
-            return if self.to == self.from {
-                FitResult::ZeroLength
-            } else {
-                FitResult::Emit(ArcOrLineSegment::Line(self.baseline()))
-            };
-        }
-        if let Some(svg_arc) = SvgArc::from_three_points(self.from, self.sample(0.5), self.to)
-            .filter(|svg_arc| self.within_arc_tolerance(svg_arc, tolerance))
-        {
-            FitResult::Emit(ArcOrLineSegment::Arc(svg_arc))
-        } else {
-            FitResult::NeedsSplit
-        }
+        try_fit_bezier(
+            self,
+            self.from,
+            self.to,
+            self.is_degenerate(),
+            self.approx_linear(tolerance),
+            |svg_arc| self.within_arc_tolerance(svg_arc, tolerance),
+        )
     }
 }
 
@@ -734,10 +644,10 @@ impl FlattenWithArcs for CubicBezierSegment {
             return;
         }
         // Floor tolerance at `√ε * extent` (caps subdivision at O(ε^-1/4)) and at
-        // `16ε * coord_scale` (absorbs coordinate ULP quantization noise in `split_range()`).
+        // `8ε * coord_scale` (absorbs coordinate ULP quantization noise in `split_range()`).
         let tolerance = tolerance
             .max(SQRT_EPSILON * extent)
-            .max(FLATTEN_COORD_ROUNDOFF * coord_scale);
+            .max(PAIR_ROUNDOFF_EPSILON * coord_scale);
         if self.approx_linear(tolerance) {
             if self.to != self.from {
                 acc.push(ArcOrLineSegment::Line(self.baseline()));
@@ -1013,7 +923,7 @@ impl FlattenWithArcs for Arc {
         let coord_scale = arc.center.x.abs().max(arc.center.y.abs()).max(max_radius);
         let tolerance = tolerance
             .max(SQRT_EPSILON * max_radius)
-            .max(FLATTEN_COORD_ROUNDOFF * coord_scale);
+            .max(PAIR_ROUNDOFF_EPSILON * coord_scale);
         outside_in_flatten(arc, tolerance, Self::try_fit, acc);
     }
 }
@@ -1263,7 +1173,7 @@ mod tests {
             .max(1.0);
         let dist = approx_max_deviation_with_ts(&cbs, &segments, &cbs_critical_ts(&cbs));
         assert!(
-            dist <= tolerance + super::FLATTEN_COORD_ROUNDOFF * coord_scale,
+            dist <= tolerance + crate::geom::PAIR_ROUNDOFF_EPSILON * coord_scale,
             "Hausdorff distance {dist} exceeds tolerance {tolerance} for {cbs:?}"
         );
 
@@ -1288,9 +1198,9 @@ mod tests {
             let q_extent = (qbs.ctrl - qbs.from).length();
             let eff_tol = tolerance
                 .max(crate::geom::SQRT_EPSILON * q_extent)
-                .max(super::FLATTEN_COORD_ROUNDOFF * q_scale);
+                .max(crate::geom::PAIR_ROUNDOFF_EPSILON * q_scale);
             assert!(
-                0.5 * q_extent <= eff_tol + super::FLATTEN_COORD_ROUNDOFF * q_scale,
+                0.5 * q_extent <= eff_tol + crate::geom::PAIR_ROUNDOFF_EPSILON * q_scale,
                 "empty QBS arc flattening exceeded tolerance: qbs={qbs:?}, tol={tolerance}"
             );
         } else {
@@ -1301,7 +1211,7 @@ mod tests {
             }
             let q_dist = approx_max_deviation_with_ts(&qbs, &q_segments, &qbs_apex_ts(&qbs));
             assert!(
-                q_dist <= tolerance + super::FLATTEN_COORD_ROUNDOFF * q_scale,
+                q_dist <= tolerance + crate::geom::PAIR_ROUNDOFF_EPSILON * q_scale,
                 "QBS Hausdorff distance {q_dist} exceeds tolerance {tolerance} for {qbs:?}"
             );
         }
@@ -1382,7 +1292,7 @@ mod tests {
 
         let dist = approx_max_deviation_with_ts(&raw_arc, &segments, &arc_axis_ts(&raw_arc));
         assert!(
-            dist <= tolerance + super::FLATTEN_COORD_ROUNDOFF * coord_scale,
+            dist <= tolerance + crate::geom::PAIR_ROUNDOFF_EPSILON * coord_scale,
             "Hausdorff distance {dist} exceeds tolerance {tolerance}; raw_arc={raw_arc:?}, segments={segments:?}"
         );
     }
@@ -1448,13 +1358,13 @@ mod tests {
                 let scale = center.x.abs().max(center.y.abs()).max(rx_mag).max(1.0);
                 let eff_tol = tolerance
                     .max(crate::geom::SQRT_EPSILON * rx_mag)
-                    .max(super::FLATTEN_COORD_ROUNDOFF * scale);
+                    .max(crate::geom::PAIR_ROUNDOFF_EPSILON * scale);
                 for [a, b] in segs.array_windows::<2>() {
                     assert_eq!(a.to(), b.from(), "high-eccentricity join discontinuity");
                 }
                 let err = approx_max_deviation_with_ts(&arc, &segs, &arc_axis_ts(&arc));
                 assert!(
-                    err <= eff_tol + super::FLATTEN_COORD_ROUNDOFF * scale,
+                    err <= eff_tol + crate::geom::PAIR_ROUNDOFF_EPSILON * scale,
                     "high-eccentricity ellipse err={err} > eff_tol={eff_tol} for {arc:?}"
                 );
             }
@@ -1493,7 +1403,7 @@ mod tests {
                     .max((cbs.to - cbs.ctrl2).length());
                 let eff_tol = tolerance
                     .max(crate::geom::SQRT_EPSILON * ext)
-                    .max(super::FLATTEN_COORD_ROUNDOFF * scale);
+                    .max(crate::geom::PAIR_ROUNDOFF_EPSILON * scale);
                 if segs.is_empty() {
                     assert_eq!(cbs.from, cbs.to);
                     assert!(cbs.approx_linear(eff_tol));
@@ -1505,7 +1415,7 @@ mod tests {
                     }
                     let err = approx_max_deviation_with_ts(&cbs, &segs, &cbs_critical_ts(&cbs));
                     assert!(
-                        err <= eff_tol + super::FLATTEN_COORD_ROUNDOFF * scale,
+                        err <= eff_tol + crate::geom::PAIR_ROUNDOFF_EPSILON * scale,
                         "edge cubic err={err} > eff_tol={eff_tol} for {cbs:?}"
                     );
                 }
@@ -1540,7 +1450,7 @@ mod tests {
                     .max((qbs.to - qbs.ctrl).length());
                 let eff_tol = tolerance
                     .max(crate::geom::SQRT_EPSILON * ext)
-                    .max(super::FLATTEN_COORD_ROUNDOFF * scale);
+                    .max(crate::geom::PAIR_ROUNDOFF_EPSILON * scale);
                 if segs.is_empty() {
                     assert_eq!(qbs.from, qbs.to);
                     assert!(qbs.approx_linear(eff_tol));
@@ -1552,7 +1462,7 @@ mod tests {
                     }
                     let err = approx_max_deviation_with_ts(&qbs, &segs, &qbs_apex_ts(&qbs));
                     assert!(
-                        err <= eff_tol + super::FLATTEN_COORD_ROUNDOFF * scale,
+                        err <= eff_tol + crate::geom::PAIR_ROUNDOFF_EPSILON * scale,
                         "far qbs err={err} > eff_tol={eff_tol} for {qbs:?}"
                     );
                 }

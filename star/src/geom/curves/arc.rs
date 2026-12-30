@@ -68,10 +68,11 @@ impl Arc {
         let (sin_phi, cos_phi) = self.x_rotation.sin_cos();
         let rx_cos = self.radii.x * cos_a;
         let ry_sin = self.radii.y * sin_a;
-        point(
-            self.center.x + cos_phi * rx_cos - sin_phi * ry_sin,
-            self.center.y + sin_phi * rx_cos + cos_phi * ry_sin,
-        )
+        self.center
+            + vector(
+                diff_of_products(cos_phi, rx_cos, sin_phi, ry_sin),
+                sum_of_products(sin_phi, rx_cos, cos_phi, ry_sin),
+            )
     }
 
     /// Evaluates the tangent vector `dP/dθ` (along increasing angle) at parameter `t` in `[0, 1]`.
@@ -81,7 +82,10 @@ impl Arc {
         let (sin_phi, cos_phi) = self.x_rotation.sin_cos();
         let dx = -self.radii.x * sin_a;
         let dy = self.radii.y * cos_a;
-        vector(cos_phi * dx - sin_phi * dy, sin_phi * dx + cos_phi * dy)
+        vector(
+            diff_of_products(cos_phi, dx, sin_phi, dy),
+            sum_of_products(sin_phi, dx, cos_phi, dy),
+        )
     }
 
     /// Converts this center-parameterized arc back to SVG endpoint parameterization.
@@ -246,10 +250,10 @@ impl SvgArc {
 
         let (sin_phi, cos_phi) = self.x_rotation.sin_cos();
 
-        // Step 1: Compute (x1', y1')
+        // Step 1: Compute (x1', y1') via Kahan 2-FMA rotation to avoid axis-aligned cancellation.
         let half_diff = (self.from - self.to) * 0.5;
-        let x1p = cos_phi * half_diff.x + sin_phi * half_diff.y;
-        let y1p = -sin_phi * half_diff.x + cos_phi * half_diff.y;
+        let x1p = sum_of_products(cos_phi, half_diff.x, sin_phi, half_diff.y);
+        let y1p = diff_of_products(cos_phi, half_diff.y, sin_phi, half_diff.x);
 
         if rx == 0.0 || ry == 0.0 {
             return Arc {
@@ -304,12 +308,16 @@ impl SvgArc {
             (factor * rx * uy, -factor * ry * ux)
         };
 
-        // Step 3: Compute (cx, cy) from (cx', cy')
-        let mid = self.from.lerp(self.to, 0.5);
-        let center = point(
-            cos_phi * cxp - sin_phi * cyp + mid.x,
-            sin_phi * cxp + cos_phi * cyp + mid.y,
+        // Step 3: Compute (cx, cy) from (cx', cy') via 2-FMA rotation before adding `mid`.
+        let mid = point(
+            f64::midpoint(self.from.x, self.to.x),
+            f64::midpoint(self.from.y, self.to.y),
         );
+        let center = mid
+            + vector(
+                diff_of_products(cos_phi, cxp, sin_phi, cyp),
+                sum_of_products(sin_phi, cxp, cos_phi, cyp),
+            );
 
         // Step 4: Compute start_angle and sweep_angle
         let start_vec = vector((x1p - cxp) / rx, (y1p - cyp) / ry);
@@ -403,9 +411,9 @@ impl Transformable for SvgArc {
             // giving `σ1 = rot_norm + refl_norm` and `σ2 = |det(M)| / σ1` (scaled by `1/σ1`
             // before multiplying so it never overflows).
             let sym_diag = f64::midpoint(m00, m11);
-            let anti_diag = 0.5 * (m00 - m11);
+            let anti_diag = f64::midpoint(m00, -m11);
             let sym_off = f64::midpoint(m10, m01);
-            let anti_off = 0.5 * (m10 - m01);
+            let anti_off = f64::midpoint(m10, -m01);
 
             let rot_norm = sym_diag.hypot(anti_off);
             let refl_norm = anti_diag.hypot(sym_off);

@@ -13,37 +13,29 @@ use smallvec::{SmallVec, smallvec};
 use super::{
     Intersections,
     bezier::{BezierCurve, enforce_bezout_bound},
+    clean_intersections, clean_intersections_with_tol,
 };
 use crate::geom::{
-    EPS_POW_1_4, EPS_POW_2_3, EPS_POW_3_4, SAMPLE_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    EPS_POW_1_4, EPS_POW_2_3, EPS_POW_3_4, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{
-        Arc, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc,
+        Arc, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc, polish_curve_pair,
         roots::{
             DEGENERATE_COEFF_TOL, bernstein_mul, solve_bernstein_on_unit_interval, solve_quartic,
             solve_quartic_on,
         },
     },
-    primitives::{Angle, Box2D, Point, Transform, Vector, vector},
+    primitives::{Angle, Box2D, Point, Transform, Vector, unit_circle_residual, vector},
     traits::{BoundingBox, ParamCurve},
 };
 
-/// Maximum number of iterations for Newton's method solvers.
-const NEWTON_MAX_ITERATIONS: usize = 16;
+/// Composed canonical-space position roundoff (`15·ε`) for mapping a sampled curve point into
+/// `UnitCircleFrame` (curve sampling + 2-FMA arc-center reconstruction + center subtraction +
+/// 2-FMA rotation/scaling).
+const UNIT_FRAME_ROUNDOFF: f64 = 15.0 * f64::EPSILON;
 
-/// Convergence tolerance for Newton's method solvers (`ε^(3/4) ≈ 1.8e-12`).
-const NEWTON_EPSILON: f64 = EPS_POW_3_4;
-
-/// Composed canonical-space position roundoff (`19·ε`) for mapping a sampled curve point into
-/// `UnitCircleFrame` (curve sampling + arc-center reconstruction + center subtraction + 2-FMA
-/// rotation/scaling).
-const UNIT_FRAME_ROUNDOFF: f64 = 19.0 * f64::EPSILON;
-
-/// Radial polynomial roundoff (`40·ε`) for `|Q(t)|² - 1` built from `UnitCircleFrame`-mapped
-/// Bézier control points (`2 × UNIT_FRAME_ROUNDOFF` plus polynomial assembly).
-const ARC_BEZIER_POLY_ROUNDOFF: f64 = 40.0 * f64::EPSILON;
-
-/// Pairwise curve-evaluation residual tolerance (`10·ε`).
-const PAIR_EVAL_ROUNDOFF: f64 = 2.0 * SAMPLE_ROUNDOFF_EPSILON;
+/// Radial tolerance floor (`33·ε`) for `|Q(t)| - 1` on `UnitCircleFrame`-mapped Bézier control
+/// points assembled into `|Q(t)|² - 1` via FMA `bernstein_mul` (`|Δ(r²)| / 2 <= 32·ε`).
+const ARC_BEZIER_POLY_ROUNDOFF: f64 = 33.0 * f64::EPSILON;
 
 /// Coordinate transformation mapping world space into the canonical unit-circle space
 /// of an ellipse, coupled with the angular bounds and analytical roundoff of the arc.
@@ -166,6 +158,43 @@ impl UnitCircleFrame {
         self.world_point_to_param_with_snap(pt, self.angle_snap_radians())
     }
 
+    /// Verifies that canonical-space point `canon_pt` (with curve tangent `deriv`) lies on this
+    /// unit-circle arc within radial tolerance `radial_tol` and crossing-angle-scaled angular snap
+    /// `<= snap_tol`, returning the arc parameter `t ∈ [0, 1]` on success.
+    fn verify_unit_contact(
+        &self,
+        canon_pt: Point,
+        deriv: Vector,
+        radial_tol: f64,
+        snap_tol: f64,
+    ) -> Option<f64> {
+        let deriv_len = deriv.length();
+        // Crossing angle `sin(θ)` between the curve tangent and the unit-circle tangent equals
+        // `|unit_deriv · radial_normal|`; angular uncertainty is linear (`4·δ / sin θ`) for
+        // transverse crossings and `√(2δ)` only at tangency (`sin θ -> 0`).
+        let sin_theta = if deriv_len > 0.0 {
+            (deriv.dot(canon_pt.to_vector()) / deriv_len).abs().min(1.0)
+        } else {
+            0.0
+        };
+        let angle_snap = if sin_theta > SQRT_EPSILON {
+            (4.0 * radial_tol / sin_theta).min(snap_tol)
+        } else {
+            snap_tol
+        };
+        let t = self.unit_point_to_param_with_snap(canon_pt, angle_snap)?;
+        let (sin_a, cos_a) = (self.start_angle.radians + t * self.sweep_angle.radians).sin_cos();
+        let canon_arc_pt = Point::new(cos_a, sin_a);
+        let radial_err = (canon_pt.to_vector().length() - 1.0).abs();
+        if radial_err <= radial_tol
+            && (canon_pt - canon_arc_pt).square_length() <= angle_snap * angle_snap
+        {
+            Some(t)
+        } else {
+            None
+        }
+    }
+
     /// Finds the t-parameterized intersections of the given world-space line segment
     /// with the arc if any, returning pairs `(t_arc, u_segment)`.
     fn intersect_world_line(&self, segment: &LineSegment) -> SmallVec<[(f64, f64); 2]> {
@@ -185,43 +214,17 @@ impl UnitCircleFrame {
             .max(1.0);
         let radial_tol = self
             .unit_roundoff
-            .max(PAIR_EVAL_ROUNDOFF * seg_scale)
+            .max(PAIR_ROUNDOFF_EPSILON * seg_scale)
             .min(EPS_POW_1_4);
         let snap_tol = (2.0 * radial_tol).sqrt();
         let line_dir = canonical_segment.to_vector();
-        let seg_len = line_dir.length();
         Self::intersect_unit_circle_line(&canonical_segment, radial_tol, snap_tol)
             .into_iter()
             .filter_map(|u| {
                 let canonical_point = canonical_segment.sample(u);
-                // Crossing angle `sin(θ)` between the line and the unit-circle tangent equals
-                // `|unit_dir · radial_normal|`; angular uncertainty is linear (`4·δ / sin θ`)
-                // for transverse crossings and `√(2δ)` only at tangency (`sin θ -> 0`).
-                let sin_theta = if seg_len > 0.0 {
-                    (line_dir.dot(canonical_point.to_vector()) / seg_len)
-                        .abs()
-                        .min(1.0)
-                } else {
-                    0.0
-                };
-                let angle_snap = if sin_theta > SQRT_EPSILON {
-                    (4.0 * radial_tol / sin_theta).min(snap_tol)
-                } else {
-                    snap_tol
-                };
-                let t = self.unit_point_to_param_with_snap(canonical_point, angle_snap)?;
-                let (sin_a, cos_a) =
-                    (self.start_angle.radians + t * self.sweep_angle.radians).sin_cos();
-                let canonical_arc_pt = Point::new(cos_a, sin_a);
-                let radial_err = (canonical_point.to_vector().length() - 1.0).abs();
-                if radial_err <= radial_tol
-                    && (canonical_point - canonical_arc_pt).square_length()
-                        <= angle_snap * angle_snap
-                {
-                    Some((t, u))
-                } else {
-                    None
-                }
+                let t =
+                    self.verify_unit_contact(canonical_point, line_dir, radial_tol, snap_tol)?;
+                Some((t, u))
             })
             .collect()
     }
@@ -260,9 +263,9 @@ impl UnitCircleFrame {
         };
         let closest_pt = canonical_seg.sample(u_closest);
 
-        let closest_point_dist_sq = (closest_pt - Point::zero()).square_length();
+        let closest_res = unit_circle_residual(closest_pt.to_vector());
         // Unit circle is x^2 + y^2 = 1; `(1 + δ)^2 - 1 ≈ 2δ` for radial roundoff `δ`.
-        if closest_point_dist_sq > 1.0 + 2.0 * radial_tol {
+        if closest_res > 2.0 * radial_tol {
             return smallvec![];
         }
 
@@ -278,7 +281,7 @@ impl UnitCircleFrame {
         // Now we know the u-parameterized distance from M to the chord points, which become:
         // u +/- delta_u_chord
         let seg_len = seg_len_sq.sqrt();
-        let half_chord_len = (1.0 - closest_point_dist_sq).max(0.0).sqrt();
+        let half_chord_len = (-closest_res).max(0.0).sqrt();
         let half_chord_delta_u = half_chord_len / seg_len;
 
         let u_line_intersections: SmallVec<[f64; 2]> = if half_chord_len <= radial_tol {
@@ -293,7 +296,7 @@ impl UnitCircleFrame {
             } else {
                 u_closest - half_chord_delta_u
             };
-            let c = line_start.to_vector().square_length() - 1.0;
+            let c = unit_circle_residual(line_start.to_vector());
             let u_small = c / (seg_len_sq * u_big);
             if u_small <= u_big {
                 smallvec![u_small, u_big]
@@ -314,30 +317,60 @@ impl UnitCircleFrame {
             .collect()
     }
 
-    /// Given a good initial approximation `u` of a canonical-space Bézier's intersection with the
-    /// unit circle, refines the approximation to an actual intersection.
+    /// Polishes a candidate intersection parameter `u` of a canonical-space Bézier with the unit
+    /// circle `f(u) = |b(u)|² - 1 = 0` via strictly monotone damped 1D Newton / Gauss–Newton.
     fn refine_unit_bezier_intersection<C: ParamCurve>(
         &self,
         canonical_curve: &C,
-        mut u: f64,
+        u_init: f64,
     ) -> f64 {
-        // In canonical space, the arc is the unit circle |b(u)|^2 - 1 = 0,
-        // with derivative 2 * (b(u) . b'(u)).
+        const MAX_ITERS: usize = 16;
+        // In canonical space, the arc is the unit circle f(u) = |b(u)|² - 1 = 0,
+        // with derivative f'(u) = 2 * (b(u) · b'(u)).
         let f_tol = 2.0 * self.unit_roundoff;
-        for _ in 0..NEWTON_MAX_ITERATIONS {
-            let point = canonical_curve.sample(u).to_vector();
+        let mut u = u_init.clamp(0.0, 1.0);
+        let mut pt = canonical_curve.sample(u).to_vector();
+        let mut f_u = unit_circle_residual(pt);
+
+        for _ in 0..MAX_ITERS {
+            if f_u.abs() <= f_tol {
+                break;
+            }
             let derivative = canonical_curve.derivative(u);
-
-            let f_u = point.square_length() - 1.0;
-            let f_u_deriv = 2.0 * point.dot(derivative);
-
-            if f_u.abs() <= f_tol || f_u_deriv.abs() < NEWTON_EPSILON {
+            let f_u_deriv = 2.0 * pt.dot(derivative);
+            let deriv_scale = pt.length() * derivative.length();
+            if !f_u_deriv.is_finite() || f_u_deriv.abs() <= EPS_POW_3_4 * deriv_scale.max(1.0) {
                 break;
             }
 
-            let step = f_u / f_u_deriv;
-            u = (u - step).clamp(0.0, 1.0);
-            if step.abs() < NEWTON_EPSILON {
+            let raw_step = f_u / f_u_deriv;
+            if !raw_step.is_finite() {
+                break;
+            }
+
+            // Backtracking line search: cap initial step to the `[0, 1]` domain width and accept
+            // the first damped step that strictly reduces `|f(u)|` (so near-tangencies and cusps
+            // can never move away from the unit circle).
+            let mut step = raw_step.clamp(-1.0, 1.0);
+            let mut accepted = false;
+            for _ in 0..8 {
+                let u_try = (u - step).clamp(0.0, 1.0);
+                let pt_try = canonical_curve.sample(u_try).to_vector();
+                let f_try = unit_circle_residual(pt_try);
+                if f_try.abs() < f_u.abs() {
+                    let moved = (u_try - u).abs();
+                    u = u_try;
+                    pt = pt_try;
+                    f_u = f_try;
+                    accepted = true;
+                    if moved < EPS_POW_3_4 {
+                        return u;
+                    }
+                    break;
+                }
+                step *= 0.5;
+            }
+            if !accepted {
                 break;
             }
         }
@@ -348,7 +381,6 @@ impl UnitCircleFrame {
 /// Recursive unit-circle Bézier solver: zooms into `[-1, 1]²` via de Casteljau halving when
 /// `bezier_scale > 16` so `bx² + by² - 1.0` never suffers O(B²) catastrophic cancellation.
 fn intersect_unit_circle_bezier<C: BezierCurve>(
-    arc: &Arc,
     to_unit: &UnitCircleFrame,
     b: &C,
     depth: u8,
@@ -376,12 +408,12 @@ fn intersect_unit_circle_bezier<C: BezierCurve>(
         let (left, right) = b.split(0.5);
         let mut out = SmallVec::<[(f64, f64); 3]>::new();
         out.extend(
-            intersect_unit_circle_bezier(arc, to_unit, &left, depth + 1)
+            intersect_unit_circle_bezier(to_unit, &left, depth + 1)
                 .into_iter()
                 .map(|(t, u)| (t, 0.5 * u)),
         );
         out.extend(
-            intersect_unit_circle_bezier(arc, to_unit, &right, depth + 1)
+            intersect_unit_circle_bezier(to_unit, &right, depth + 1)
                 .into_iter()
                 .map(|(t, u)| (t, 0.5 + 0.5 * u)),
         );
@@ -410,36 +442,13 @@ fn intersect_unit_circle_bezier<C: BezierCurve>(
         }
     }
 
-    let dedup_tol = 4.0 * SQRT_EPSILON;
     let mut results: SmallVec<[(f64, f64); 3]> = SmallVec::new();
     for u_seed in seeds {
         let u = to_unit.refine_unit_bezier_intersection(b, u_seed);
         let canon_pt = b.sample(u);
         let deriv = b.derivative(u);
-        let deriv_len = deriv.length();
-        let sin_theta = if deriv_len > 0.0 {
-            (deriv.dot(canon_pt.to_vector()) / deriv_len).abs().min(1.0)
-        } else {
-            0.0
-        };
-        let angle_snap = if sin_theta > SQRT_EPSILON {
-            (4.0 * radial_tol / sin_theta).min(snap_tol)
-        } else {
-            snap_tol
-        };
-        if let Some(t_arc) = to_unit.unit_point_to_param_with_snap(canon_pt, angle_snap) {
-            let (sin_a, cos_a) =
-                (arc.start_angle.radians + t_arc * arc.sweep_angle.radians).sin_cos();
-            let canon_arc_pt = Point::new(cos_a, sin_a);
-            let radial_err = (canon_pt.to_vector().length() - 1.0).abs();
-            if radial_err <= radial_tol
-                && (canon_pt - canon_arc_pt).square_length() <= angle_snap * angle_snap
-                && !results.iter().any(|&(existing_t, existing_u)| {
-                    (existing_t - t_arc).abs() < dedup_tol && (existing_u - u).abs() < dedup_tol
-                })
-            {
-                results.push((t_arc, u));
-            }
+        if let Some(t_arc) = to_unit.verify_unit_contact(canon_pt, deriv, radial_tol, snap_tol) {
+            results.push((t_arc, u));
         }
     }
 
@@ -481,23 +490,15 @@ fn intersect_arc_bezier<C: BezierCurve>(svg_arc: &SvgArc, curve: &C) -> SmallVec
     let max_r = arc.radii.x.abs().max(arc.radii.y.abs());
     let margin = (4.0 * svg_arc_center_roundoff(&arc, coord_scale))
         .min(EPS_POW_1_4 * max_r)
-        .max(PAIR_EVAL_ROUNDOFF * coord_scale);
+        .max(PAIR_ROUNDOFF_EPSILON * coord_scale);
     if !b1.intersects_with_margin(&b2, margin) {
         return smallvec![];
     }
 
     let to_unit = UnitCircleFrame::from_arc(&arc);
     let b = curve.map_points(|pt| to_unit.map_point(pt));
-    let raw = intersect_unit_circle_bezier(&arc, &to_unit, &b, 0);
-    let dedup_tol = 4.0 * SQRT_EPSILON;
-    let mut results: SmallVec<[(f64, f64); 3]> = SmallVec::new();
-    for (t_arc, u) in raw {
-        if !results.iter().any(|&(existing_t, existing_u)| {
-            (existing_t - t_arc).abs() < dedup_tol && (existing_u - u).abs() < dedup_tol
-        }) {
-            results.push((t_arc, u));
-        }
-    }
+    let raw = intersect_unit_circle_bezier(&to_unit, &b, 0);
+    let results = clean_intersections_with_tol(raw, 4.0 * SQRT_EPSILON);
     enforce_bezout_bound(&arc, curve, results, 2 * C::DEGREE)
 }
 
@@ -515,7 +516,7 @@ impl Intersections<LineSegment> for SvgArc {
             return smallvec![];
         }
         let to_unit = UnitCircleFrame::from_arc(&arc);
-        super::clean_intersections(to_unit.intersect_world_line(line_seg))
+        clean_intersections(to_unit.intersect_world_line(line_seg))
     }
 }
 
@@ -680,7 +681,7 @@ fn intersect_circles(circle1: &Arc, circle2: &Arc) -> SmallVec<[(f64, f64); 3]> 
     let to_unit2 = UnitCircleFrame::from_arc(circle2);
 
     // Analytical position uncertainty of the circle-circle intersection point `p`:
-    // radial/center roundoff is `δ_world = 16ε · coord_scale`; dividing by `sin(θ)` (crossing
+    // radial/center roundoff is `δ_world = 4 · center_roundoff`; dividing by `sin(θ)` (crossing
     // angle, approximated by `half_chord / min_r`) amplifies transverse uncertainty linearly,
     // transitioning smoothly to `√(2 · r_i · unit_roundoff)` at tangency (`sin(θ) -> 0`).
     let min_r = r1.min(r2);
@@ -698,7 +699,7 @@ fn intersect_circles(circle1: &Arc, circle2: &Arc) -> SmallVec<[(f64, f64); 3]> 
     let snap2 = snap_for(r2, &to_unit2);
 
     // Validate that the arcs themselves intersect, not just the circles
-    super::clean_intersections(candidate_points.into_iter().filter_map(|p| {
+    clean_intersections(candidate_points.into_iter().filter_map(|p| {
         if let (Some(t), Some(u)) = (
             to_unit1.world_point_to_param_with_snap(p, snap1),
             to_unit2.world_point_to_param_with_snap(p, snap2),
@@ -710,29 +711,9 @@ fn intersect_circles(circle1: &Arc, circle2: &Arc) -> SmallVec<[(f64, f64); 3]> 
     }))
 }
 
-/// Given a good initial approximation `(t, u)` of the intersection between two arcs,
-/// refines it with 2D Newton's method.
-fn refine_arc_arc(arc1: &Arc, arc2: &Arc, mut t: f64, mut u: f64) -> Option<(f64, f64)> {
-    // Helpful math:
-    // The overall goal is to find (t, u) such that F1(t) = F2(u), where F is the arc sampling function.
-    // We are given a seed from the exact Weierstrass quartic to polish to machine precision.
-    //
-    // Geometrically, F' is the tangent function of the arc.
-    // Drawing lines from F1(t) and F2(u) with tangent slope respectively, they have an intersection X,
-    // the linear approximation of refining both t and u.
-    // X = F1(t) + delta_t * F1'(t)
-    // X = F2(u) + delta_u * F2'(u)
-    //
-    // F1(t) + delta_t * F1'(t) = F2(u) + delta_u * F2'(u)
-    // F2(u) - F1(t) = delta_t * F1'(t) - delta_u * F2'(u)
-    // (F2(u) - F1(t)) x F2'(u) = delta_t * F1'(t) x F2'(u)
-    // delta_t = ((F2(u) - F1(t)) x F2'(u)) / (F1'(t) x F2'(u))
-    //
-    // (F2(u) - F1(t)) x F1'(t) = - delta_u * F2'(u) x F1'(t)
-    // delta_u = -((F2(u) - F1(t)) x F1'(t)) / (F2'(u) x F1'(t))
-    // delta_u = ((F2(u) - F1(t)) x F1'(t)) / (F1'(t) x F2'(u))
-    //
-    // We can repeatedly apply delta_t and delta_u as Newton's method.
+/// Polishes an intersection seed `(t, u)` between two elliptical arcs via scale-invariant
+/// Levenberg–Marquardt on `|arc1(t) - arc2(u)|²` and verifies the residual within tolerance.
+fn refine_arc_arc(arc1: &Arc, arc2: &Arc, t: f64, u: f64) -> Option<(f64, f64)> {
     let max_radius = arc1
         .radii
         .x
@@ -755,45 +736,21 @@ fn refine_arc_arc(arc1: &Arc, arc2: &Arc, mut t: f64, mut u: f64) -> Option<(f64
     let center_roundoff = svg_arc_center_roundoff(arc1, coord_scale)
         .max(svg_arc_center_roundoff(arc2, coord_scale))
         .min(EPS_POW_1_4 * min_radius);
-    let linear_tolerance = (PAIR_EVAL_ROUNDOFF * coord_scale)
+    let linear_tolerance = (PAIR_ROUNDOFF_EPSILON * coord_scale)
         .max(EPS_POW_3_4 * max_radius)
         .max(center_roundoff);
 
-    let mut tangent_break = false;
-    for _ in 0..NEWTON_MAX_ITERATIONS {
-        let f1_t = arc1.sample(t);
-        let f2_u = arc2.sample(u);
-        let error = f2_u - f1_t;
-        if error.length() <= linear_tolerance {
-            return Some((t, u));
-        }
-
-        let f1_prime = arc1.derivative(t);
-        let f2_prime = arc2.derivative(u);
-        let cross = f1_prime.cross(f2_prime);
-
-        let deriv_scale_sq = f1_prime.square_length().max(f2_prime.square_length());
-        if cross.abs() < NEWTON_EPSILON * deriv_scale_sq {
-            tangent_break = true;
-            break; // Tangent or parallel contact
-        }
-
-        let dt = error.cross(f2_prime) / cross;
-        let du = error.cross(f1_prime) / cross;
-
-        t = (t + dt).clamp(0.0, 1.0);
-        u = (u + du).clamp(0.0, 1.0);
-
-        if dt.abs() < NEWTON_EPSILON && du.abs() < NEWTON_EPSILON {
-            break;
-        }
-    }
+    let (t, u) = polish_curve_pair(arc1, arc2, t, u, linear_tolerance, true);
 
     let p1 = arc1.sample(t);
     let p2 = arc2.sample(u);
+    let f1_prime = arc1.derivative(t);
+    let f2_prime = arc2.derivative(u);
+    let deriv_scale_sq = f1_prime.square_length().max(f2_prime.square_length());
+    let is_tangent = f1_prime.cross(f2_prime).abs() < EPS_POW_3_4 * deriv_scale_sq;
     // Overflow-free tangential uncertainty `sqrt(2 * min_radius * linear_tolerance)` so small
     // arcs far from the origin never accept near-misses larger than their own radius.
-    let final_tol = if tangent_break {
+    let final_tol = if is_tangent {
         (core::f64::consts::SQRT_2 * min_radius.sqrt() * linear_tolerance.sqrt())
             .max(linear_tolerance)
     } else {
@@ -830,11 +787,11 @@ fn intersect_elliptical_arcs(arc1: &Arc, arc2: &Arc) -> SmallVec<[(f64, f64); 3]
     let p_0 = center2 + u_mid;
     let p_1 = v_mid * 2.0;
     let p_2 = center2 - u_mid;
-    let q0 = p_0.dot(p_0) - 1.0;
+    let q0 = unit_circle_residual(p_0);
     let q1 = 2.0 * p_0.dot(p_1);
     let q2 = p_1.dot(p_1) + 2.0 * p_0.dot(p_2) - 2.0;
     let q3 = 2.0 * p_1.dot(p_2);
-    let q4 = p_2.dot(p_2) - 1.0;
+    let q4 = unit_circle_residual(p_2);
 
     // Reject coincident ellipses where `|P(s)|^2 - 1` vanishes identically to roundoff
     // (otherwise `solve_quartic` normalizes O(ε) noise to O(1) and emits spurious roots).
@@ -867,31 +824,22 @@ fn intersect_elliptical_arcs(arc1: &Arc, arc2: &Arc) -> SmallVec<[(f64, f64); 3]
         }
     }
     // Check the s = ±∞ Weierstrass pole (alpha = ±π) for full-turn arcs only when
-    // q4 drops below `solve_quartic`'s leading-coefficient threshold (`64 * ε`, so
+    // q4 drops below `solve_quartic`'s leading-coefficient threshold (`40·ε`, so
     // `solve_quartic` returns ≤ 3 roots). The pole is a single point on the ellipse, so
     // seed only the closer of the two seam endpoints (0.0 or 1.0).
     if sweep2.abs() >= TAU - SQRT_EPSILON && q4.abs() <= DEGENERATE_COEFF_TOL * q_max {
         let p0 = to_unit1.map_point(arc2.sample(0.0));
         let p1 = to_unit1.map_point(arc2.sample(1.0));
-        let err0 = (p0.to_vector().square_length() - 1.0).abs();
-        let err1 = (p1.to_vector().square_length() - 1.0).abs();
+        let err0 = unit_circle_residual(p0.to_vector()).abs();
+        let err1 = unit_circle_residual(p1.to_vector()).abs();
         candidate_t2.push(if err0 <= err1 { 0.0 } else { 1.0 });
     }
 
-    let mut results: SmallVec<[(f64, f64); 3]> = SmallVec::new();
-    for seed_t2 in candidate_t2 {
+    clean_intersections(candidate_t2.into_iter().filter_map(|seed_t2| {
         let pt = arc2.sample(seed_t2);
-        if let Some(seed_t1) = to_unit1.world_point_to_param(pt)
-            && let Some((t1, t2)) = refine_arc_arc(arc1, arc2, seed_t1, seed_t2)
-            && !results.iter().any(|&(existing_t1, existing_t2)| {
-                (existing_t1 - t1).abs() < SQRT_EPSILON && (existing_t2 - t2).abs() < SQRT_EPSILON
-            })
-        {
-            results.push((t1, t2));
-        }
-    }
-
-    results
+        let seed_t1 = to_unit1.world_point_to_param(pt)?;
+        refine_arc_arc(arc1, arc2, seed_t1, seed_t2)
+    }))
 }
 
 impl Intersections<SvgArc> for SvgArc {
@@ -958,7 +906,7 @@ impl Intersections<SvgArc> for SvgArc {
             .max(svg_arc_center_roundoff(&arc2, coord_scale));
         let margin = (4.0 * center_drift)
             .min(EPS_POW_1_4 * r_scale)
-            .max(PAIR_EVAL_ROUNDOFF * coord_scale);
+            .max(PAIR_ROUNDOFF_EPSILON * coord_scale);
         if !b1.intersects_with_margin(&b2, margin) {
             return smallvec![];
         }

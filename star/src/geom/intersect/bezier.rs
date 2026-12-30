@@ -17,19 +17,19 @@ use smallvec::{SmallVec, smallvec};
 
 use super::{Intersections, clean_intersections};
 use crate::geom::{
-    EPS_POW_1_4, EPS_POW_2_3, EPS_POW_3_4, SAMPLE_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    EPS_POW_1_4, EPS_POW_2_3, EPS_POW_3_4, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{
-        CubicBezierSegment, LineSegment, QuadraticBezierSegment,
+        CubicBezierSegment, LineSegment, QuadraticBezierSegment, polish_curve_pair,
         roots::{
-            bernstein_elevate, bernstein_mul, solve_bernstein_on_unit_interval, solve_cubic_on,
-            solve_quadratic,
+            bernstein_add, bernstein_elevate, bernstein_mul, bernstein_scale, bernstein_sub,
+            solve_bernstein_on_unit_interval, solve_cubic_on, solve_quadratic,
         },
     },
     primitives::{Box2D, Point, Vector},
     traits::{BoundingBox, ParamCurve, Transformable},
 };
 
-/// Parameter margin around `[0, 1]` for candidate roots before Newton polishing (`ε^(1/4)`).
+/// Parameter margin around `[0, 1]` for candidate roots before Levenberg–Marquardt polishing (`ε^(1/4)`).
 const CANDIDATE_PARAM_MARGIN: f64 = EPS_POW_1_4;
 
 /// Relative threshold for detecting degenerate (collinear or coincident) Bézout determinants
@@ -40,18 +40,9 @@ const BEZOUT_DEGENERATE_TOL: f64 = EPS_POW_3_4;
 /// power-basis polynomial is negligible (`14·ε`).
 const NEAR_QUADRATIC_TOL: f64 = 14.0 * f64::EPSILON;
 
-/// End-to-end roundoff bound (`80·ε`) for the 3-stage cubic Bézout pipeline
+/// End-to-end roundoff bound (`64·ε`) for the 3-stage cubic Bézout pipeline
 /// (2-FMA cross products -> 3×3 determinant -> degree-9 Bernstein evaluation).
-const BEZOUT_DET_ROUNDOFF: f64 = 80.0 * f64::EPSILON;
-
-/// Pairwise curve-evaluation residual tolerance in normalized `[-1, 1]²` coordinates (`10·ε`).
-const PAIR_EVAL_ROUNDOFF: f64 = 2.0 * SAMPLE_ROUNDOFF_EPSILON;
-
-/// Parameter step convergence floor for 2D Newton-Raphson polishing (`4 * ε`).
-const NEWTON_STEP_TOL: f64 = 4.0 * f64::EPSILON;
-
-/// Minimum Jacobian determinant magnitude for 2D Newton-Raphson (`ε^(3/2) ≈ 3.3e-24`).
-const NEWTON_MIN_DET: f64 = f64::EPSILON * SQRT_EPSILON;
+const BEZOUT_DET_ROUNDOFF: f64 = 64.0 * f64::EPSILON;
 
 /// Classifies a normalized Bézier segment as either collinear (with its dominant direction
 /// vector for direct line-curve intersection) or curved (with its cross-product conditioning
@@ -140,10 +131,12 @@ impl BezierCurve for QuadraticBezierSegment {
         let d0 = (self.from - origin).dot(normal);
         let d1 = (self.ctrl - origin).dot(normal);
         let d2 = (self.to - origin).dot(normal);
-        // d(t) = (d0 - 2*d1 + d2)*t^2 + 2*(d1 - d0)*t + d0
-        let a = d0 - 2.0 * d1 + d2;
-        let b = 2.0 * (d1 - d0);
-        solve_quadratic(a, b, d0).into_iter().collect()
+        // d(t) = ((d2 - d1) - (d1 - d0))*t^2 + 2*(d1 - d0)*t + d0
+        let dd0 = d1 - d0;
+        let dd1 = d2 - d1;
+        solve_quadratic(dd1 - dd0, 2.0 * dd0, d0)
+            .into_iter()
+            .collect()
     }
 
     fn params_at_point(&self, target: Point) -> SmallVec<[f64; 6]> {
@@ -210,9 +203,12 @@ impl BezierCurve for CubicBezierSegment {
         let d1 = (self.ctrl1 - origin).dot(normal);
         let d2 = (self.ctrl2 - origin).dot(normal);
         let d3 = (self.to - origin).dot(normal);
-        let a = -d0 + 3.0 * d1 - 3.0 * d2 + d3;
-        let b = 3.0 * (d0 - 2.0 * d1 + d2);
-        let c = 3.0 * (d1 - d0);
+        let dd0 = d1 - d0;
+        let dd1 = d2 - d1;
+        let dd2 = d3 - d2;
+        let a = (dd2 - dd1) - (dd1 - dd0);
+        let b = 3.0 * (dd1 - dd0);
+        let c = 3.0 * dd0;
         solve_cubic_on(a, b, c, d0, -SQRT_EPSILON, 1.0 + SQRT_EPSILON)
     }
 
@@ -292,7 +288,7 @@ impl CubicBezierSegment {
 struct Normalization {
     origin: Point,
     inv_scale: f64,
-    /// World-space `16ε · coord_scale` roundoff mapped into normalized `[-1, 1]²` space.
+    /// World-space `8ε · coord_scale` roundoff mapped into normalized `[-1, 1]²` space.
     norm_roundoff: f64,
 }
 
@@ -309,7 +305,7 @@ impl Normalization {
             .max(b2.max.x.abs())
             .max(b2.min.y.abs())
             .max(b2.max.y.abs());
-        let pad = PAIR_EVAL_ROUNDOFF * coord_scale;
+        let pad = PAIR_ROUNDOFF_EPSILON * coord_scale;
         if !b1.intersects_with_margin(&b2, pad) {
             return None;
         }
@@ -335,93 +331,15 @@ impl Normalization {
     }
 }
 
-/// Evaluates `a + b` element-wise on two equal-length Bernstein coefficient slices.
-fn bernstein_add(a: &[f64], b: &[f64]) -> SmallVec<[f64; 10]> {
-    a.iter().zip(b).map(|(&x, &y)| x + y).collect()
-}
-
-/// Evaluates `a - b` element-wise on two equal-length Bernstein coefficient slices.
-fn bernstein_sub(a: &[f64], b: &[f64]) -> SmallVec<[f64; 10]> {
-    a.iter().zip(b).map(|(&x, &y)| x - y).collect()
-}
-
-/// Scales every Bernstein coefficient by `s`.
-fn bernstein_scale(a: &[f64], s: f64) -> SmallVec<[f64; 10]> {
-    a.iter().map(|&x| x * s).collect()
-}
-
-/// Refines a candidate intersection `(t1, t2)` on `(c1, c2)` using damped 2D Newton-Raphson
-/// on `F(t1, t2) = c1(t1) - c2(t2) = 0`.
+/// Refines a candidate intersection `(t1, t2)` on `(c1, c2)` in normalized `[-1, 1]²` space
+/// using scale-invariant Levenberg–Marquardt polishing.
 fn refine_curve_pair<C1: ParamCurve, C2: ParamCurve>(
     c1: &C1,
     c2: &C2,
-    mut t1: f64,
-    mut t2: f64,
+    t1: f64,
+    t2: f64,
 ) -> (f64, f64) {
-    let eval_err_sq = |u: f64, v: f64| -> f64 { (c1.sample(u) - c2.sample(v)).square_length() };
-
-    let mut best_t1 = t1.clamp(0.0, 1.0);
-    let mut best_t2 = t2.clamp(0.0, 1.0);
-    let mut best_err_sq = eval_err_sq(best_t1, best_t2);
-
-    t1 = best_t1;
-    t2 = best_t2;
-
-    for _ in 0..16 {
-        let diff = c1.sample(t1) - c2.sample(t2);
-        let err_sq = diff.square_length();
-        // Already converged to evaluation roundoff: do not divide O(ε) noise by a potentially
-        // small near-tangent Jacobian determinant.
-        if err_sq <= PAIR_EVAL_ROUNDOFF * PAIR_EVAL_ROUNDOFF {
-            break;
-        }
-
-        let d1 = c1.derivative(t1);
-        let d2 = c2.derivative(t2);
-        // Jacobian J = [ d1.x  -d2.x ]
-        //              [ d1.y  -d2.y ]
-        // det(J) = -d1.x * d2.y + d1.y * d2.x = -d1.cross(d2)
-        let det = -d1.cross(d2);
-        if det.abs() <= NEWTON_MIN_DET {
-            break;
-        }
-
-        // Solve J * [dt1, dt2]^T = -diff
-        let dt1 = (diff.x * d2.y - diff.y * d2.x) / det;
-        let dt2 = (d1.y * diff.x - d1.x * diff.y) / det;
-
-        // Backtracking line search: near zero-velocity cusps (`from == ctrl1`), a full Newton
-        // step can temporarily overshoot curvature (`½ c'' dt² > |diff|`); halving `α` recovers
-        // strict descent in `O(α²)` while keeping quadratic convergence at `α = 1`.
-        let mut alpha = 1.0;
-        let mut accepted = false;
-        for _ in 0..6 {
-            let next_t1 = (t1 + alpha * dt1).clamp(0.0, 1.0);
-            let next_t2 = (t2 + alpha * dt2).clamp(0.0, 1.0);
-            let next_err_sq = eval_err_sq(next_t1, next_t2);
-            if next_err_sq < best_err_sq {
-                best_t1 = next_t1;
-                best_t2 = next_t2;
-                best_err_sq = next_err_sq;
-            }
-            if next_err_sq < err_sq {
-                t1 = next_t1;
-                t2 = next_t2;
-                accepted = true;
-                break;
-            }
-            alpha *= 0.5;
-        }
-        if !accepted {
-            break;
-        }
-
-        if (alpha * dt1).abs() <= NEWTON_STEP_TOL && (alpha * dt2).abs() <= NEWTON_STEP_TOL {
-            break;
-        }
-    }
-
-    (best_t1, best_t2)
+    polish_curve_pair(c1, c2, t1, t2, PAIR_ROUNDOFF_EPSILON, true)
 }
 
 /// Enforces Bézout's degree bound (`4` for `Quad×Quad`/`Arc×Quad`, `6` for `Quad×Cubic`/`Arc×Cubic`,
@@ -658,7 +576,7 @@ impl BezoutDet {
 
     /// Shared Bézout-resultant solve pipeline for `QBS×QBS`, `QBS×CBS`, and `CBS×CBS`:
     /// strips sub-roundoff cancellation noise, rejects coincident subcurves, solves the
-    /// Bernstein polynomial, polishes candidate pairs with 2D Newton-Raphson, checks both
+    /// Bernstein polynomial, polishes candidate pairs with 2D Levenberg–Marquardt, checks both
     /// curves' endpoints directly, and enforces Bézout's degree bound (`C1::DEGREE * C2::DEGREE`).
     fn solve<C1: BezierCurve, C2: BezierCurve>(
         mut self,
@@ -693,7 +611,7 @@ impl BezoutDet {
                 }
             }
         }
-        // Check both curves' endpoints directly without running 2D Newton (which could slide a
+        // Check both curves' endpoints directly without running 2D polishing (which could slide a
         // parameter off the endpoint into the interior along a near-coincident curve).
         for u_end in [0.0, 1.0] {
             let pt2 = c2.sample(u_end);
@@ -738,7 +656,7 @@ impl BezoutDet {
 /// `det(M_2(C_2(u))) = l_21 * l_10(C_2(u)) - l_20(C_2(u))^2 = 0` is a degree-4 (`QBS`) or
 /// degree-6 (`CBS`) Bernstein polynomial on `[0, 1]`. Candidate parameters `t` on `qbs` are
 /// recovered along its larger-norm coordinate axis via [`BezierCurve::params_at_point`] (avoiding
-/// division by small `l_21` on skinny hairpins) and polished in normalized space with 2D Newton-Raphson.
+/// division by small `l_21` on skinny hairpins) and polished in normalized space with 2D Levenberg–Marquardt.
 fn implicit_qbs_intersections<C2: BezierCurve>(
     qbs: &QuadraticBezierSegment,
     norm2: &C2,

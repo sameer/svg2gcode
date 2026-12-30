@@ -14,6 +14,139 @@ pub use self::{
     line::{Line, LineSegment},
     quadratic::QuadraticBezierSegment,
 };
+use crate::geom::{SQRT_EPSILON, primitives::diff_of_products, traits::ParamCurve};
+
+/// Polishes a candidate 2D curve-pair contact `(t1, t2)` minimizing `½ |c1(t1) - c2(t2)|²`
+/// using scale-invariant Levenberg–Marquardt (`(JᵀJ + λ·diag(JᵀJ)) Δ = -JᵀF`).
+///
+/// - Uses the direct cancellation-free `J⁻¹F` step when `λ = 0` and `J` is well-conditioned
+///   (preserving full quadratic Newton convergence at transverse crossings without `JᵀJ`
+///   condition-number squaring).
+/// - Smoothly switches to Marquardt-damped normal equations with exact cancellation-free
+///   determinant `(j1 × j2)² + |j1|²|j2|² · λ(2 + λ)` whenever `det(J)` is near-singular
+///   (tangencies, cusps, zero-velocity endpoints) or a step fails to decrease `|c1 - c2|²`.
+/// - Strictly monotone in `|c1(t1) - c2(t2)|²`, overflow-safe across extreme coordinate scales.
+pub(in crate::geom) fn polish_curve_pair<C1: ParamCurve, C2: ParamCurve>(
+    c1: &C1,
+    c2: &C2,
+    mut t1: f64,
+    mut t2: f64,
+    err_stop: f64,
+    clamp_unit: bool,
+) -> (f64, f64) {
+    const MAX_ITERS: usize = 16;
+    const MAX_DAMP_RETRIES: usize = 8;
+    const STEP_TOL: f64 = 4.0 * f64::EPSILON;
+    const SINGULAR_CROSS_TOL: f64 = f64::EPSILON * SQRT_EPSILON;
+
+    if clamp_unit {
+        t1 = t1.clamp(0.0, 1.0);
+        t2 = t2.clamp(0.0, 1.0);
+    }
+
+    let mut diff = c1.sample(t1) - c2.sample(t2);
+    let mut err_sq = diff.square_length();
+    let err_stop_sq = err_stop * err_stop;
+    let mut lambda = 0.0_f64;
+
+    for _ in 0..MAX_ITERS {
+        if !err_sq.is_finite() || err_sq <= err_stop_sq {
+            break;
+        }
+
+        let d1 = c1.derivative(t1);
+        let d2 = c2.derivative(t2);
+        let d_scale = d1.x.abs().max(d1.y.abs()).max(d2.x.abs()).max(d2.y.abs());
+        if d_scale == 0.0 || !d_scale.is_finite() {
+            break;
+        }
+        let inv_scale = 1.0 / d_scale;
+        let j1 = d1 * inv_scale;
+        let j2 = d2 * inv_scale;
+        let f = diff * inv_scale;
+        if !f.x.is_finite() || !f.y.is_finite() {
+            break;
+        }
+
+        let a = j1.square_length();
+        let c = j2.square_length();
+        let b = -j1.dot(j2);
+        let cross = j1.cross(j2);
+        let g1 = -f.dot(j1);
+        let g2 = f.dot(j2);
+        let well_conditioned = cross.abs() > SINGULAR_CROSS_TOL * (a * c).sqrt();
+
+        let mut accepted = false;
+        let mut accepted_step = 0.0_f64;
+
+        for _ in 0..MAX_DAMP_RETRIES {
+            let (dt1, dt2) = if lambda == 0.0 && well_conditioned {
+                // Direct `J⁻¹F` step avoids `JᵀJ` condition-number squaring at transverse hits.
+                (-f.cross(j2) / cross, -f.cross(j1) / cross)
+            } else {
+                let eff_lam = lambda.max(1e-12);
+                if a == 0.0 && c == 0.0 {
+                    break;
+                } else if a == 0.0 {
+                    (0.0, g2 / (c * (1.0 + eff_lam)))
+                } else if c == 0.0 {
+                    (g1 / (a * (1.0 + eff_lam)), 0.0)
+                } else {
+                    let diag1 = a * (1.0 + eff_lam);
+                    let diag2 = c * (1.0 + eff_lam);
+                    let det_a = cross * cross + a * c * eff_lam * (2.0 + eff_lam);
+                    if det_a == 0.0 || !det_a.is_finite() {
+                        break;
+                    }
+                    (
+                        diff_of_products(diag2, g1, b, g2) / det_a,
+                        diff_of_products(diag1, g2, b, g1) / det_a,
+                    )
+                }
+            };
+
+            if !dt1.is_finite() || !dt2.is_finite() {
+                lambda = if lambda == 0.0 { 1e-6 } else { lambda * 8.0 };
+                continue;
+            }
+
+            let next_t1 = if clamp_unit {
+                (t1 + dt1).clamp(0.0, 1.0)
+            } else {
+                t1 + dt1
+            };
+            let next_t2 = if clamp_unit {
+                (t2 + dt2).clamp(0.0, 1.0)
+            } else {
+                t2 + dt2
+            };
+            let next_diff = c1.sample(next_t1) - c2.sample(next_t2);
+            let next_err_sq = next_diff.square_length();
+
+            if next_err_sq < err_sq {
+                t1 = next_t1;
+                t2 = next_t2;
+                diff = next_diff;
+                err_sq = next_err_sq;
+                accepted = true;
+                accepted_step = dt1.abs().max(dt2.abs());
+                lambda = if lambda < 1e-12 { 0.0 } else { lambda * 0.25 };
+                break;
+            }
+
+            lambda = if lambda == 0.0 { 1e-6 } else { lambda * 8.0 };
+            if !lambda.is_finite() {
+                break;
+            }
+        }
+
+        if !accepted || accepted_step <= STEP_TOL {
+            break;
+        }
+    }
+
+    (t1, t2)
+}
 
 #[cfg(test)]
 mod tests {
@@ -137,6 +270,12 @@ mod tests {
         let elevated = CubicBezierSegment::from(quad);
         assert_eq!(elevated, quad.to_cubic());
         let q_scale = quad.bounding_box().size().length().max(1.0);
+        assert!(
+            quad.control_polygon_bounds()
+                .inflate(1e-9 * q_scale, 1e-9 * q_scale)
+                .contains_box(&quad.bounding_box()),
+            "exact quadratic bbox not contained in control_polygon_bounds"
+        );
         assert!((elevated.sample(t) - quad.sample(t)).length() <= 1e-10 * q_scale);
         assert!((elevated.derivative(t) - quad.derivative(t)).length() <= 1e-10 * q_scale);
         assert!((quad.derivative(0.0) - (quad.ctrl - quad.from) * 2.0).length() <= 1e-10 * q_scale);

@@ -19,18 +19,21 @@ pub mod primitives;
 pub(crate) mod test_generators;
 pub mod traits;
 
-/// Worst-case coordinate roundoff of a single de Casteljau `lerp` curve evaluation (`5·ε`),
-/// scaled by coordinate magnitude; comparing two independently sampled points uses `2×` this bound.
-const SAMPLE_ROUNDOFF_EPSILON: f64 = 5.0 * f64::EPSILON;
+/// Worst-case coordinate roundoff of a single curve evaluation (`4·ε`: de Casteljau `lerp`
+/// Bézier sampling and 2-FMA rotated arc sampling), scaled by coordinate magnitude.
+const SAMPLE_ROUNDOFF_EPSILON: f64 = 4.0 * f64::EPSILON;
+
+/// Worst-case roundoff comparing two independently sampled points (`8·ε`, `2 × SAMPLE_ROUNDOFF_EPSILON`).
+const PAIR_ROUNDOFF_EPSILON: f64 = 2.0 * SAMPLE_ROUNDOFF_EPSILON;
 
 /// Worst-case roundoff of a 2×2 Kahan FMA cross product / determinant evaluated on differenced
-/// endpoint vectors (`8·ε`), scaled by the product of vector lengths.
-const CROSS_ROUNDOFF_EPSILON: f64 = 8.0 * f64::EPSILON;
+/// endpoint or sampled vectors (`6·ε`), scaled by the product of vector lengths.
+const CROSS_ROUNDOFF_EPSILON: f64 = 6.0 * f64::EPSILON;
 
 /// Analytically derived fractional powers of machine epsilon (`ε = 2^-52`) for root-multiplicity
-/// and Newton conditioning thresholds.
+/// and iterative-polisher conditioning thresholds.
 ///
-/// `ε^(1/4) = 2^-13 ≈ 1.22e-4`: quartic-multiplicity root perturbation scale (pre-Newton
+/// `ε^(1/4) = 2^-13 ≈ 1.22e-4`: quartic-multiplicity root perturbation scale (pre-polish
 /// candidate parameter margin around `[0, 1]`).
 const EPS_POW_1_4: f64 = 1.0 / (2_u32.pow(13) as f64);
 
@@ -41,7 +44,7 @@ const SQRT_EPSILON: f64 = 1.0 / (2_u32.pow(26) as f64);
 /// location error.
 const EPS_POW_2_3: f64 = SQRT_EPSILON / (2_u32.pow(9) as f64);
 
-/// `ε^(3/4) = 2^-39 ≈ 1.82e-12`: Newton convergence and degeneracy threshold for normalized
+/// `ε^(3/4) = 2^-39 ≈ 1.82e-12`: polisher convergence and degeneracy threshold for normalized
 /// `O(1)` polynomial systems.
 const EPS_POW_3_4: f64 = SQRT_EPSILON / (2_u32.pow(13) as f64);
 

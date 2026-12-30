@@ -4,18 +4,15 @@ mod arcs;
 
 pub use self::arcs::{ArcOrLineSegment, FlattenWithArcs};
 use crate::geom::{
-    CROSS_ROUNDOFF_EPSILON, SAMPLE_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    CROSS_ROUNDOFF_EPSILON, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{Arc, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc},
-    primitives::Point,
+    primitives::{Point, sum_of_products},
     traits::ParamCurve,
 };
 
-/// Coordinate-quantization tolerance floor for `split_range` + `sample` (`10·ε`).
-const FLATTEN_COORD_ROUNDOFF: f64 = 2.0 * SAMPLE_ROUNDOFF_EPSILON;
-
 /// Flattens a 2D curve into a polyline (excluding the start point, ending at the end point)
 /// whose Hausdorff distance from the true curve is at most the effective tolerance
-/// `max(tolerance, √ε · extent, 16ε · coord_scale)` (the IEEE-754 conditioning floor).
+/// `max(tolerance, √ε · extent, 8ε · coord_scale)` (the IEEE-754 conditioning floor).
 /// Non-positive or non-finite tolerances fall back to the direct chord (`[to]`).
 ///
 /// <https://en.wikipedia.org/wiki/Hausdorff_distance>
@@ -134,10 +131,10 @@ impl QuadraticBezierSegment {
             .max(self.to.x.abs())
             .max(self.to.y.abs());
         // Floor tolerance at `√ε * d2_len` (caps chord count at O(ε^-1/4)) and at
-        // `10ε * coord_scale` (absorbs coordinate ULP quantization noise).
+        // `8ε * coord_scale` (absorbs coordinate ULP quantization noise).
         let tol = tolerance
             .max(SQRT_EPSILON * d2_len)
-            .max(FLATTEN_COORD_ROUNDOFF * coord_scale);
+            .max(PAIR_ROUNDOFF_EPSILON * coord_scale);
         let cross = d0.cross(d2);
         // Near-collinear foldback: perpendicular deviation is below roundoff, so avoid dividing
         // by tiny `cross` and emit the exact reversal apex if it lies inside (0, 1).
@@ -232,7 +229,7 @@ impl Flatten for CubicBezierSegment {
             .max(self.to.y.abs());
         let tol = tolerance
             .max(SQRT_EPSILON * extent)
-            .max(FLATTEN_COORD_ROUNDOFF * coord_scale);
+            .max(PAIR_ROUNDOFF_EPSILON * coord_scale);
         // Fast path: if the CBS already lies within `tol` of its finite baseline, emit a single
         // segment instead of letting parametric third-derivative error over-split straight curves.
         if self.approx_linear(tol) {
@@ -305,7 +302,7 @@ fn ellipse_chord_error_bound(rx: f64, ry: f64, mid_angle: f64, sweep_mag: f64) -
         let uy_n = (ry / v_len) * sin_m;
         let vx_n = -(rx / v_len) * sin_m;
         let vy_n = (ry / v_len) * cos_m;
-        let uv_norm = (ux_n * vx_n + uy_n * vy_n).abs();
+        let uv_norm = sum_of_products(ux_n, vx_n, uy_n, vy_n).abs();
         uv_norm * sin_half <= cos_half
     } else {
         false
@@ -378,7 +375,7 @@ impl Flatten for Arc {
         let coord_scale = arc.center.x.abs().max(arc.center.y.abs()).max(max_radius);
         let tol = tolerance
             .max(SQRT_EPSILON * max_radius)
-            .max(FLATTEN_COORD_ROUNDOFF * coord_scale);
+            .max(PAIR_ROUNDOFF_EPSILON * coord_scale);
         if tolerance <= 0.0
             || !tolerance.is_finite()
             || !max_radius.is_finite()
@@ -840,7 +837,7 @@ pub(in crate::geom) mod tests {
                 let coord_scale = center.x.abs().max(center.y.abs()).max(max_r);
                 let eff_tol = tolerance
                     .max(crate::geom::SQRT_EPSILON * max_r)
-                    .max(super::FLATTEN_COORD_ROUNDOFF * coord_scale);
+                    .max(crate::geom::PAIR_ROUNDOFF_EPSILON * coord_scale);
                 let axis_ts = arc_axis_ts(&norm);
                 let err = max_polyline_deviation_with_ts(&norm, &pts, &axis_ts);
                 assert!(

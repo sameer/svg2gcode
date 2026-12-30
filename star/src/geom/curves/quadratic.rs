@@ -26,6 +26,15 @@ impl QuadraticBezierSegment {
         }
     }
 
+    /// Conservative axis-aligned bounding box of the control polygon.
+    pub const fn control_polygon_bounds(&self) -> Box2D {
+        let min_x = self.from.x.min(self.ctrl.x).min(self.to.x);
+        let max_x = self.from.x.max(self.ctrl.x).max(self.to.x);
+        let min_y = self.from.y.min(self.ctrl.y).min(self.to.y);
+        let max_y = self.from.y.max(self.ctrl.y).max(self.to.y);
+        Box2D::new(point(min_x, min_y), point(max_x, max_y))
+    }
+
     /// Degree-elevates this quadratic Bézier to an exact equivalent cubic Bézier.
     #[must_use]
     pub fn to_cubic(&self) -> CubicBezierSegment {
@@ -48,8 +57,9 @@ impl ParamCurve for QuadraticBezierSegment {
     }
 
     fn derivative(&self, t: f64) -> Vector {
-        let inv = 1.0 - t;
-        (self.ctrl - self.from) * (2.0 * inv) + (self.to - self.ctrl) * (2.0 * t)
+        let d0 = self.ctrl - self.from;
+        let d1 = self.to - self.ctrl;
+        d0.lerp(d1, t) * 2.0
     }
 
     /// Splits the curve at parameter `t` using de Casteljau's algorithm.

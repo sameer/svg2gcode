@@ -73,15 +73,22 @@ impl LineSegment {
         self.to_vector().length()
     }
 
-    /// Closest point on this finite segment to `pt`.
+    /// Closest point on this finite segment to `pt` (overflow- and underflow-safe).
     pub fn closest_point(&self, pt: Point) -> Point {
         let v = self.to_vector();
         let len_sq = v.square_length();
-        if len_sq == 0.0 {
+        let dot = (pt - self.from).dot(v);
+        if len_sq > 0.0 && len_sq.is_finite() && dot.is_finite() {
+            let t = (dot / len_sq).clamp(0.0, 1.0);
+            return self.from + v * t;
+        }
+        let len = v.length();
+        if len == 0.0 || !len.is_finite() {
             return self.from;
         }
-        let t = ((pt - self.from).dot(v) / len_sq).clamp(0.0, 1.0);
-        self.from + v * t
+        let dir = v / len;
+        let proj = (pt - self.from).dot(dir).clamp(0.0, len);
+        self.from + dir * proj
     }
 }
 
@@ -208,14 +215,31 @@ mod tests {
 
     #[hegel::test]
     fn line_segment_closest_point_optimality_and_orthogonality(tc: TestCase) {
-        let seg: LineSegment = tc.draw(line_segment(BOUNDS));
-        let pt = tc.draw(point_in(BOUNDS));
+        let base_seg: LineSegment = tc.draw(line_segment(BOUNDS));
+        let base_pt = tc.draw(point_in(BOUNDS));
         let t = tc.draw(coord(0.0, 1.0));
+        // Exercise normal, underflow (`1e-200`, `len_sq == 0`), and overflow (`1e200`, `len_sq == ∞`) regimes.
+        let exp: f64 = match tc.draw(
+            hegel::generators::integers::<u8>()
+                .min_value(0)
+                .max_value(2),
+        ) {
+            0 => 0.0,
+            1 => 200.0,
+            _ => -200.0,
+        };
+        let mag = 10.0_f64.powf(exp);
+        let seg = LineSegment {
+            from: Point::new(base_seg.from.x * mag, base_seg.from.y * mag),
+            to: Point::new(base_seg.to.x * mag, base_seg.to.y * mag),
+        };
+        let pt = Point::new(base_pt.x * mag, base_pt.y * mag);
 
         let closest = seg.closest_point(pt);
+        assert!(closest.x.is_finite() && closest.y.is_finite());
         let dist_closest = (closest - pt).length();
-        assert!((seg.length() - seg.square_length().sqrt()).abs() <= 1e-12 * seg.length().max(1.0));
-        let scale = seg.length().max(dist_closest).max(1.0);
+        let seg_len = seg.length();
+        let scale = seg_len.max(dist_closest).max(mag);
 
         // Optimality: closest is at least as close as any sampled point on the segment
         let sample = seg.sample(t);
@@ -225,13 +249,14 @@ mod tests {
             (sample - pt).length()
         );
 
-        // Orthogonality when strictly interior
-        let t_proj = (closest - seg.from).dot(seg.to_vector()) / seg.square_length();
+        // Orthogonality when strictly interior (using overflow/underflow-safe unit direction)
+        let dir = seg.to_vector() / seg_len;
+        let t_proj = (closest - seg.from).dot(dir) / seg_len;
         assert!((-1e-12..=1.0 + 1e-12).contains(&t_proj));
         if (1e-6..=1.0 - 1e-6).contains(&t_proj) {
-            let dot = (pt - closest).dot(seg.to_vector());
+            let dot = (pt - closest).dot(dir);
             assert!(
-                dot.abs() <= 1e-9 * scale * seg.length(),
+                dot.abs() <= 1e-9 * scale,
                 "interior closest point not orthogonal: dot={dot}"
             );
         }

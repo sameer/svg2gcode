@@ -72,7 +72,7 @@ pub(in crate::geom) fn solve_quadratic(a: f64, b: f64, c: f64) -> SmallVec<[f64;
         // Treat tiny negative roundoff (`ε^(3/4)`) as a double root only if the residual vanishes.
         if disc >= -EPS_POW_3_4 * max_coeff * max_coeff {
             let r = -b / (2.0 * a);
-            let res = ((a * r + b) * r + c).abs();
+            let res = a.mul_add(r, b).mul_add(r, c).abs();
             if res <= NORMALIZED_ZERO_TOL * max_coeff * (1.0 + r * r) {
                 roots.push(r);
             }
@@ -268,8 +268,8 @@ pub(in crate::geom) fn solve_cubic_on(
             .collect();
     }
 
-    let eval = |t: f64| ((c3 * t + c2) * t + c1) * t + c0;
-    let deriv = |t: f64| (3.0 * c3 * t + 2.0 * c2) * t + c1;
+    let eval = |t: f64| c3.mul_add(t, c2).mul_add(t, c1).mul_add(t, c0);
+    let deriv = |t: f64| (3.0 * c3).mul_add(t, 2.0 * c2).mul_add(t, c1);
 
     let mut extrema = solve_quadratic(3.0 * c3, 2.0 * c2, c1);
     if let [e0, e1] = extrema.as_mut_slice()
@@ -318,8 +318,8 @@ pub(in crate::geom) fn solve_cubic(
         return solve_quadratic(c2, c1, c0).into_iter().collect();
     }
 
-    let eval = |t: f64| ((c3 * t + c2) * t + c1) * t + c0;
-    let deriv = |t: f64| (3.0 * c3 * t + 2.0 * c2) * t + c1;
+    let eval = |t: f64| c3.mul_add(t, c2).mul_add(t, c1).mul_add(t, c0);
+    let deriv = |t: f64| (3.0 * c3).mul_add(t, 2.0 * c2).mul_add(t, c1);
 
     let mut roots = SmallVec::<[f64; 3]>::new();
     let mut push_root = |r: f64| {
@@ -421,8 +421,18 @@ pub(in crate::geom) fn solve_quartic_on(
         return solve_cubic_on(c3, c2, c1, c0, lo, hi).into_iter().collect();
     }
 
-    let eval = |t: f64| (((c4 * t + c3) * t + c2) * t + c1) * t + c0;
-    let deriv = |t: f64| ((4.0 * c4 * t + 3.0 * c3) * t + 2.0 * c2) * t + c1;
+    let eval = |t: f64| {
+        c4.mul_add(t, c3)
+            .mul_add(t, c2)
+            .mul_add(t, c1)
+            .mul_add(t, c0)
+    };
+    let deriv = |t: f64| {
+        (4.0 * c4)
+            .mul_add(t, 3.0 * c3)
+            .mul_add(t, 2.0 * c2)
+            .mul_add(t, c1)
+    };
 
     let mut extrema = solve_cubic_on(4.0 * c4, 3.0 * c3, 2.0 * c2, c1, lo, hi);
     extrema.sort_by(f64::total_cmp);
@@ -475,8 +485,18 @@ pub(in crate::geom) fn solve_quartic(
         return solve_cubic(c3, c2, c1, c0).into_iter().collect();
     }
 
-    let eval = |t: f64| (((c4 * t + c3) * t + c2) * t + c1) * t + c0;
-    let deriv = |t: f64| ((4.0 * c4 * t + 3.0 * c3) * t + 2.0 * c2) * t + c1;
+    let eval = |t: f64| {
+        c4.mul_add(t, c3)
+            .mul_add(t, c2)
+            .mul_add(t, c1)
+            .mul_add(t, c0)
+    };
+    let deriv = |t: f64| {
+        (4.0 * c4)
+            .mul_add(t, 3.0 * c3)
+            .mul_add(t, 2.0 * c2)
+            .mul_add(t, c1)
+    };
 
     let mut roots = SmallVec::<[f64; 4]>::new();
     let mut push_root = |r: f64| {
@@ -664,7 +684,7 @@ pub(in crate::geom) fn bernstein_mul(lhs: &[f64], rhs: &[f64]) -> SmallVec<[f64;
         let cm_i = binom(deg_a, i);
         for (j, &bj) in rhs.iter().enumerate() {
             if let Some(slot) = out.get_mut(i + j) {
-                *slot += cm_i * binom(deg_b, j) * ai * bj;
+                *slot = (cm_i * binom(deg_b, j)).mul_add(ai * bj, *slot);
             }
         }
     }
@@ -693,7 +713,7 @@ pub(in crate::geom) fn bernstein_elevate(coeffs: &[f64], target_deg: usize) -> S
         for k in 1..=d {
             if let (Some(&prev), Some(&curr)) = (cur.get(k - 1), cur.get(k)) {
                 let alpha = (k as f64) / next_d;
-                next.push(alpha * prev + (1.0 - alpha) * curr);
+                next.push(lerp_f64(curr, prev, alpha));
             }
         }
         if let Some(&last) = cur.last() {
@@ -702,6 +722,21 @@ pub(in crate::geom) fn bernstein_elevate(coeffs: &[f64], target_deg: usize) -> S
         cur = next;
     }
     cur
+}
+
+/// Evaluates `a + b` element-wise on two equal-length Bernstein coefficient slices.
+pub(in crate::geom) fn bernstein_add(a: &[f64], b: &[f64]) -> SmallVec<[f64; 10]> {
+    a.iter().zip(b).map(|(&x, &y)| x + y).collect()
+}
+
+/// Evaluates `a - b` element-wise on two equal-length Bernstein coefficient slices.
+pub(in crate::geom) fn bernstein_sub(a: &[f64], b: &[f64]) -> SmallVec<[f64; 10]> {
+    a.iter().zip(b).map(|(&x, &y)| x - y).collect()
+}
+
+/// Scales every Bernstein coefficient by `s`.
+pub(in crate::geom) fn bernstein_scale(a: &[f64], s: f64) -> SmallVec<[f64; 10]> {
+    a.iter().map(|&x| x * s).collect()
 }
 
 /// Counts sign variations in a slice, ignoring exact zeros.

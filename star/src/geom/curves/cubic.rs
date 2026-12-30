@@ -2,9 +2,9 @@ use std::ops::Range;
 
 use smallvec::SmallVec;
 
-use super::{LineSegment, roots::solve_quadratic};
+use super::{LineSegment, polish_curve_pair, roots::solve_quadratic};
 use crate::geom::{
-    CROSS_ROUNDOFF_EPSILON, EPS_POW_2_3, SAMPLE_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    CROSS_ROUNDOFF_EPSILON, EPS_POW_2_3, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
     primitives::{Box2D, Point, Transform, Vector, diff_of_products, point},
     traits::{BoundingBox, ParamCurve, Transformable},
 };
@@ -103,7 +103,7 @@ impl CubicBezierSegment {
     /// (excluding trivial endpoint closure `(0.0, 1.0)` of a simple closed teardrop loop).
     ///
     /// Uses the closed-form Loop & Blinn (2005) / Wang (1981) invariant quadratic from the
-    /// symmetric edge cross products `(c0, c1, c2)`, followed by 2D Newton polishing.
+    /// symmetric edge cross products `(c0, c1, c2)`, followed by 2D Levenberg–Marquardt polishing.
     #[must_use]
     pub fn self_intersection(&self) -> Option<(f64, f64)> {
         let d0 = self.ctrl1 - self.from;
@@ -145,49 +145,14 @@ impl CubicBezierSegment {
 
         let mid = (2.0 * u0 - u1) / (2.0 * u_d);
         let half_diff = (3.0 * disc_num).sqrt() / (2.0 * u_d.abs());
-        let mut t1 = mid - half_diff;
-        let mut t2 = mid + half_diff;
+        let t1 = mid - half_diff;
+        let t2 = mid + half_diff;
         if !t1.is_finite()
             || !t2.is_finite()
             || t1 < -SQRT_EPSILON
             || t2 > 1.0 + SQRT_EPSILON
             || t2 - t1 <= SQRT_EPSILON
         {
-            return None;
-        }
-
-        // 2D Newton polish on `F(t1, t2) = B(t1) - B(t2) = 0` to recover full machine accuracy.
-        for _ in 0..4 {
-            let f = self.sample(t1) - self.sample(t2);
-            let j1 = self.derivative(t1);
-            let j2 = -self.derivative(t2);
-            let det = j1.cross(j2);
-            if det.abs() <= f64::EPSILON * SQRT_EPSILON * j1.length() * j2.length() {
-                break;
-            }
-            let dt1 = -f.cross(j2) / det;
-            let dt2 = -j1.cross(f) / det;
-            if !dt1.is_finite() || !dt2.is_finite() {
-                break;
-            }
-            let n1 = t1 + dt1;
-            let n2 = t2 + dt2;
-            if (self.sample(n1) - self.sample(n2)).square_length() < f.square_length() {
-                t1 = n1;
-                t2 = n2;
-            }
-            if dt1.abs().max(dt2.abs()) <= 4.0 * f64::EPSILON {
-                break;
-            }
-        }
-
-        if t1 < -SQRT_EPSILON || t2 > 1.0 + SQRT_EPSILON {
-            return None;
-        }
-        let t1 = t1.clamp(0.0, 1.0);
-        let t2 = t2.clamp(0.0, 1.0);
-        // Reject cusps (`t1 ≈ t2`) and simple closed teardrop endpoint closure `(0.0, 1.0)`.
-        if t2 - t1 <= SQRT_EPSILON || (t1 <= SQRT_EPSILON && t2 >= 1.0 - SQRT_EPSILON) {
             return None;
         }
 
@@ -202,7 +167,28 @@ impl CubicBezierSegment {
             .max(self.ctrl2.y.abs())
             .max(self.to.x.abs())
             .max(self.to.y.abs());
-        let residual_tol = (EPS_POW_2_3 * extent).max(2.0 * SAMPLE_ROUNDOFF_EPSILON * coord_scale);
+        // Polish `B(t1) - B(t2) = 0` via scale-invariant Levenberg–Marquardt to recover
+        // full machine accuracy on thin loops where edge cross products cancel digits.
+        let (t1, t2) = polish_curve_pair(
+            self,
+            self,
+            t1,
+            t2,
+            PAIR_ROUNDOFF_EPSILON * coord_scale,
+            false,
+        );
+
+        if t1 < -SQRT_EPSILON || t2 > 1.0 + SQRT_EPSILON {
+            return None;
+        }
+        let t1 = t1.clamp(0.0, 1.0);
+        let t2 = t2.clamp(0.0, 1.0);
+        // Reject cusps (`t1 ≈ t2`) and simple closed teardrop endpoint closure `(0.0, 1.0)`.
+        if t2 - t1 <= SQRT_EPSILON || (t1 <= SQRT_EPSILON && t2 >= 1.0 - SQRT_EPSILON) {
+            return None;
+        }
+
+        let residual_tol = (EPS_POW_2_3 * extent).max(PAIR_ROUNDOFF_EPSILON * coord_scale);
         if (self.sample(t1) - self.sample(t2)).length() <= residual_tol {
             Some((t1, t2))
         } else {
@@ -222,11 +208,10 @@ impl ParamCurve for CubicBezierSegment {
     }
 
     fn derivative(&self, t: f64) -> Vector {
-        let inv = 1.0 - t;
         let d0 = self.ctrl1 - self.from;
         let d1 = self.ctrl2 - self.ctrl1;
         let d2 = self.to - self.ctrl2;
-        d0 * (3.0 * inv * inv) + d1 * (6.0 * inv * t) + d2 * (3.0 * t * t)
+        d0.lerp(d1, t).lerp(d1.lerp(d2, t), t) * 3.0
     }
 
     /// Splits the curve at parameter `t` using de Casteljau's algorithm.
