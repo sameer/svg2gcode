@@ -5,15 +5,42 @@ use std::{
 
 use crate::geom::{
     primitives::{
-        Angle, Box2D, Point, Transform, Vector, diff_of_products, point, sum_of_products, vector,
+        Angle, Box2D, DoubleDouble, Point, Transform, Vec2, Vector, diff_of_products, point,
+        sum_of_products, vector,
     },
     traits::{BoundingBox, ParamCurve, Transformable},
 };
 
 /// Relative semi-axis equality threshold for circular arcs and Blinn 2×2 SVD circle snapping:
-/// worst-case `|s1 - s2| / s1` (`<= 14·ε`) for a rotated/scaled circle under 2-FMA matrix
-/// assembly and `hypot`-based SVD.
-const CIRCLE_SNAP_REL_TOL: f64 = 14.0 * f64::EPSILON;
+/// worst-case `|s1 - s2| / s1` (`<= 4·ε`) for a rotated/scaled circle under double-double SVD
+/// with `f64` affine transform matrix inputs.
+const CIRCLE_SNAP_REL_TOL: f64 = 4.0 * f64::EPSILON;
+
+/// Center-parameterized elliptical arc representation in ~106-bit [`DoubleDouble`], retaining
+/// full rotation sin/cos and center/radius precision prior to rounding to `f64` [`Arc`].
+#[derive(Copy, Clone, Debug)]
+pub(in crate::geom) struct DoubleDoubleArc {
+    pub center: Vec2<DoubleDouble>,
+    pub radii: Vec2<DoubleDouble>,
+    pub sin_phi: DoubleDouble,
+    pub cos_phi: DoubleDouble,
+    pub start_angle: Angle,
+    pub sweep_angle: Angle,
+    pub x_rotation: Angle,
+}
+
+impl DoubleDoubleArc {
+    #[inline]
+    pub(in crate::geom) fn to_arc(self) -> Arc {
+        Arc {
+            center: self.center.to_point(),
+            radii: self.radii.to_vec(),
+            start_angle: self.start_angle,
+            sweep_angle: self.sweep_angle,
+            x_rotation: self.x_rotation,
+        }
+    }
+}
 
 /// Flags distinguishing the four possible elliptical arcs between two endpoints.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -237,56 +264,61 @@ impl SvgArc {
             || (self.from.x == self.to.x && self.from.y == self.to.y)
     }
 
-    /// Converts this SVG endpoint-parameterized arc to a center-parameterized [`Arc`]
-    /// following W3C SVG 1.1 Appendix F.6.5–F.6.6.
-    ///
-    /// Note: callers should check [`Self::is_straight_line`] first, since a center-parameterized
-    /// [`Arc`] cannot represent a non-zero-length straight line (zero-radius inputs return a
-    /// zero-sweep fallback centered at the midpoint).
-    #[must_use]
-    pub fn to_arc(&self) -> Arc {
-        let mut rx = self.radii.x.abs();
-        let mut ry = self.radii.y.abs();
+    /// Converts this SVG endpoint-parameterized arc to [`DoubleDoubleArc`] following W3C SVG 1.1
+    /// Appendix F.6.5–F.6.6 in ~106-bit [`DoubleDouble`] to avoid near-semicircle (`1 - scale²`)
+    /// and rotated-endpoint cancellation.
+    pub(in crate::geom) fn to_double_double_arc(self) -> DoubleDoubleArc {
+        let mut rx = DoubleDouble::from_f64(self.radii.x.abs());
+        let mut ry = DoubleDouble::from_f64(self.radii.y.abs());
+        let (sin_phi, cos_phi) = DoubleDouble::unit_sin_cos(self.x_rotation.radians);
 
-        let (sin_phi, cos_phi) = self.x_rotation.sin_cos();
+        let from = Vec2::<DoubleDouble>::from_point(self.from);
+        let to = Vec2::<DoubleDouble>::from_point(self.to);
+        let mid = from.midpoint(to);
 
-        // Step 1: Compute (x1', y1') via Kahan 2-FMA rotation to avoid axis-aligned cancellation.
-        let half_diff = (self.from - self.to) * 0.5;
-        let x1p = sum_of_products(cos_phi, half_diff.x, sin_phi, half_diff.y);
-        let y1p = diff_of_products(cos_phi, half_diff.y, sin_phi, half_diff.x);
+        // Step 1: Compute (x1', y1').
+        let half_diff = (from - to).mul_pow2(0.5);
+        let x1p = cos_phi * half_diff.x + sin_phi * half_diff.y;
+        let y1p = cos_phi * half_diff.y - sin_phi * half_diff.x;
 
-        if rx == 0.0 || ry == 0.0 {
-            return Arc {
-                center: self.from.lerp(self.to, 0.5),
-                radii: vector(rx, ry),
+        if rx == DoubleDouble::ZERO || ry == DoubleDouble::ZERO {
+            return DoubleDoubleArc {
+                center: mid,
+                radii: Vec2::new(rx, ry),
+                sin_phi,
+                cos_phi,
                 start_angle: Angle::zero(),
                 sweep_angle: Angle::zero(),
                 x_rotation: self.x_rotation,
             };
         }
 
-        // F.6.6.3: Ensure radii are large enough, using `hypot` on normalized coordinates
-        // (ux, uy) to avoid premature O(r^4) and O(u^2) overflow/underflow.
+        // F.6.6.3: Ensure radii are large enough, using overflow/underflow-safe `hypot`.
         let ux = x1p / rx;
         let uy = y1p / ry;
         let scale = ux.hypot(uy);
-        if scale == 0.0 || !scale.is_finite() {
-            return Arc {
-                center: self.from.lerp(self.to, 0.5),
-                radii: vector(0.0, 0.0),
+        if scale == DoubleDouble::ZERO || !scale.is_finite() {
+            return DoubleDoubleArc {
+                center: mid,
+                radii: Vec2::default(),
+                sin_phi,
+                cos_phi,
                 start_angle: Angle::zero(),
                 sweep_angle: Angle::zero(),
                 x_rotation: self.x_rotation,
             };
         }
-        let (cxp, cyp) = if scale >= 1.0 {
-            if scale > 1.0 {
+
+        let (cxp, cyp) = if scale >= DoubleDouble::ONE {
+            if scale > DoubleDouble::ONE {
                 let new_rx = rx * scale;
                 let new_ry = ry * scale;
                 if !new_rx.is_finite() || !new_ry.is_finite() {
-                    return Arc {
-                        center: self.from.lerp(self.to, 0.5),
-                        radii: vector(0.0, 0.0),
+                    return DoubleDoubleArc {
+                        center: mid,
+                        radii: Vec2::default(),
+                        sin_phi,
+                        cos_phi,
                         start_angle: Angle::zero(),
                         sweep_angle: Angle::zero(),
                         x_rotation: self.x_rotation,
@@ -295,36 +327,29 @@ impl SvgArc {
                 rx = new_rx;
                 ry = new_ry;
             }
-            (0.0, 0.0)
+            (DoubleDouble::ZERO, DoubleDouble::ZERO)
         } else {
             let sign = if self.flags.large_arc == self.flags.sweep {
-                -1.0
+                -DoubleDouble::ONE
             } else {
-                1.0
+                DoubleDouble::ONE
             };
-            // Factored `(1 - scale)(1 + scale)` avoids squaring `scale` before subtracting from 1.0
-            // near semicircles and avoids `scale^2` underflow on tiny `scale`.
-            let factor = sign * ((1.0 - scale) * (1.0 + scale)).sqrt() / scale;
+            let factor =
+                sign * ((DoubleDouble::ONE - scale) * (DoubleDouble::ONE + scale)).sqrt() / scale;
             (factor * rx * uy, -factor * ry * ux)
         };
 
-        // Step 3: Compute (cx, cy) from (cx', cy') via 2-FMA rotation before adding `mid`.
-        let mid = point(
-            f64::midpoint(self.from.x, self.to.x),
-            f64::midpoint(self.from.y, self.to.y),
-        );
-        let center = mid
-            + vector(
-                diff_of_products(cos_phi, cxp, sin_phi, cyp),
-                sum_of_products(sin_phi, cxp, cos_phi, cyp),
-            );
+        // Step 3: Compute (cx, cy) from (cx', cy') before adding `mid`.
+        let center = mid + Vec2::new(cos_phi * cxp - sin_phi * cyp, sin_phi * cxp + cos_phi * cyp);
 
-        // Step 4: Compute start_angle and sweep_angle
-        let start_vec = vector((x1p - cxp) / rx, (y1p - cyp) / ry);
-        let end_vec = vector((-x1p - cxp) / rx, (-y1p - cyp) / ry);
+        // Step 4: Compute start_angle and sweep_angle.
+        let start_x = ((x1p - cxp) / rx).to_f64();
+        let start_y = ((y1p - cyp) / ry).to_f64();
+        let end_x = ((-x1p - cxp) / rx).to_f64();
+        let end_y = ((-y1p - cyp) / ry).to_f64();
 
-        let start_rad = start_vec.y.atan2(start_vec.x);
-        let end_rad = end_vec.y.atan2(end_vec.x);
+        let start_rad = start_y.atan2(start_x);
+        let end_rad = end_y.atan2(end_x);
 
         let mut sweep_rad = (end_rad - start_rad) % TAU;
         if self.flags.sweep && sweep_rad < 0.0 {
@@ -342,13 +367,26 @@ impl SvgArc {
             sweep_rad = PI.copysign(sweep_rad);
         }
 
-        Arc {
+        DoubleDoubleArc {
             center,
-            radii: vector(rx, ry),
+            radii: Vec2::new(rx, ry),
+            sin_phi,
+            cos_phi,
             start_angle: Angle::radians(start_rad),
             sweep_angle: Angle::radians(sweep_rad),
             x_rotation: self.x_rotation,
         }
+    }
+
+    /// Converts this SVG endpoint-parameterized arc to a center-parameterized [`Arc`]
+    /// following W3C SVG 1.1 Appendix F.6.5–F.6.6 in ~106-bit [`DoubleDouble`].
+    ///
+    /// Note: callers should check [`Self::is_straight_line`] first, since a center-parameterized
+    /// [`Arc`] cannot represent a non-zero-length straight line (zero-radius inputs return a
+    /// zero-sweep fallback centered at the midpoint).
+    #[must_use]
+    pub fn to_arc(&self) -> Arc {
+        self.to_double_double_arc().to_arc()
     }
 
     /// Returns this SVG arc with `from` and `to` swapped and `sweep` flipped.
@@ -397,52 +435,7 @@ impl Transformable for SvgArc {
                 flags: self.flags,
             };
         }
-        let (x_rotation, radii) = {
-            let (sin, cos) = self.x_rotation.sin_cos();
-
-            // Linear map `M = [[m00, m01], [m10, m11]]` sending unit-circle `(cos θ, sin θ)`
-            // to transformed world offset (using 2-FMA dot products to avoid cancellation).
-            let m00 = self.radii.x * sum_of_products(a, cos, c, sin);
-            let m10 = self.radii.x * sum_of_products(b, cos, d, sin);
-            let m01 = self.radii.y * diff_of_products(c, cos, a, sin);
-            let m11 = self.radii.y * diff_of_products(d, cos, b, sin);
-
-            // Blinn's 2×2 SVD: decompose M into rotation (`rot_norm`) + reflection (`refl_norm`),
-            // giving `σ1 = rot_norm + refl_norm` and `σ2 = |det(M)| / σ1` (scaled by `1/σ1`
-            // before multiplying so it never overflows).
-            let sym_diag = f64::midpoint(m00, m11);
-            let anti_diag = f64::midpoint(m00, -m11);
-            let sym_off = f64::midpoint(m10, m01);
-            let anti_off = f64::midpoint(m10, -m01);
-
-            let rot_norm = sym_diag.hypot(anti_off);
-            let refl_norm = anti_diag.hypot(sym_off);
-            let s1 = rot_norm + refl_norm;
-
-            if s1 == 0.0 || !s1.is_finite() {
-                (Angle::zero(), Vector::zero())
-            } else {
-                let inv_s1 = 1.0 / s1;
-                let s2 = if self.radii.x == 0.0 || self.radii.y == 0.0 {
-                    0.0
-                } else if inv_s1.is_finite() {
-                    diff_of_products(m00 * inv_s1, m11, m10 * inv_s1, m01).abs()
-                } else {
-                    // Subnormal `s1` makes `1 / s1` overflow; fall back to `|rot_norm - refl_norm|`.
-                    (rot_norm - refl_norm).abs()
-                };
-                // Check if the image is (almost) a circle, matching `Arc::is_circular()`.
-                if (s1 - s2).abs() <= CIRCLE_SNAP_REL_TOL * s1 {
-                    (Angle::zero(), Vector::splat(rot_norm.hypot(refl_norm)))
-                } else {
-                    let ax = Angle::radians(f64::midpoint(
-                        sym_off.atan2(anti_diag),
-                        anti_off.atan2(sym_diag),
-                    ));
-                    (ax, vector(s1, s2))
-                }
-            }
-        };
+        let (x_rotation, radii) = blinn_svd_radii(self.radii, self.x_rotation, a, b, c, d);
 
         // A mirror transform flips the sweep flag.
         let invert_sweep = transform.determinant() < 0.0;
@@ -475,6 +468,71 @@ impl From<SvgArc> for Arc {
     #[inline]
     fn from(svg_arc: SvgArc) -> Self {
         svg_arc.to_arc()
+    }
+}
+
+/// Blinn's direct 2×2 SVD for affine-transformed ellipse axes in ~106-bit [`DoubleDouble`].
+fn blinn_svd_radii(
+    radii: Vector,
+    x_rotation: Angle,
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+) -> (Angle, Vector) {
+    let (sin, cos) = DoubleDouble::unit_sin_cos(x_rotation.radians);
+    let (a, b, c, d) = (
+        DoubleDouble::from_f64(a),
+        DoubleDouble::from_f64(b),
+        DoubleDouble::from_f64(c),
+        DoubleDouble::from_f64(d),
+    );
+    let rx = DoubleDouble::from_f64(radii.x);
+    let ry = DoubleDouble::from_f64(radii.y);
+
+    // Linear map `M = [[m00, m01], [m10, m11]]`.
+    let m00 = rx * (a * cos + c * sin);
+    let m10 = rx * (b * cos + d * sin);
+    let m01 = ry * (c * cos - a * sin);
+    let m11 = ry * (d * cos - b * sin);
+
+    // Blinn's 2×2 SVD.
+    let sym_diag = m00.midpoint(m11);
+    let anti_diag = m00.midpoint(-m11);
+    let sym_off = m10.midpoint(m01);
+    let anti_off = m10.midpoint(-m01);
+
+    let rot_norm = sym_diag.hypot(anti_off);
+    let refl_norm = anti_diag.hypot(sym_off);
+    let s1 = rot_norm + refl_norm;
+
+    if !s1.is_finite() || s1 == DoubleDouble::ZERO {
+        return (Angle::zero(), Vector::zero());
+    }
+
+    let s2 = if radii.x == 0.0 || radii.y == 0.0 {
+        DoubleDouble::ZERO
+    } else {
+        let inv_s1 = DoubleDouble::ONE / s1;
+        if inv_s1.is_finite() {
+            ((m00 * inv_s1) * m11 - (m10 * inv_s1) * m01).abs()
+        } else {
+            (rot_norm - refl_norm).abs()
+        }
+    };
+
+    // Check if the image is (almost) a circle, matching `Arc::is_circular()`.
+    if (s1 - s2).abs() <= DoubleDouble::from_f64(CIRCLE_SNAP_REL_TOL) * s1 {
+        (
+            Angle::zero(),
+            Vector::splat(rot_norm.hypot(refl_norm).to_f64()),
+        )
+    } else {
+        let ax = Angle::radians(f64::midpoint(
+            sym_off.to_f64().atan2(anti_diag.to_f64()),
+            anti_off.to_f64().atan2(sym_diag.to_f64()),
+        ));
+        (ax, vector(s1.to_f64(), s2.to_f64()))
     }
 }
 

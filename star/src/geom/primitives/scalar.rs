@@ -1,0 +1,409 @@
+//! Internal floating-point scalar abstraction ([`Scalar`]) and generic 2D vector ([`Vec2`])
+//! allowing polynomial root solvers, Bernstein arithmetic, and power-basis curve routines to
+//! share one implementation across `f64` and ~106-bit [`DoubleDouble`].
+
+use core::{
+    cmp::Ordering,
+    fmt::Debug,
+    ops::{Add, Div, Mul, Neg, Sub},
+};
+
+use super::{DoubleDouble, Point, Vector, diff_of_products, lerp_f64, sum_of_products};
+use crate::geom::{EPS_POW_2_3, EPS_POW_3_4, SQRT_EPSILON};
+
+/// Relative leading-coefficient threshold below which a normalized `O(1)` `f64` polynomial
+/// drops degree (`40·ε`).
+const DEGENERATE_COEFF_TOL: f64 = 40.0 * f64::EPSILON;
+
+/// Internal floating-point scalar trait implemented for [`f64`] and [`DoubleDouble`].
+pub(in crate::geom) trait Scalar:
+    Copy
+    + Debug
+    + Default
+    + PartialOrd
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+    + Neg<Output = Self>
+{
+    const ZERO: Self;
+    const ONE: Self;
+    const TWO: Self;
+    const INFINITY: Self;
+    const NAN: Self;
+    const MIN_POSITIVE: Self;
+    const MANTISSA_BITS: u32;
+    /// Leading-coefficient degree-drop threshold for normalized `O(1)` polynomials.
+    const DEGENERATE_COEFF_TOL: Self;
+    /// Residual floor for accepting tangential (zero-derivative) or boundary roots.
+    const NORMALIZED_ZERO_TOL: Self;
+    /// Worst-case degree-9 de Casteljau evaluation roundoff on normalized `[-1, 1]` coefficients.
+    const BERNSTEIN_EVAL_TOL: Self;
+    /// Relative deduplication distance between distinct roots.
+    const ROOT_DEDUP_TOL: Self;
+    /// Bracket convergence tolerance for `solve_bracket`.
+    const BRACKET_REL_TOL: Self;
+    /// Double-root parameter resolution scale (`ε^(1/2)`).
+    const UNIT_DEDUP_TOL: Self;
+    /// Tight tolerance for boundary clamping and quadratic discriminant roundoff (`ε^(3/4)`).
+    const TIGHT_TOL: Self;
+
+    fn from_f64(x: f64) -> Self;
+    fn to_f64(self) -> f64;
+    fn abs(self) -> Self;
+    fn sqrt(self) -> Self;
+    fn hypot(self, other: Self) -> Self;
+    fn is_finite(self) -> bool;
+    fn min(self, other: Self) -> Self;
+    fn max(self, other: Self) -> Self;
+    fn clamp_unit(self) -> Self;
+    fn copysign(self, sign: Self) -> Self;
+    fn midpoint(self, other: Self) -> Self;
+    fn lerp(self, other: Self, t: Self) -> Self;
+    fn mul_add(self, a: Self, b: Self) -> Self;
+    fn sum_of_products(a: Self, b: Self, c: Self, d: Self) -> Self;
+    fn diff_of_products(a: Self, b: Self, c: Self, d: Self) -> Self;
+    fn powi(self, n: i32) -> Self;
+    fn total_cmp(&self, other: &Self) -> Ordering;
+    fn scale_pow2_for_quadratic(
+        a: Self,
+        b: Self,
+        c: Self,
+        max_coeff: Self,
+    ) -> (Self, Self, Self, Self);
+}
+
+impl Scalar for f64 {
+    const ZERO: Self = 0.0;
+    const ONE: Self = 1.0;
+    const TWO: Self = 2.0;
+    const INFINITY: Self = Self::INFINITY;
+    const NAN: Self = Self::NAN;
+    const MIN_POSITIVE: Self = Self::MIN_POSITIVE;
+    const MANTISSA_BITS: u32 = Self::MANTISSA_DIGITS;
+    const DEGENERATE_COEFF_TOL: Self = DEGENERATE_COEFF_TOL;
+    const NORMALIZED_ZERO_TOL: Self = EPS_POW_2_3;
+    const BERNSTEIN_EVAL_TOL: Self = 14.0 * Self::EPSILON;
+    const ROOT_DEDUP_TOL: Self = EPS_POW_2_3;
+    const BRACKET_REL_TOL: Self = 4.0 * Self::EPSILON;
+    const UNIT_DEDUP_TOL: Self = SQRT_EPSILON;
+    const TIGHT_TOL: Self = EPS_POW_3_4;
+
+    #[inline]
+    fn from_f64(x: f64) -> Self {
+        x
+    }
+    #[inline]
+    fn to_f64(self) -> f64 {
+        self
+    }
+    #[inline]
+    fn abs(self) -> Self {
+        Self::abs(self)
+    }
+    #[inline]
+    fn sqrt(self) -> Self {
+        Self::sqrt(self)
+    }
+    #[inline]
+    fn hypot(self, other: Self) -> Self {
+        Self::hypot(self, other)
+    }
+    #[inline]
+    fn is_finite(self) -> bool {
+        Self::is_finite(self)
+    }
+    #[inline]
+    fn min(self, other: Self) -> Self {
+        Self::min(self, other)
+    }
+    #[inline]
+    fn max(self, other: Self) -> Self {
+        Self::max(self, other)
+    }
+    #[inline]
+    fn clamp_unit(self) -> Self {
+        Self::clamp(self, 0.0, 1.0)
+    }
+    #[inline]
+    fn copysign(self, sign: Self) -> Self {
+        Self::copysign(self, sign)
+    }
+    #[inline]
+    fn midpoint(self, other: Self) -> Self {
+        Self::midpoint(self, other)
+    }
+    #[inline]
+    fn lerp(self, other: Self, t: Self) -> Self {
+        lerp_f64(self, other, t)
+    }
+    #[inline]
+    fn mul_add(self, a: Self, b: Self) -> Self {
+        Self::mul_add(self, a, b)
+    }
+    #[inline]
+    fn sum_of_products(a: Self, b: Self, c: Self, d: Self) -> Self {
+        sum_of_products(a, b, c, d)
+    }
+    #[inline]
+    fn diff_of_products(a: Self, b: Self, c: Self, d: Self) -> Self {
+        diff_of_products(a, b, c, d)
+    }
+    #[inline]
+    fn powi(self, n: i32) -> Self {
+        Self::powi(self, n)
+    }
+    #[inline]
+    fn total_cmp(&self, other: &Self) -> Ordering {
+        Self::total_cmp(self, other)
+    }
+    #[inline]
+    fn scale_pow2_for_quadratic(
+        a: Self,
+        b: Self,
+        c: Self,
+        max_coeff: Self,
+    ) -> (Self, Self, Self, Self) {
+        let exp = (((max_coeff.to_bits() >> 52) & 0x7ff) as i32 - 1023).clamp(-1022, 1022);
+        if exp.abs() <= Self::MAX_EXP / 4 {
+            (a, b, c, max_coeff)
+        } else {
+            let inv = Self::from_bits(((1023 - exp) as u64) << 52);
+            (a * inv, b * inv, c * inv, max_coeff * inv)
+        }
+    }
+}
+
+impl Scalar for DoubleDouble {
+    const ZERO: Self = Self::ZERO;
+    const ONE: Self = Self::ONE;
+    const TWO: Self = Self::TWO;
+    const INFINITY: Self = Self::from_f64(f64::INFINITY);
+    const NAN: Self = Self::from_f64(f64::NAN);
+    const MIN_POSITIVE: Self = Self::from_f64(f64::MIN_POSITIVE);
+    const MANTISSA_BITS: u32 = 106;
+    /// Leading-coefficient drop threshold for ~106-bit normalized polynomials (`512·ε_dd ≈ 2.5e-29`).
+    const DEGENERATE_COEFF_TOL: Self = Self::from_f64(512.0 * Self::EPSILON_F64);
+    /// Residual floor for accepting tangential (non-sign-changing extremum) roots on polynomials
+    /// built from `f64`-quantized curve inputs (`ε_64^(3/4) ≈ 1.82e-12`).
+    const NORMALIZED_ZERO_TOL: Self = Self::from_f64(EPS_POW_3_4);
+    /// Worst-case degree-9 de Casteljau evaluation roundoff in `DoubleDouble` (`32·ε_dd ≈ 1.58e-30`).
+    const BERNSTEIN_EVAL_TOL: Self = Self::from_f64(32.0 * Self::EPSILON_F64);
+    /// Relative root deduplication tolerance (`2^-69 ≈ 1.69e-21`).
+    const ROOT_DEDUP_TOL: Self = Self::from_f64(1.0 / (2_u128.pow(69) as f64));
+    /// Bracket convergence tolerance (`2^-70 ≈ 8.47e-22`, >17 bits past `f64` precision).
+    const BRACKET_REL_TOL: Self = Self::from_f64(1.0 / (2_u128.pow(70) as f64));
+    /// Double-root resolution scale in `DoubleDouble` (`ε_dd^(1/2) = 2^-52 = f64::EPSILON`).
+    const UNIT_DEDUP_TOL: Self = Self::from_f64(f64::EPSILON);
+    /// `ε_dd^(3/4) = 2^-78 ≈ 3.31e-24`.
+    const TIGHT_TOL: Self = Self::from_f64(1.0 / (2_u128.pow(78) as f64));
+
+    #[inline]
+    fn from_f64(x: f64) -> Self {
+        Self::from_f64(x)
+    }
+    #[inline]
+    fn to_f64(self) -> f64 {
+        Self::to_f64(self)
+    }
+    #[inline]
+    fn abs(self) -> Self {
+        Self::abs(self)
+    }
+    #[inline]
+    fn sqrt(self) -> Self {
+        Self::sqrt(self)
+    }
+    #[inline]
+    fn hypot(self, other: Self) -> Self {
+        Self::hypot(self, other)
+    }
+    #[inline]
+    fn is_finite(self) -> bool {
+        Self::is_finite(self)
+    }
+    #[inline]
+    fn min(self, other: Self) -> Self {
+        Self::min(self, other)
+    }
+    #[inline]
+    fn max(self, other: Self) -> Self {
+        Self::max(self, other)
+    }
+    #[inline]
+    fn clamp_unit(self) -> Self {
+        Self::clamp(self, Self::ZERO, Self::ONE)
+    }
+    #[inline]
+    fn copysign(self, sign: Self) -> Self {
+        Self::copysign(self, sign)
+    }
+    #[inline]
+    fn midpoint(self, other: Self) -> Self {
+        Self::midpoint(self, other)
+    }
+    #[inline]
+    fn lerp(self, other: Self, t: Self) -> Self {
+        Self::lerp(self, other, t)
+    }
+    #[inline]
+    fn mul_add(self, a: Self, b: Self) -> Self {
+        self * a + b
+    }
+    #[inline]
+    fn sum_of_products(a: Self, b: Self, c: Self, d: Self) -> Self {
+        a * b + c * d
+    }
+    #[inline]
+    fn diff_of_products(a: Self, b: Self, c: Self, d: Self) -> Self {
+        a * b - c * d
+    }
+    #[inline]
+    fn powi(self, n: i32) -> Self {
+        Self::powi(self, n)
+    }
+    #[inline]
+    fn total_cmp(&self, other: &Self) -> Ordering {
+        self.partial_cmp(other)
+            .unwrap_or_else(|| self.to_f64().total_cmp(&other.to_f64()))
+    }
+    #[inline]
+    fn scale_pow2_for_quadratic(
+        a: Self,
+        b: Self,
+        c: Self,
+        max_coeff: Self,
+    ) -> (Self, Self, Self, Self) {
+        let exp = (((max_coeff.to_f64().to_bits() >> 52) & 0x7ff) as i32 - 1023).clamp(-1022, 1022);
+        if exp.abs() <= f64::MAX_EXP / 4 {
+            (a, b, c, max_coeff)
+        } else {
+            let inv = f64::from_bits(((1023 - exp) as u64) << 52);
+            (
+                a.mul_pow2(inv),
+                b.mul_pow2(inv),
+                c.mul_pow2(inv),
+                max_coeff.mul_pow2(inv),
+            )
+        }
+    }
+}
+
+/// Internal generic 2D vector over any [`Scalar`] (`f64` or [`DoubleDouble`]).
+#[must_use]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(in crate::geom) struct Vec2<S> {
+    pub x: S,
+    pub y: S,
+}
+
+impl<S: Scalar> Vec2<S> {
+    #[inline]
+    pub const fn new(x: S, y: S) -> Self {
+        Self { x, y }
+    }
+
+    #[inline]
+    pub fn from_point(p: Point) -> Self {
+        Self {
+            x: S::from_f64(p.x),
+            y: S::from_f64(p.y),
+        }
+    }
+
+    #[inline]
+    pub fn to_point(self) -> Point {
+        Point::new(self.x.to_f64(), self.y.to_f64())
+    }
+
+    #[inline]
+    pub fn to_vec(self) -> Vector {
+        Vector::new(self.x.to_f64(), self.y.to_f64())
+    }
+
+    #[inline]
+    pub fn dot(self, other: Self) -> S {
+        S::sum_of_products(self.x, other.x, self.y, other.y)
+    }
+
+    #[inline]
+    pub fn cross(self, other: Self) -> S {
+        S::diff_of_products(self.x, other.y, self.y, other.x)
+    }
+
+    #[inline]
+    pub fn square_length(self) -> S {
+        self.dot(self)
+    }
+
+    #[inline]
+    pub fn length(self) -> S {
+        self.x.hypot(self.y)
+    }
+
+    #[inline]
+    pub fn scale(self, s: S) -> Self {
+        Self {
+            x: self.x * s,
+            y: self.y * s,
+        }
+    }
+
+    #[inline]
+    pub fn midpoint(self, other: Self) -> Self {
+        Self {
+            x: self.x.midpoint(other.x),
+            y: self.y.midpoint(other.y),
+        }
+    }
+
+    #[inline]
+    pub fn lerp(self, other: Self, t: S) -> Self {
+        Self {
+            x: self.x.lerp(other.x, t),
+            y: self.y.lerp(other.y, t),
+        }
+    }
+}
+
+impl Vec2<DoubleDouble> {
+    #[inline]
+    pub fn mul_pow2(self, scale: f64) -> Self {
+        Self {
+            x: self.x.mul_pow2(scale),
+            y: self.y.mul_pow2(scale),
+        }
+    }
+
+    /// Computes `x² + y² - 1` without cancellation near the unit circle.
+    #[inline]
+    pub fn unit_circle_residual(self) -> DoubleDouble {
+        let ax = self.x.abs();
+        let ay = self.y.abs();
+        let (big, small) = if ax >= ay { (ax, ay) } else { (ay, ax) };
+        (big - DoubleDouble::ONE) * (big + DoubleDouble::ONE) + small * small
+    }
+}
+
+impl<S: Scalar> Add for Vec2<S> {
+    type Output = Self;
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            x: self.x + rhs.x,
+            y: self.y + rhs.y,
+        }
+    }
+}
+
+impl<S: Scalar> Sub for Vec2<S> {
+    type Output = Self;
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            x: self.x - rhs.x,
+            y: self.y - rhs.y,
+        }
+    }
+}

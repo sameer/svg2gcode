@@ -7,6 +7,7 @@ mod line;
 mod quadratic;
 pub(in crate::geom) mod roots;
 
+pub(in crate::geom) use self::arc::DoubleDoubleArc;
 pub use self::{
     arc::{Arc, ArcFlags, SvgArc},
     area::SignedArea,

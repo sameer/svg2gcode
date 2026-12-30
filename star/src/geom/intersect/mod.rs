@@ -417,6 +417,35 @@ mod tests {
     }
 
     #[test]
+    fn zoomed_slow_endpoint_cubic_collinear_quad_finds_endpoint_crossing() {
+        let cubic = CubicBezierSegment {
+            from: point(0.0, 0.0),
+            ctrl1: point(0.0, 10_666.67),
+            ctrl2: point(0.0, 16_000.0),
+            to: point(-0.001, 16_000.001),
+        };
+        let crossing = cubic.to;
+        let step = crate::geom::primitives::vector(0.036_64, 0.007_99);
+        let quad = QuadraticBezierSegment {
+            from: crossing + step,
+            ctrl: crossing + step,
+            to: crossing - step * 3.0,
+        };
+        let fwd = cubic.intersections(&quad);
+        assert!(
+            fwd.iter()
+                .any(|&(t, u)| (t - 1.0).abs() <= 1e-6 && (u - 0.5).abs() <= 1e-6),
+            "missed zoomed slow-endpoint crossing (1.0, 0.5): got {fwd:?}"
+        );
+        let rev = quad.intersections(&cubic);
+        assert!(
+            rev.iter()
+                .any(|&(u, t)| (t - 1.0).abs() <= 1e-6 && (u - 0.5).abs() <= 1e-6),
+            "missed reversed zoomed slow-endpoint crossing (0.5, 1.0): got {rev:?}"
+        );
+    }
+
+    #[test]
     fn degenerate_zero_length_line_has_no_intersections() {
         let zero_line = LineSegment {
             from: point(1.0, 1.0),
@@ -1040,34 +1069,35 @@ mod tests {
             (c1, c2_planted)
         };
         // If either curve is a near-semicircle or skinny SvgArc whose endpoint-parameterized
-        // roundtrip drifted during placement/translation, shift the non-Arc curve (exact to
-        // machine precision) so the planted intersection actually lies on both curves.
-        let (c1, c2_planted, crossing_pt) =
-            if matches!(c1, TestCurve::Arc(_)) && !matches!(c2_planted, TestCurve::Arc(_)) {
-                let p1 = c1.sample(t0);
-                let drift = p1 - c2_planted.sample(u0);
-                let shifted_c2 = if drift.x != 0.0 || drift.y != 0.0 {
-                    c2_planted.transformed(&Transform::translation(drift.x, drift.y))
-                } else {
-                    c2_planted
-                };
-                (c1, shifted_c2, p1)
+        // roundtrip drifted during placement/translation, shift the non-curved-arc curve (exact
+        // to machine precision) so the planted intersection actually lies on both curves.
+        let is_curved_arc = |c: &TestCurve| matches!(c, TestCurve::Arc(a) if !a.is_straight_line());
+        let (c1, c2_planted, crossing_pt) = if is_curved_arc(&c1) && !is_curved_arc(&c2_planted) {
+            let p1 = c1.sample(t0);
+            let drift = p1 - c2_planted.sample(u0);
+            let shifted_c2 = if drift.x != 0.0 || drift.y != 0.0 {
+                c2_planted.transformed(&Transform::translation(drift.x, drift.y))
             } else {
-                let p2 = c2_planted.sample(u0);
-                let drift = p2 - c1.sample(t0);
-                let shifted_c1 = if drift.x != 0.0 || drift.y != 0.0 {
-                    c1.transformed(&Transform::translation(drift.x, drift.y))
-                } else {
-                    c1
-                };
-                (shifted_c1, c2_planted, p2)
+                c2_planted
             };
-        // When both curves are endpoint-parameterized SvgArcs and one sits on an SVG F.6.5
+            (c1, shifted_c2, p1)
+        } else {
+            let p2 = c2_planted.sample(u0);
+            let drift = p2 - c1.sample(t0);
+            let shifted_c1 = if drift.x != 0.0 || drift.y != 0.0 {
+                c1.transformed(&Transform::translation(drift.x, drift.y))
+            } else {
+                c1
+            };
+            (shifted_c1, c2_planted, p2)
+        };
+        // When both curves are curved endpoint-parameterized SvgArcs and one sits on an SVG F.6.5
         // center-reconstruction singularity (near-semicircle `scale ≈ 1` or near-full `2π - δ`),
-        // a 1-ULP translation can shift its center past `EPS_POW_3_4`, pushing an
+        // a 1-ULP translation can shift its center beyond `f64` endpoint quantization, pushing an
         // endpoint crossing strictly outside the other arc.
         let pair_scale = crossing_pt.x.abs().max(crossing_pt.y.abs()).max(1.0);
-        tc.assume((c1.sample(t0) - c2_planted.sample(u0)).length() <= 1e-13 * pair_scale);
+        let planted_gap = (c1.sample(t0) - c2_planted.sample(u0)).length();
+        tc.assume(planted_gap <= 2.0 * f64::EPSILON * pair_scale);
 
         let isects = c1.intersections(&c2_planted);
         tc.event_value("planted/total_intersections", isects.len() as f64);
@@ -1077,9 +1107,9 @@ mod tests {
                     || ((c1.sample(t) - crossing_pt).length() <= 1e-4
                         && (c2_planted.sample(u) - crossing_pt).length() <= 1e-4)
             }),
-            "missed planted transverse crossing ({t0}, {u0}) at {crossing_pt:?} (c2_planted(u0)={:?}, dist={}) between {c1:?} and {c2_planted:?}; got {isects:?}",
+            "missed planted transverse crossing ({t0}, {u0}) at {crossing_pt:?} (c1(t0)={:?}, c2(u0)={:?}, gap={planted_gap:e}) between {c1:?} and {c2_planted:?}; got {isects:?}",
+            c1.sample(t0),
             c2_planted.sample(u0),
-            (c2_planted.sample(u0) - crossing_pt).length()
         );
     }
 
