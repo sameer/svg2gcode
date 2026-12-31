@@ -30,9 +30,14 @@ impl Flatten for LineSegment {
     }
 }
 
-fn finite_step_count(raw: f64) -> usize {
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to finite [1.0, u32::MAX] after ceil()"
+)]
+fn finite_step_count(raw: f64) -> u32 {
     if raw.is_finite() && raw >= 1.0 {
-        raw.ceil() as usize
+        raw.ceil().min(f64::from(u32::MAX)) as u32
     } else {
         1
     }
@@ -166,11 +171,11 @@ impl QuadraticBezierSegment {
             inv_dx,
             tolerance: tol,
         };
-        let inv_steps = 1.0 / (steps as f64);
+        let inv_steps = 1.0 / f64::from(steps);
         let (x_min, x_max) = if x0 <= x2 { (x0, x2) } else { (x2, x0) };
         let mut prev_x = x0;
         for i in 1..steps {
-            let u = a0 + da * (i as f64) * inv_steps;
+            let u = a0 + da * f64::from(i) * inv_steps;
             let x = approx_parabola_inv_integral(u).clamp(x_min, x_max);
             if (x - prev_x) * (x2 - x0) > 0.0 {
                 fit.emit_certified_span(prev_x, x, out);
@@ -240,18 +245,18 @@ impl Flatten for CubicBezierSegment {
         let qbs_tol = CUBIC_TO_QUAD_TOL_FRACTION * tol;
         let num_qbs = finite_step_count((base_qbs_err / qbs_tol).cbrt());
         // Reclaim all unused tolerance budget from `ceil(num_qbs)` for QBS flattening.
-        let k = num_qbs as f64;
+        let k = f64::from(num_qbs);
         let actual_qbs_err = base_qbs_err / (k * k * k);
         let flat_tol = tol - actual_qbs_err;
 
         let mut points = Vec::new();
-        let inv_k = 1.0 / (num_qbs as f64);
+        let inv_k = 1.0 / k;
         for i in 0..num_qbs {
-            let t0 = (i as f64) * inv_k;
+            let t0 = f64::from(i) * inv_k;
             let t1 = if i + 1 == num_qbs {
                 1.0
             } else {
-                ((i + 1) as f64) * inv_k
+                f64::from(i + 1) * inv_k
             };
             let sub = if num_qbs == 1 {
                 *self
@@ -406,10 +411,10 @@ impl Flatten for Arc {
 
         if arc.is_circular() {
             let steps = finite_step_count(sweep.abs() / min_step);
-            let mut points = Vec::with_capacity(steps);
-            let inv_steps = 1.0 / (steps as f64);
+            let mut points = Vec::with_capacity(usize::try_from(steps).unwrap_or(0));
+            let inv_steps = 1.0 / f64::from(steps);
             for i in 1..steps {
-                let angle = arc.start_angle.radians + sweep * (i as f64) * inv_steps;
+                let angle = arc.start_angle.radians + sweep * f64::from(i) * inv_steps;
                 points.push(sample_angle(angle));
             }
             points.push(arc.end());
@@ -575,9 +580,9 @@ pub(in crate::geom) mod tests {
     ) -> f64 {
         const MIN_SAMPLES: usize = 200;
         const MAX_REVERSE_CHECKS: usize = 256;
-        let ref_samples = pts.len().clamp(MIN_SAMPLES, 1000);
+        let ref_samples = u32::try_from(pts.len().clamp(MIN_SAMPLES, 1000)).unwrap_or(1000);
         let mut ts: Vec<f64> = (0..=ref_samples)
-            .map(|step| step as f64 / ref_samples as f64)
+            .map(|step| f64::from(step) / f64::from(ref_samples))
             .collect();
         for &t in extra_ts {
             if (0.0..=1.0).contains(&t) {
@@ -638,11 +643,19 @@ pub(in crate::geom) mod tests {
         } else {
             (end, start)
         };
-        let k_min = (lo / core::f64::consts::FRAC_PI_2).ceil() as i64;
-        let k_max = (hi / core::f64::consts::FRAC_PI_2).floor() as i64;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "test arc angles stay within a few turns, so k_min/k_max fit easily in i32"
+        )]
+        let k_min = (lo / core::f64::consts::FRAC_PI_2).ceil() as i32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "test arc angles stay within a few turns, so k_min/k_max fit easily in i32"
+        )]
+        let k_max = (hi / core::f64::consts::FRAC_PI_2).floor() as i32;
         let mut ts = Vec::new();
         for k in k_min..=k_max {
-            let theta = (k as f64) * core::f64::consts::FRAC_PI_2;
+            let theta = f64::from(k) * core::f64::consts::FRAC_PI_2;
             let t = (theta - start) / sweep;
             if t > 0.0 && t < 1.0 {
                 ts.push(t);
@@ -697,7 +710,10 @@ pub(in crate::geom) mod tests {
 
         let qbs = tc.draw(quadratic_bezier(BOUNDS));
         let q_pts = Flatten::flattened(&qbs, tolerance);
-        tc.event_value("flatten/quad_pts", q_pts.len() as f64);
+        tc.event_value(
+            "flatten/quad_pts",
+            f64::from(u32::try_from(q_pts.len()).unwrap_or(u32::MAX)),
+        );
         assert_eq!(q_pts.last().copied(), Some(qbs.to));
         let q_err = max_polyline_deviation_with_ts(&qbs, &q_pts, &qbs_apex_ts(&qbs));
         assert!(
@@ -707,7 +723,10 @@ pub(in crate::geom) mod tests {
 
         let cbs = tc.draw(cubic_bezier(BOUNDS));
         let c_pts = Flatten::flattened(&cbs, tolerance);
-        tc.event_value("flatten/cubic_pts", c_pts.len() as f64);
+        tc.event_value(
+            "flatten/cubic_pts",
+            f64::from(u32::try_from(c_pts.len()).unwrap_or(u32::MAX)),
+        );
         assert_eq!(c_pts.last().copied(), Some(cbs.to));
         let c_err = max_polyline_deviation_with_ts(&cbs, &c_pts, &cbs_critical_ts(&cbs));
         assert!(
@@ -730,7 +749,10 @@ pub(in crate::geom) mod tests {
         assert_eq!(svg_last, svg_a.to);
         assert_eq!(svg_init, a_init);
         assert!(a_pts.len() < 50_000 && q_pts.len() < 50_000 && c_pts.len() < 50_000);
-        tc.event_value("flatten/arc_pts", a_pts.len() as f64);
+        tc.event_value(
+            "flatten/arc_pts",
+            f64::from(u32::try_from(a_pts.len()).unwrap_or(u32::MAX)),
+        );
         assert_eq!(a_pts.last().copied(), Some(arc.end()));
         let axis_ts = arc_axis_ts(&arc);
         let a_err = max_polyline_deviation_with_ts(&arc, &a_pts, &axis_ts);
@@ -751,7 +773,10 @@ pub(in crate::geom) mod tests {
             fn end(&self) -> Point {
                 self.svg.to
             }
-            #[allow(clippy::float_cmp)]
+            #[expect(
+                clippy::float_cmp,
+                reason = "exact boundary check for t == 1.0 mirrors SvgArc::sample endpoint preservation"
+            )]
             fn sample(&self, t: f64) -> Point {
                 if t == 0.0 {
                     self.svg.from
@@ -893,7 +918,10 @@ pub(in crate::geom) mod tests {
                 // `max_radius` stepping (and must emit strictly fewer at >= 50:1 eccentricity).
                 if min_r > 0.0 && max_r >= 10.0 * min_r && eff_tol < 0.05 * max_r {
                     let min_step = 4.0 * (0.5 * (eff_tol / max_r)).sqrt().clamp(0.0, 1.0).asin();
-                    let uniform_steps = (norm.sweep_angle.radians.abs() / min_step).ceil() as usize;
+                    let uniform_steps = usize::try_from(super::finite_step_count(
+                        norm.sweep_angle.radians.abs() / min_step,
+                    ))
+                    .unwrap_or(usize::MAX);
                     assert!(
                         pts.len() <= uniform_steps + 2,
                         "adaptive marching ({}) exceeded uniform steps ({uniform_steps}) on {arc:?}",

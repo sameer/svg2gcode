@@ -232,14 +232,14 @@ mod tests {
         );
 
         // 3. Convergence to dense polygon shoelace area.
-        const SAMPLES_PER_SEG: usize = 256;
+        const SAMPLES_PER_SEG: u32 = 256;
         let mut poly_area = 0.0;
         let mut bbox_min = segs.first().map_or(Point::zero(), |s| s.sample(0.0));
         let mut bbox_max = bbox_min;
         for seg in &segs {
             let mut prev = seg.sample(0.0);
             for k in 1..=SAMPLES_PER_SEG {
-                let next = seg.sample(k as f64 / SAMPLES_PER_SEG as f64);
+                let next = seg.sample(f64::from(k) / f64::from(SAMPLES_PER_SEG));
                 poly_area += 0.5 * prev.to_vector().cross(next.to_vector());
                 bbox_min = bbox_min.min(next);
                 bbox_max = bbox_max.max(next);

@@ -354,12 +354,12 @@ mod tests {
         }
 
         // 4. Bounding box soundness & tightness
-        const SAMPLES: usize = 200;
+        const SAMPLES: u32 = 200;
         let padded = bbox.inflate(1e-8 * size, 1e-8 * size);
         let mut s_min = curve.sample(0.0);
         let mut s_max = s_min;
         for i in 0..=SAMPLES {
-            let p = curve.sample(i as f64 / SAMPLES as f64);
+            let p = curve.sample(f64::from(i) / f64::from(SAMPLES));
             assert!(
                 padded.contains_inclusive(p),
                 "sample {p:?} outside {bbox:?}"

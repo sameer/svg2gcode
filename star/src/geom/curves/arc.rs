@@ -526,7 +526,10 @@ impl DoubleDoubleArcFrame {
 impl SvgArc {
     /// Returns `true` if this arc degenerates to a straight line (either radius is zero, or endpoints coincide).
     #[must_use]
-    #[allow(clippy::float_cmp)]
+    #[expect(
+        clippy::float_cmp,
+        reason = "SVG 1.1 F.6.2 defines exact coincident endpoints (from == to) as a degenerate straight-line arc"
+    )]
     pub const fn is_straight_line(&self) -> bool {
         self.radii.x == 0.0
             || self.radii.y == 0.0
@@ -669,7 +672,10 @@ impl SvgArc {
     /// Fast-path SVG F.6.5 center & radius reconstruction for a minor (`|sweep| < π`),
     /// axis-aligned circular arc (`x_rotation == 0`, `rx == ry`, `!flags.large_arc`),
     /// matching [`Self::to_double_double_arc`] bit-for-bit without computing `atan2` angles.
-    #[allow(clippy::float_cmp)]
+    #[expect(
+        clippy::float_cmp,
+        reason = "precondition asserts caller constructed an exact circular arc with radii.x == radii.y"
+    )]
     pub(in crate::geom) fn minor_circular_center(self) -> Option<(Point, f64)> {
         debug_assert!(self.x_rotation.radians == 0.0 && self.radii.x == self.radii.y);
         if self.flags.large_arc {
@@ -749,7 +755,10 @@ impl ParamCurve for SvgArc {
         self.to
     }
 
-    #[allow(clippy::float_cmp)]
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact boundary check for t == 1.0 guarantees sample(1.0) returns self.to bit-identically"
+    )]
     fn sample(&self, t: f64) -> Point {
         if t == 0.0 {
             return self.from;
@@ -772,7 +781,10 @@ impl ParamCurve for SvgArc {
         }
     }
 
-    #[allow(clippy::float_cmp)]
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact boundary check for t == 1.0 preserves exact self.to join point without trig roundoff"
+    )]
     fn split(&self, t: f64) -> (Self, Self) {
         if let Some(exact) = self.to_curved_double_double_arc() {
             let t_dd = DoubleDouble::from_f64(t);
@@ -831,7 +843,10 @@ impl ParamCurve for SvgArc {
         }
     }
 
-    #[allow(clippy::float_cmp)]
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact boundary check for t_range.end == 1.0 preserves exact self.to without trig roundoff"
+    )]
     fn split_range(&self, t_range: Range<f64>) -> Self {
         if let Some(exact) = self.to_curved_double_double_arc() {
             let t0 = DoubleDouble::from_f64(t_range.start);
@@ -932,7 +947,10 @@ impl BoundingBox for SvgArc {
         }
         let half_chord = 0.5 * (self.to - self.from).length();
         let (r_min, r_max) = if rx <= ry { (rx, ry) } else { (ry, rx) };
-        #[allow(clippy::float_cmp)]
+        #[expect(
+            clippy::float_cmp,
+            reason = "exact r_min == r_max skips unnecessary ratio division on circular arcs; unequal values fall through safely"
+        )]
         let scaled_est = if r_min == r_max {
             half_chord
         } else {
@@ -986,7 +1004,10 @@ impl Transformable for SvgArc {
 
         // Translation does not affect rotation, radii, or flags.
         let [a, b, c, d, _tx, _ty] = transform.to_array();
-        #[allow(clippy::float_cmp)]
+        #[expect(
+            clippy::float_cmp,
+            reason = "pure-translation fast path requires exact identity linear matrix; any perturbed matrix falls through to Blinn SVD"
+        )]
         if a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0 {
             return Self {
                 from,

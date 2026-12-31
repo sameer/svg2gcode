@@ -56,6 +56,18 @@ struct UnitCircleFrame {
     unit_roundoff: f64,
 }
 
+/// Candidate curve-arc contact in canonical unit-circle coordinates paired with its world-space
+/// point, tangent, scale, and verification tolerances.
+struct UnitContact {
+    canon_pt: Vec2<DoubleDouble>,
+    u: f64,
+    world_pt: Point,
+    other_world_scale: f64,
+    deriv: Vector,
+    radial_tol: f64,
+    snap_tol: f64,
+}
+
 impl UnitCircleFrame {
     fn from_arc(arc: &DoubleDoubleArc) -> Self {
         let rx = arc.radii.x.abs();
@@ -175,25 +187,27 @@ impl UnitCircleFrame {
             .map(|(t, _)| t.to_f64())
     }
 
-    /// Verifies that canonical-space point `canon_pt` (corresponding to `world_pt = curve(u_f64)`,
-    /// with canonical tangent `deriv`) lies on this unit-circle arc within radial tolerance
-    /// `radial_tol` and crossing-angle-scaled angular snap `<= snap_tol`, returning `(t_arc, u)`
-    /// on success. When `canon_pt` lies past the arc's sweep and snaps to `from`/`to`, projects
-    /// that arc endpoint onto the other curve via `project_endpoint` (closing `ULP / sin θ`
-    /// grazing overhang along `curve`) and verifies the world-space distance to `from`/`to` so
-    /// extreme-aspect ellipses (`rx >> ry`) cannot snap distant points along the major axis.
-    #[allow(clippy::too_many_arguments)]
+    /// Verifies that canonical-space candidate `contact` lies on this unit-circle arc within
+    /// radial tolerance `contact.radial_tol` and crossing-angle-scaled angular snap
+    /// `<= contact.snap_tol`, returning `(t_arc, u)` on success. When `contact.canon_pt` lies
+    /// past the arc's sweep and snaps to `from`/`to`, projects that arc endpoint onto the other
+    /// curve via `project_endpoint` (closing `ULP / sin θ` grazing overhang along `curve`) and
+    /// verifies the world-space distance to `from`/`to` so extreme-aspect ellipses (`rx >> ry`)
+    /// cannot snap distant points along the major axis.
     fn verify_unit_contact(
         &self,
-        canon_pt: Vec2<DoubleDouble>,
-        u_f64: f64,
-        world_pt: Point,
-        other_world_scale: f64,
-        deriv: Vector,
-        radial_tol: f64,
-        snap_tol: f64,
+        contact: &UnitContact,
         project_endpoint: impl FnOnce(Point, f64) -> (f64, Point),
     ) -> Option<(f64, f64)> {
+        let &UnitContact {
+            canon_pt,
+            u: u_f64,
+            world_pt,
+            other_world_scale,
+            deriv,
+            radial_tol,
+            snap_tol,
+        } = contact;
         let radial_err = (canon_pt.length() - DoubleDouble::ONE).abs().to_f64();
         if radial_err > radial_tol {
             return None;
@@ -284,13 +298,15 @@ impl UnitCircleFrame {
                 let u_f64 = u.to_f64();
                 let world_pt = segment.sample(u_f64);
                 self.verify_unit_contact(
-                    canonical_point,
-                    u_f64,
-                    world_pt,
-                    seg_world_scale,
-                    line_dir,
-                    radial_tol,
-                    snap_tol,
+                    &UnitContact {
+                        canon_pt: canonical_point,
+                        u: u_f64,
+                        world_pt,
+                        other_world_scale: seg_world_scale,
+                        deriv: line_dir,
+                        radial_tol,
+                        snap_tol,
+                    },
                     |ep, u_init| {
                         let a = Vec2::<DoubleDouble>::from_point(segment.from);
                         let b = Vec2::<DoubleDouble>::from_point(segment.to);
@@ -559,13 +575,15 @@ fn intersect_unit_circle_bezier<C: BezierCurve>(
         let u_f64 = u_refined.to_f64();
         let world_pt = curve.sample(u_f64);
         if let Some(hit) = to_unit.verify_unit_contact(
-            canon_pt,
-            u_f64,
-            world_pt,
-            curve_world_scale,
-            deriv,
-            radial_tol,
-            snap_tol,
+            &UnitContact {
+                canon_pt,
+                u: u_f64,
+                world_pt,
+                other_world_scale: curve_world_scale,
+                deriv,
+                radial_tol,
+                snap_tol,
+            },
             |ep, u_init| {
                 let mut u = u_init.clamp(0.0, 1.0);
                 let mut best_u = u;

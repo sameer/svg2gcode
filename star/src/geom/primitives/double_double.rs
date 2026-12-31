@@ -472,7 +472,13 @@ impl DoubleDouble {
         }
         let s = r.mul_bounded(sin_acc);
         let c = (-s.mul_bounded(s)).add_f64_bounded(1.0).sqrt();
-        match (k_f as i64).rem_euclid(4) {
+        // `|self.hi| <= 1e6` guarantees `|k_f| <= 636_620` is an exact integer well within `i64`.
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "self.hi.abs() <= 1e6 bounds |k_f| <= 636_620 after round(), an exact i64 integer"
+        )]
+        let quadrant = (k_f as i64).rem_euclid(4);
+        match quadrant {
             0 => (s, c),
             1 => (c, -s),
             2 => (-s, -c),
@@ -529,7 +535,6 @@ impl DoubleDouble {
 
 impl PartialEq for DoubleDouble {
     #[inline]
-    #[allow(clippy::float_cmp)]
     fn eq(&self, other: &Self) -> bool {
         if self.hi.is_nan() || self.lo.is_nan() || other.hi.is_nan() || other.lo.is_nan() {
             return false;
@@ -544,7 +549,10 @@ impl PartialEq for DoubleDouble {
 
 impl PartialOrd for DoubleDouble {
     #[inline]
-    #[allow(clippy::float_cmp)]
+    #[expect(
+        clippy::float_cmp,
+        reason = "implements exact lexicographic PartialOrd on canonical (hi, lo) pairs"
+    )]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         if self.hi.is_nan() || self.lo.is_nan() || other.hi.is_nan() || other.lo.is_nan() {
             return None;
@@ -710,8 +718,8 @@ mod tests {
             if v == 0 {
                 return Self::zero();
             }
-            let lo = v as u32;
-            let hi = (v >> 32) as u32;
+            let lo = u32::try_from(v & u64::from(u32::MAX)).unwrap();
+            let hi = u32::try_from(v >> 32).unwrap();
             let limbs = if hi == 0 { vec![lo] } else { vec![lo, hi] };
             Self {
                 neg: false,
@@ -736,8 +744,8 @@ mod tests {
             } else {
                 ((1_u64 << 52) | frac, raw_exp - 1075)
             };
-            let lo = mant as u32;
-            let hi = (mant >> 32) as u32;
+            let lo = u32::try_from(mant & u64::from(u32::MAX)).unwrap();
+            let hi = u32::try_from(mant >> 32).unwrap();
             let limbs = if hi == 0 { vec![lo] } else { vec![lo, hi] };
             Self { neg, limbs, exp }.normalize()
         }
@@ -763,7 +771,7 @@ mod tests {
             let zero_words = self.limbs.iter().take_while(|&&w| w == 0).count();
             if zero_words > 0 {
                 self.limbs.drain(..zero_words);
-                self.exp += (zero_words as i32) * 32;
+                self.exp += i32::try_from(zero_words).unwrap() * 32;
             }
             let tz = self.limbs.first().copied().unwrap_or(0).trailing_zeros();
             if tz > 0 {
@@ -815,7 +823,7 @@ mod tests {
 
         fn shl_limbs(limbs: &[u32], bits: usize) -> Vec<u32> {
             let word_shift = bits / 32;
-            let bit_shift = (bits % 32) as u32;
+            let bit_shift = u32::try_from(bits % 32).unwrap();
             let mut out = vec![0_u32; word_shift + limbs.len() + usize::from(bit_shift > 0)];
             if bit_shift == 0 {
                 if let Some(dst) = out.get_mut(word_shift..word_shift + limbs.len()) {
@@ -859,11 +867,11 @@ mod tests {
                 let av = u64::from(a.get(i).copied().unwrap_or(0));
                 let bv = u64::from(b.get(i).copied().unwrap_or(0));
                 let s = av + bv + carry;
-                out.push(s as u32);
+                out.push(u32::try_from(s & u64::from(u32::MAX)).unwrap());
                 carry = s >> 32;
             }
             if carry != 0 {
-                out.push(carry as u32);
+                out.push(u32::try_from(carry).unwrap());
             }
             out
         }
@@ -876,10 +884,10 @@ mod tests {
                 let bw = i64::from(b.get(i).copied().unwrap_or(0));
                 let diff = i64::from(aw) - bw - borrow;
                 if diff < 0 {
-                    out.push((diff + (1_i64 << 32)) as u32);
+                    out.push(u32::try_from(diff + (1_i64 << 32)).unwrap());
                     borrow = 1;
                 } else {
-                    out.push(diff as u32);
+                    out.push(u32::try_from(diff).unwrap());
                     borrow = 0;
                 }
             }
@@ -892,14 +900,14 @@ mod tests {
         fn align(&self, other: &Self) -> (Vec<u32>, Vec<u32>, i32) {
             if self.exp >= other.exp {
                 (
-                    Self::shl_limbs(&self.limbs, (self.exp - other.exp) as usize),
+                    Self::shl_limbs(&self.limbs, usize::try_from(self.exp - other.exp).unwrap()),
                     other.limbs.clone(),
                     other.exp,
                 )
             } else {
                 (
                     self.limbs.clone(),
-                    Self::shl_limbs(&other.limbs, (other.exp - self.exp) as usize),
+                    Self::shl_limbs(&other.limbs, usize::try_from(other.exp - self.exp).unwrap()),
                     self.exp,
                 )
             }
@@ -954,12 +962,12 @@ mod tests {
                     let cur = u64::from(out.get(i + j).copied().unwrap_or(0));
                     let prod = u64::from(aw) * u64::from(bw) + cur + carry;
                     if let Some(slot) = out.get_mut(i + j) {
-                        *slot = prod as u32;
+                        *slot = u32::try_from(prod & u64::from(u32::MAX)).unwrap();
                     }
                     carry = prod >> 32;
                 }
                 if let Some(slot) = out.get_mut(i + other.limbs.len()) {
-                    *slot = carry as u32;
+                    *slot = u32::try_from(carry).unwrap();
                 }
             }
             Self {
@@ -1007,7 +1015,10 @@ mod tests {
         lhs.cmp_exact(&rhs) != Ordering::Greater
     }
 
-    #[allow(clippy::float_cmp)]
+    #[expect(
+        clippy::float_cmp,
+        reason = "canonical double-double non-overlapping invariant is defined by exact IEEE-754 fl(hi + lo) == hi"
+    )]
     fn is_canonical(x: DoubleDouble) -> bool {
         !x.is_finite() || (x.hi + x.lo) == x.hi
     }
@@ -1021,7 +1032,7 @@ mod tests {
                 .min_value(0)
                 .max_value((1_u64 << 52) - 1),
         );
-        f64::from_bits(sign | (((exp + 1023) as u64) << 52) | mant)
+        f64::from_bits(sign | (u64::from((exp + 1023).cast_unsigned()) << 52) | mant)
     }
 
     /// Draws a full-precision canonical `DoubleDouble` exercising all 106 significand bits

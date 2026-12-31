@@ -276,7 +276,7 @@ fn scale_pow2(mut x: f64, mut exp: i32) -> f64 {
     if x == 0.0 || !x.is_finite() {
         return x;
     }
-    let pow2 = |e: i32| f64::from_bits(((e + 1023) as u64) << 52);
+    let pow2 = |e: i32| f64::from_bits(u64::from((e + 1023).cast_unsigned()) << 52);
     while exp > 1023 {
         x *= pow2(1023);
         exp -= 1023;

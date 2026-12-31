@@ -11,6 +11,7 @@
 //!   (Bézier–Bézier), degree-6/Weierstrass polynomial solving (arc–Bézier / arc–arc), and
 //!   closed-form line intersections.
 
+#![deny(clippy::allow_attributes, clippy::allow_attributes_without_reason)]
 #![warn(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,

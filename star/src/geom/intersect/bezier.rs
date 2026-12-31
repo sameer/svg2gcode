@@ -408,7 +408,7 @@ pub(super) fn eval_bezier_and_deriv(
         n >= 2,
         "eval_bezier_and_deriv expects degree >= 1, got len {n}"
     );
-    let deg = (n - 1) as f64;
+    let deg = f64::from(u32::try_from(n - 1).unwrap_or(3));
     if t == DoubleDouble::ZERO {
         let p0 = ctrl.first().copied().unwrap_or_default();
         let p1 = ctrl.get(1).copied().unwrap_or(p0);

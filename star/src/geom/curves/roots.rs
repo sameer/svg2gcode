@@ -701,7 +701,7 @@ fn eval_bernstein_and_deriv<S: Scalar>(coeffs: &[S], t: S) -> (S, S) {
         "eval_bernstein_and_deriv expects degree in 1..=9, got len {n}"
     );
     let len = n.min(10);
-    let deg = (len - 1) as f64;
+    let deg = f64::from(u32::try_from(len - 1).unwrap_or(9));
     if t == S::ZERO {
         let c0 = coeffs.first().copied().unwrap_or(S::ZERO);
         let c1 = coeffs.get(1).copied().unwrap_or(c0);
@@ -807,7 +807,7 @@ pub(in crate::geom) fn bernstein_elevate<S: Scalar>(
     }
     while cur.len() - 1 < target_deg {
         let d = cur.len() - 1;
-        let denom = (d + 1) as u32;
+        let denom = u32::try_from(d + 1).unwrap_or(u32::MAX);
         let mut scaled = SmallVec::<[S; 10]>::with_capacity(d + 1);
         for &c in &cur {
             scaled.push(c.div_small_u32(denom));
@@ -817,8 +817,10 @@ pub(in crate::geom) fn bernstein_elevate<S: Scalar>(
             next.push(first);
         }
         for k in 1..=d {
-            if let (Some(&prev), Some(&curr)) = (scaled.get(k - 1), scaled.get(k)) {
-                next.push(curr.mul_f64((d + 1 - k) as f64) + prev.mul_f64(k as f64));
+            if let (Some(&prev), Some(&curr)) = (scaled.get(k - 1), scaled.get(k))
+                && let Ok(k_u32) = u32::try_from(k)
+            {
+                next.push(curr.mul_f64(f64::from(denom - k_u32)) + prev.mul_f64(f64::from(k_u32)));
             }
         }
         if let Some(&last) = cur.last() {
@@ -1491,7 +1493,10 @@ mod tests {
         let eval = |t: f64| (qa * t + qb) * t + qc;
         let qroots = solve_quadratic(qa, qb, qc);
         assert!(qroots.len() <= 2, "quadratic returned >2 roots: {qroots:?}");
-        tc.event_value("quadratic/arb_root_count", qroots.len() as f64);
+        tc.event_value(
+            "quadratic/arb_root_count",
+            f64::from(u32::try_from(qroots.len()).unwrap_or(u32::MAX)),
+        );
         for &r in &qroots {
             let res = eval(r).abs();
             let bound = 1e-8 * max_c * (1.0 + r * r);
@@ -1604,7 +1609,10 @@ mod tests {
             broots.len() <= 3,
             "bounded cubic returned >3 roots: {broots:?}"
         );
-        tc.event_value("cubic/arb_root_count", croots.len() as f64);
+        tc.event_value(
+            "cubic/arb_root_count",
+            f64::from(u32::try_from(croots.len()).unwrap_or(u32::MAX)),
+        );
         for &r in &broots {
             assert!(
                 (-1e-6..=1.0 + 1e-6).contains(&r),
@@ -1754,7 +1762,10 @@ mod tests {
             broots.len() <= 4,
             "bounded quartic returned >4 roots: {broots:?}"
         );
-        tc.event_value("quartic/arb_root_count", qroots.len() as f64);
+        tc.event_value(
+            "quartic/arb_root_count",
+            f64::from(u32::try_from(qroots.len()).unwrap_or(u32::MAX)),
+        );
         for &r in &broots {
             assert!(
                 (-1e-6..=1.0 + 1e-6).contains(&r),
@@ -1979,7 +1990,10 @@ mod tests {
         // Arbitrary Bernstein coefficients of degree 9: soundness, ordering, and 5-point sign-change completeness.
         let (arb, max_c) = nonzero_poly::<10>(&tc);
         let aroots = solve_bernstein_on_unit_interval(&arb);
-        tc.event_value("bernstein/arb_deg9_root_count", aroots.len() as f64);
+        tc.event_value(
+            "bernstein/arb_deg9_root_count",
+            f64::from(u32::try_from(aroots.len()).unwrap_or(u32::MAX)),
+        );
         assert!(
             aroots.len() <= 9,
             "deg-9 Bernstein returned >9 roots: {aroots:?}"

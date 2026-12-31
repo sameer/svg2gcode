@@ -23,7 +23,10 @@ pub(in crate::geom) fn sum_of_products(a: f64, b: f64, c: f64, d: f64) -> f64 {
 /// monotonic in `t`, and NaN-preserving.
 #[inline]
 pub(in crate::geom) fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
-    #[allow(clippy::float_cmp)]
+    #[expect(
+        clippy::float_cmp,
+        reason = "C++20 P0811R3 lerp requires exact t == 1.0 check to return b bit-identically"
+    )]
     if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) {
         t * b + (1.0 - t) * a
     } else if t == 1.0 {

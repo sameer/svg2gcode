@@ -690,78 +690,139 @@ impl FlattenWithArcs for SvgArc {
     }
 }
 
-/// Returns all parameters `t ∈ [0, 1]` where `|E(t) - target|²` has a stationary point on an
-/// elliptical arc with radii `(rx, ry)`, midpoint trig `(sin_m, cos_m)`, midpoint frame
-/// `(u_m, v_m)`, offset `d = center - target`, sweep `sweep` (`|sweep| < π`), and Weierstrass
-/// bound `s_bound = tan(|sweep|/4) + √ε`.
-#[allow(clippy::too_many_arguments)]
-fn distance_extrema_params(
-    d: Vector,
+/// Precomputed rotated-ellipse evaluator and midpoint tangent frame for a `< π` elliptical arc,
+/// shared across sampling and stationary-point solves against multiple target points.
+struct EllipseMidpointFrame {
+    center: Point,
+    start_angle: f64,
+    sweep: f64,
+    radii: Vector,
+    axis_aligned: bool,
+    sin_phi: f64,
+    cos_phi: f64,
     u_m: Vector,
     v_m: Vector,
-    rx: f64,
-    ry: f64,
     sin_m: f64,
     cos_m: f64,
-    sweep: f64,
     s_bound: f64,
-) -> SmallVec<[f64; 4]> {
-    let rx = rx.abs();
-    let ry = ry.abs();
-    // Rescale `(u_m, v_m, d, rx, ry)` by their maximum coordinate magnitude so the degree-2
-    // homogeneous dot/square coefficients never overflow or underflow outside `[1e-154, 1e154]`.
-    let scale = u_m
-        .x
-        .abs()
-        .max(u_m.y.abs())
-        .max(v_m.x.abs())
-        .max(v_m.y.abs())
-        .max(d.x.abs())
-        .max(d.y.abs())
-        .max(rx)
-        .max(ry);
-    if scale == 0.0 || !scale.is_finite() {
-        return SmallVec::new();
-    }
-    let inv_scale = 1.0 / scale;
-    let (u_m, v_m, d, rx_s, ry_s) = if inv_scale.is_finite() {
-        (
-            u_m * inv_scale,
-            v_m * inv_scale,
-            d * inv_scale,
-            rx * inv_scale,
-            ry * inv_scale,
-        )
-    } else {
-        (u_m / scale, v_m / scale, d / scale, rx / scale, ry / scale)
-    };
+}
 
-    // Extrema of |E(theta_mid + alpha) - target|^2 satisfy:
-    //   a_c * cos(alpha) + b_s * sin(alpha) + d_c * (cos^2 - sin^2) + e_s * sin*cos = 0
-    // Under s = tan(alpha / 2), multiplying by (1 + s^2)^2 yields an exact quartic in s.
-    // Factored analytical forms for `u_m · v_m` and `|v_m|² - |u_m|²` eliminate near-circle
-    // (`rx ≈ ry`) cancellation completely (`ry_s - rx_s` is exact by Sterbenz's lemma).
-    let a_c = d.dot(v_m);
-    let b_s = -d.dot(u_m);
-    let delta_r_sq = (ry_s - rx_s) * (ry_s + rx_s);
-    let d_c = delta_r_sq * (sin_m * cos_m);
-    let e_s = delta_r_sq * ((cos_m - sin_m) * (cos_m + sin_m));
-
-    let q0 = a_c + d_c;
-    let q1 = 2.0 * (b_s + e_s);
-    let q2 = -6.0 * d_c;
-    let q3 = 2.0 * (b_s - e_s);
-    let q4 = -a_c + d_c;
-
-    let mut ts = SmallVec::new();
-    for s in solve_quartic_on(q4, q3, q2, q1, q0, -s_bound, s_bound) {
-        let alpha = 2.0 * s.atan();
-        let t = 0.5 + alpha / sweep;
-        if (0.0..=1.0).contains(&t) {
-            ts.push(t);
+impl EllipseMidpointFrame {
+    fn new(arc: &Arc) -> Self {
+        let sweep = arc.sweep_angle.radians;
+        let axis_aligned = arc.x_rotation.radians == 0.0;
+        let (sin_phi, cos_phi) = if axis_aligned {
+            (0.0, 1.0)
+        } else {
+            arc.x_rotation.sin_cos()
+        };
+        let u_axis = vector(arc.radii.x * cos_phi, arc.radii.x * sin_phi);
+        let v_axis = vector(-arc.radii.y * sin_phi, arc.radii.y * cos_phi);
+        let theta_mid = arc.start_angle.radians + 0.5 * sweep;
+        let (sin_m, cos_m) = theta_mid.sin_cos();
+        let u_m = u_axis * cos_m + v_axis * sin_m;
+        let v_m = v_axis * cos_m - u_axis * sin_m;
+        let s_bound = (0.25 * sweep.abs()).tan() + SQRT_EPSILON;
+        Self {
+            center: arc.center,
+            start_angle: arc.start_angle.radians,
+            sweep,
+            radii: arc.radii,
+            axis_aligned,
+            sin_phi,
+            cos_phi,
+            u_m,
+            v_m,
+            sin_m,
+            cos_m,
+            s_bound,
         }
     }
-    ts
+
+    fn sample(&self, t: f64) -> Point {
+        let angle = self.start_angle + self.sweep * t;
+        let (sin_a, cos_a) = angle.sin_cos();
+        let rx_cos = self.radii.x * cos_a;
+        let ry_sin = self.radii.y * sin_a;
+        if self.axis_aligned {
+            self.center + vector(rx_cos, ry_sin)
+        } else {
+            self.center
+                + vector(
+                    diff_of_products(self.cos_phi, rx_cos, self.sin_phi, ry_sin),
+                    sum_of_products(self.sin_phi, rx_cos, self.cos_phi, ry_sin),
+                )
+        }
+    }
+
+    /// Returns all parameters `t ∈ [0, 1]` where `|E(t) - target|²` has a stationary point on
+    /// this `< π` elliptical arc.
+    fn distance_extrema_params(&self, target: Point) -> SmallVec<[f64; 4]> {
+        let d = self.center - target;
+        let rx = self.radii.x.abs();
+        let ry = self.radii.y.abs();
+        // Rescale `(u_m, v_m, d, rx, ry)` by their maximum coordinate magnitude so the degree-2
+        // homogeneous dot/square coefficients never overflow or underflow outside `[1e-154, 1e154]`.
+        let scale = self
+            .u_m
+            .x
+            .abs()
+            .max(self.u_m.y.abs())
+            .max(self.v_m.x.abs())
+            .max(self.v_m.y.abs())
+            .max(d.x.abs())
+            .max(d.y.abs())
+            .max(rx)
+            .max(ry);
+        if scale == 0.0 || !scale.is_finite() {
+            return SmallVec::new();
+        }
+        let inv_scale = 1.0 / scale;
+        let (u_m, v_m, d, rx_s, ry_s) = if inv_scale.is_finite() {
+            (
+                self.u_m * inv_scale,
+                self.v_m * inv_scale,
+                d * inv_scale,
+                rx * inv_scale,
+                ry * inv_scale,
+            )
+        } else {
+            (
+                self.u_m / scale,
+                self.v_m / scale,
+                d / scale,
+                rx / scale,
+                ry / scale,
+            )
+        };
+
+        // Extrema of |E(theta_mid + alpha) - target|^2 satisfy:
+        //   a_c * cos(alpha) + b_s * sin(alpha) + d_c * (cos^2 - sin^2) + e_s * sin*cos = 0
+        // Under s = tan(alpha / 2), multiplying by (1 + s^2)^2 yields an exact quartic in s.
+        // Factored analytical forms for `u_m · v_m` and `|v_m|² - |u_m|²` eliminate near-circle
+        // (`rx ≈ ry`) cancellation completely (`ry_s - rx_s` is exact by Sterbenz's lemma).
+        let a_c = d.dot(v_m);
+        let b_s = -d.dot(u_m);
+        let delta_r_sq = (ry_s - rx_s) * (ry_s + rx_s);
+        let d_c = delta_r_sq * (self.sin_m * self.cos_m);
+        let e_s = delta_r_sq * ((self.cos_m - self.sin_m) * (self.cos_m + self.sin_m));
+
+        let q0 = a_c + d_c;
+        let q1 = 2.0 * (b_s + e_s);
+        let q2 = -6.0 * d_c;
+        let q3 = 2.0 * (b_s - e_s);
+        let q4 = -a_c + d_c;
+
+        let mut ts = SmallVec::new();
+        for s in solve_quartic_on(q4, q3, q2, q1, q0, -self.s_bound, self.s_bound) {
+            let alpha = 2.0 * s.atan();
+            let t = 0.5 + alpha / self.sweep;
+            if (0.0..=1.0).contains(&t) {
+                ts.push(t);
+            }
+        }
+        ts
+    }
 }
 
 impl Arc {
@@ -808,37 +869,9 @@ impl Arc {
             ep_dist
         };
 
-        // Hoist the ellipse midpoint frame `(u_m, v_m)` and Weierstrass bound `s_bound` once
-        // across all three stationary-point targets `{center, from, to}`.
-        let sweep = self.sweep_angle.radians;
-        let axis_aligned = self.x_rotation.radians == 0.0;
-        let (sin_phi, cos_phi) = if axis_aligned {
-            (0.0, 1.0)
-        } else {
-            self.x_rotation.sin_cos()
-        };
-        let u_axis = vector(self.radii.x * cos_phi, self.radii.x * sin_phi);
-        let v_axis = vector(-self.radii.y * sin_phi, self.radii.y * cos_phi);
-        let theta_mid = self.start_angle.radians + 0.5 * sweep;
-        let (sin_m, cos_m) = theta_mid.sin_cos();
-        let u_m = u_axis * cos_m + v_axis * sin_m;
-        let v_m = v_axis * cos_m - u_axis * sin_m;
-        let s_bound = (0.25 * sweep.abs()).tan() + SQRT_EPSILON;
-        let sample_self = |t: f64| {
-            let angle = self.start_angle.radians + sweep * t;
-            let (sin_a, cos_a) = angle.sin_cos();
-            let rx_cos = self.radii.x * cos_a;
-            let ry_sin = self.radii.y * sin_a;
-            if axis_aligned {
-                self.center + vector(rx_cos, ry_sin)
-            } else {
-                self.center
-                    + vector(
-                        diff_of_products(cos_phi, rx_cos, sin_phi, ry_sin),
-                        sum_of_products(sin_phi, rx_cos, cos_phi, ry_sin),
-                    )
-            }
-        };
+        // Hoist the ellipse midpoint frame and Weierstrass bound once across all three
+        // stationary-point targets `{center, from, to}`.
+        let frame = EllipseMidpointFrame::new(self);
 
         // Smooth stationary points of `|E(t) - target|²` over `{center, from, to}` are
         // sufficient for `< π` elliptical arcs: the circular-arc distance is C¹-smooth across
@@ -847,18 +880,8 @@ impl Arc {
         // convexity keeps `E((0, 1))` on the midpoint side of chord `from..to`, never crossing
         // the perpendicular bisector inside the endpoint-clamped region.
         for target in [center, from, to] {
-            for t in distance_extrema_params(
-                self.center - target,
-                u_m,
-                v_m,
-                self.radii.x,
-                self.radii.y,
-                sin_m,
-                cos_m,
-                sweep,
-                s_bound,
-            ) {
-                let dist = circular_dist(sample_self(t));
+            for t in frame.distance_extrema_params(target) {
+                let dist = circular_dist(frame.sample(t));
                 if !dist.is_finite() || dist >= tolerance {
                     return false;
                 }
@@ -1066,9 +1089,9 @@ pub(super) mod tests {
         segments: &[ArcOrLineSegment],
         extra_ts: &[f64],
     ) -> f64 {
-        const MAX_SAMPLES: usize = 400;
+        const MAX_SAMPLES: u32 = 400;
         let mut ts: Vec<f64> = (0..=MAX_SAMPLES)
-            .map(|step| step as f64 / MAX_SAMPLES as f64)
+            .map(|step| f64::from(step) / f64::from(MAX_SAMPLES))
             .collect();
         for &t in extra_ts {
             if (0.0..=1.0).contains(&t) {
@@ -1158,7 +1181,10 @@ pub(super) mod tests {
         // Log-spaced tolerance covering tight CNC tolerances (`1e-4`) through coarse (`1.0`).
         let tolerance = 10.0_f64.powf(tc.draw(coord(-4.0, 0.0)));
         let segments = FlattenWithArcs::flattened(&cbs, tolerance);
-        tc.event_value("flatten_arcs/segment_count", segments.len() as f64);
+        tc.event_value(
+            "flatten_arcs/segment_count",
+            f64::from(u32::try_from(segments.len()).unwrap_or(u32::MAX)),
+        );
         if segments
             .iter()
             .any(|s| matches!(s, ArcOrLineSegment::Arc(_)))
@@ -1209,7 +1235,10 @@ pub(super) mod tests {
         // and hairpin quadratics.
         let qbs = tc.draw(quadratic_bezier(BOUNDS));
         let q_segments = FlattenWithArcs::flattened(&qbs, tolerance);
-        tc.event_value("flatten_arcs/qbs_segment_count", q_segments.len() as f64);
+        tc.event_value(
+            "flatten_arcs/qbs_segment_count",
+            f64::from(u32::try_from(q_segments.len()).unwrap_or(u32::MAX)),
+        );
         assert_segments_sane(&q_segments);
         let q_scale = qbs
             .from
@@ -1298,7 +1327,10 @@ pub(super) mod tests {
                 (raw, raw.start(), raw.end(), segments)
             };
 
-        tc.event_value("flatten_svg_arc/segment_count", segments.len() as f64);
+        tc.event_value(
+            "flatten_svg_arc/segment_count",
+            f64::from(u32::try_from(segments.len()).unwrap_or(u32::MAX)),
+        );
         assert_segments_sane(&segments);
         let [first, ..] = segments.as_slice() else {
             panic!("arc flattening must emit at least one segment");

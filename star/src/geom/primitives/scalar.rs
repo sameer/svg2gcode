@@ -182,7 +182,7 @@ impl Scalar for f64 {
         if exp.abs() <= Self::MAX_EXP / 4 {
             (a, b, c, max_coeff)
         } else {
-            let inv = Self::from_bits(((1023 - exp) as u64) << 52);
+            let inv = Self::from_bits(u64::from((1023 - exp).cast_unsigned()) << 52);
             (a * inv, b * inv, c * inv, max_coeff * inv)
         }
     }
@@ -203,13 +203,13 @@ impl Scalar for DoubleDouble {
     /// Worst-case degree-9 de Casteljau evaluation roundoff in `DoubleDouble` (`64·ε_dd ≈ 3.16e-30`).
     const BERNSTEIN_EVAL_TOL: Self = Self::EPSILON.mul_pow2(64.0);
     /// Relative root deduplication tolerance (`2^-69 ≈ 1.69e-21`).
-    const ROOT_DEDUP_TOL: Self = Self::from_f64(1.0 / (2_u128.pow(69) as f64));
+    const ROOT_DEDUP_TOL: Self = Self::from_f64(f64::from_bits((1023 - 69) << 52));
     /// Bracket convergence tolerance (`4·ε_dd = 2^-102 ≈ 1.97e-31`, mirroring `f64::BRACKET_REL_TOL`).
     const BRACKET_REL_TOL: Self = Self::EPSILON.mul_pow2(4.0);
     /// Double-root resolution scale in `DoubleDouble` (`ε_dd^(1/2) = 2^-52 = f64::EPSILON`).
     const UNIT_DEDUP_TOL: Self = Self::from_f64(f64::EPSILON);
     /// `ε_dd^(3/4) = 2^-78 ≈ 3.31e-24`.
-    const TIGHT_TOL: Self = Self::from_f64(1.0 / (2_u128.pow(78) as f64));
+    const TIGHT_TOL: Self = Self::from_f64(f64::from_bits((1023 - 78) << 52));
 
     #[inline]
     fn from_f64(x: f64) -> Self {
@@ -303,7 +303,7 @@ impl Scalar for DoubleDouble {
         if exp.abs() <= f64::MAX_EXP / 4 {
             (a, b, c, max_coeff)
         } else {
-            let inv = f64::from_bits(((1023 - exp) as u64) << 52);
+            let inv = f64::from_bits(u64::from((1023 - exp).cast_unsigned()) << 52);
             (
                 a.mul_pow2(inv),
                 b.mul_pow2(inv),

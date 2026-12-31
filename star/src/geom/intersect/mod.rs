@@ -990,7 +990,10 @@ mod tests {
             2 => tc.event("isects/2"),
             _ => tc.event("isects/3+"),
         }
-        tc.target_labelled(orig.len() as f64, "intersection_count");
+        tc.target_labelled(
+            f64::from(u32::try_from(orig.len()).unwrap_or(u32::MAX)),
+            "intersection_count",
+        );
 
         let tc1 = c1.transformed(&rigid);
         let tc2 = c2.transformed(&rigid);
@@ -1593,7 +1596,10 @@ mod tests {
 
         let isects = c1.intersections(&c2_planted);
         assert_intersections_sound_and_distinct(&c1, &c2_planted, &isects, "planted/fwd");
-        tc.event_value("planted/total_intersections", isects.len() as f64);
+        tc.event_value(
+            "planted/total_intersections",
+            f64::from(u32::try_from(isects.len()).unwrap_or(u32::MAX)),
+        );
         let well_conditioned = !is_curved_arc(&c1)
             && !is_curved_arc(&c2_planted)
             && crossing_angle >= 0.18
@@ -1845,7 +1851,7 @@ mod tests {
     fn dense_polyline_oracle_finds_all_transverse_crossings(tc: hegel::TestCase) {
         use crate::geom::primitives::Box2D;
 
-        const GRID: usize = 48;
+        const GRID: u32 = 48;
 
         let c1 = TestCurve::draw(&tc, BOUNDS);
         let c2 = TestCurve::draw(&tc, BOUNDS);
@@ -1867,13 +1873,13 @@ mod tests {
         assert_intersections_sound_and_distinct(&c1, &c2, &actual, "dense_oracle/actual");
         let pts1: Vec<(f64, Point)> = (0..=GRID)
             .map(|i| {
-                let t = i as f64 / GRID as f64;
+                let t = f64::from(i) / f64::from(GRID);
                 (t, c1.sample(t))
             })
             .collect();
         let pts2: Vec<(f64, Point)> = (0..=GRID)
             .map(|j| {
-                let u = j as f64 / GRID as f64;
+                let u = f64::from(j) / f64::from(GRID);
                 (u, c2.sample(u))
             })
             .collect();
@@ -3189,18 +3195,19 @@ mod tests {
         // residual orderings (`res_j < res_i` and `res_i <= res_j`).
         let q1 = tc.draw(quadratic_bezier(BOUNDS));
         let q2 = tc.draw(quadratic_bezier(BOUNDS));
-        let cap = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+        let cap = tc.draw(gs::integers::<u32>().min_value(1).max_value(4));
         let mut cands: SmallVec<[(f64, f64); 3]> = SmallVec::new();
         for k in 0..(cap + 3) {
-            let base = (k as f64 + 0.5) / ((cap + 3) as f64);
+            let base = (f64::from(k) + 0.5) / f64::from(cap + 3);
             cands.push((base, tc.draw(coord(0.0, 1.0))));
         }
         // Reverse half the time so the tighter-residual candidate appears at index `j > i`.
         if tc.draw(gs::booleans()) {
             cands.reverse();
         }
-        let capped = super::bezier::enforce_bezout_bound(&q1, &q2, cands.clone(), cap);
-        assert!(capped.len() <= cap, "exceeded cap {cap}: {capped:?}");
+        let cap_usize = usize::try_from(cap).unwrap_or(4);
+        let capped = super::bezier::enforce_bezout_bound(&q1, &q2, cands.clone(), cap_usize);
+        assert!(capped.len() <= cap_usize, "exceeded cap {cap}: {capped:?}");
         for pair in &capped {
             assert!(
                 cands.contains(pair),
