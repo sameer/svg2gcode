@@ -547,4 +547,53 @@ mod hegel_tests {
             }
         }
     }
+
+    /// `F` is modal, so each stroke sets the feedrate on its first cutting move only.
+    #[hegel::test]
+    fn feedrate_is_set_once_per_stroke(tc: TestCase) {
+        let tolerance = tc.draw(gs::sampled_from(vec![0.1, 0.01, 0.002]));
+        let circular_interpolation = tc.draw(gs::booleans());
+        let n_strokes = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+
+        let mut strokes = Vec::with_capacity(n_strokes);
+        let mut last = None;
+        for _ in 0..n_strokes {
+            let (stroke, end) = draw_stroke(&tc, last, tolerance);
+            strokes.push(stroke);
+            last = Some(end);
+        }
+
+        let gcode = run_turtle(
+            strokes,
+            tolerance,
+            circular_interpolation,
+            Some("M3"),
+            Some("M5"),
+        );
+
+        let mut tool_ons = 0;
+        let mut cutting_moves_in_stroke = 0;
+        for line in gcode.lines() {
+            let mut words = line.split_whitespace();
+            match words.next() {
+                Some("M3") => {
+                    tool_ons += 1;
+                    cutting_moves_in_stroke = 0;
+                }
+                Some("G1" | "G2" | "G3") => {
+                    let has_feedrate = words.any(|w| w.starts_with('F'));
+                    assert!(
+                        has_feedrate == (cutting_moves_in_stroke == 0),
+                        "feedrate should only be on the first cutting move of a stroke:\n{gcode}"
+                    );
+                    cutting_moves_in_stroke += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            tool_ons == n_strokes,
+            "expected one M3 per stroke:\n{gcode}"
+        );
+    }
 }

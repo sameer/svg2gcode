@@ -1,6 +1,9 @@
 use std::{borrow::Cow, fmt::Debug};
 
-use ::g_code::{command, emit::Token};
+use ::g_code::{
+    command,
+    emit::{Field, Token, Value, command::Command},
+};
 use rust_decimal::{Decimal, prelude::*};
 use svg2star::{
     geom::{
@@ -25,6 +28,10 @@ pub struct GCodeTurtle<'input> {
     pub feedrate: Decimal,
     pub program: Vec<Token<'input>>,
     last_position: Option<(Decimal, Decimal)>,
+    /// Whether the current stroke has already set the feedrate.
+    ///
+    /// `F` is modal, so it only needs to be given on the first cutting move of a stroke.
+    feedrate_set: bool,
 }
 
 impl<'input> GCodeTurtle<'input> {
@@ -35,6 +42,7 @@ impl<'input> GCodeTurtle<'input> {
             feedrate,
             program: vec![],
             last_position: None,
+            feedrate_set: false,
         }
     }
     /// Rounds `val` to the number of decimal places in [`Self::tolerance`].
@@ -79,6 +87,20 @@ impl<'input> GCodeTurtle<'input> {
         .as_f64()
     }
 
+    /// Emits a cutting move, adding the feedrate if this stroke hasn't set it yet.
+    fn push_cutting_move(&mut self, mut command: Command<'input>) {
+        if !self.feedrate_set {
+            command
+                .push(Field {
+                    letters: Cow::Borrowed("F"),
+                    value: Value::from(self.feedrate),
+                })
+                .expect("cutting moves accept a feedrate");
+            self.feedrate_set = true;
+        }
+        self.program.extend(command.into_token_iter());
+    }
+
     fn push_line_to(&mut self, to: Point) {
         let x = self.round(to.x);
         let y = self.round(to.y);
@@ -86,14 +108,7 @@ impl<'input> GCodeTurtle<'input> {
             return;
         }
         self.last_position = Some((x, y));
-        self.program.extend(
-            command!(LinearInterpolation {
-                X: x,
-                Y: y,
-                F: self.feedrate,
-            })
-            .into_token_iter(),
-        );
+        self.push_cutting_move(command!(LinearInterpolation { X: x, Y: y }));
     }
 
     fn push_circular_interpolation(&mut self, svg_arc: SvgArc) {
@@ -118,34 +133,19 @@ impl<'input> GCodeTurtle<'input> {
 
         let r = self.round(svg_arc.radii.x);
         if r.is_zero() {
-            self.program.extend(
-                command!(LinearInterpolation {
-                    X: x,
-                    Y: y,
-                    F: self.feedrate,
-                })
-                .into_token_iter(),
-            );
+            self.push_cutting_move(command!(LinearInterpolation { X: x, Y: y }));
         } else if svg_arc.flags.sweep {
-            self.program.extend(
-                command!(CounterclockwiseCircularInterpolation {
-                    X: x,
-                    Y: y,
-                    R: r,
-                    F: self.feedrate,
-                })
-                .into_token_iter(),
-            );
+            self.push_cutting_move(command!(CounterclockwiseCircularInterpolation {
+                X: x,
+                Y: y,
+                R: r,
+            }));
         } else {
-            self.program.extend(
-                command!(ClockwiseCircularInterpolation {
-                    X: x,
-                    Y: y,
-                    R: r,
-                    F: self.feedrate,
-                })
-                .into_token_iter(),
-            );
+            self.push_cutting_move(command!(ClockwiseCircularInterpolation {
+                X: x,
+                Y: y,
+                R: r,
+            }));
         }
     }
 
@@ -214,6 +214,8 @@ impl Turtle for GCodeTurtle<'_> {
             self.last_position = Some(start_pos);
         }
         self.tool_on();
+        // The tool on sequence or another program may have changed the feedrate since the last stroke.
+        self.feedrate_set = false;
 
         for command in stroke.into_commands() {
             match command {
