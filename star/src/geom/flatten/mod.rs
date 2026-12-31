@@ -411,14 +411,11 @@ impl Flatten for Arc {
 
         if arc.is_circular() {
             let steps = finite_step_count(sweep.abs() / min_step);
-            let mut points = Vec::with_capacity(usize::try_from(steps).unwrap_or(0));
             let inv_steps = 1.0 / f64::from(steps);
-            for i in 1..steps {
-                let angle = arc.start_angle.radians + sweep * f64::from(i) * inv_steps;
-                points.push(sample_angle(angle));
-            }
-            points.push(arc.end());
-            return points;
+            return (1..steps)
+                .map(|i| sample_angle(arc.start_angle.radians + sweep * f64::from(i) * inv_steps))
+                .chain(core::iter::once(arc.end()))
+                .collect();
         }
 
         // Eccentric ellipse: march from `start_angle` with local curvature-predicted `dθ`,
@@ -512,17 +509,18 @@ pub(in crate::geom) mod tests {
         ref_pts: &[(f64, Point)],
         query: Point,
     ) -> f64 {
-        let mut chord_dists: Vec<f64> = Vec::with_capacity(ref_pts.len().saturating_sub(1));
         let mut best = f64::INFINITY;
         let mut ref_span = 0.0_f64;
-        for pair in ref_pts.array_windows::<2>() {
-            let [(_, p0), (_, p1)] = *pair;
-            ref_span = ref_span.max((p1 - p0).length());
-            let seg = LineSegment { from: p0, to: p1 };
-            let d = (seg.closest_point(query) - query).length();
-            best = best.min(d);
-            chord_dists.push(d);
-        }
+        let chord_dists: Vec<f64> = ref_pts
+            .array_windows::<2>()
+            .map(|&[(_, p0), (_, p1)]| {
+                ref_span = ref_span.max((p1 - p0).length());
+                let seg = LineSegment { from: p0, to: p1 };
+                let d = (seg.closest_point(query) - query).length();
+                best = best.min(d);
+                d
+            })
+            .collect();
         const INV_PHI: f64 = 0.618_033_988_749_894_9;
         let threshold = best * 2.0 + 1e-6 * ref_span;
         let mut min_dist = f64::INFINITY;
@@ -540,10 +538,10 @@ pub(in crate::geom) mod tests {
             }
             let start = best_idx.saturating_sub(1);
             let end = (best_idx + 1).min(last_idx);
-            for idx in start..=end {
-                let Some(&[(mut lo, _), (mut hi, _)]) = ref_pts.get(idx..idx + 2) else {
-                    continue;
-                };
+            let Some(window_slice) = ref_pts.get(start..=end + 1) else {
+                continue;
+            };
+            for &[(mut lo, _), (mut hi, _)] in window_slice.array_windows::<2>() {
                 let mut left = hi - INV_PHI * (hi - lo);
                 let mut right = lo + INV_PHI * (hi - lo);
                 let mut f_left = (curve.sample(left) - query).length();
@@ -580,15 +578,12 @@ pub(in crate::geom) mod tests {
     ) -> f64 {
         const MIN_SAMPLES: usize = 200;
         const MAX_REVERSE_CHECKS: usize = 256;
-        let ref_samples = u32::try_from(pts.len().clamp(MIN_SAMPLES, 1000)).unwrap_or(1000);
+        let ref_samples =
+            u32::try_from(pts.len().clamp(MIN_SAMPLES, 1000)).expect("clamped <= 1000 fits in u32");
         let mut ts: Vec<f64> = (0..=ref_samples)
             .map(|step| f64::from(step) / f64::from(ref_samples))
+            .chain(extra_ts.iter().copied().filter(|t| (0.0..=1.0).contains(t)))
             .collect();
-        for &t in extra_ts {
-            if (0.0..=1.0).contains(&t) {
-                ts.push(t);
-            }
-        }
         ts.sort_by(f64::total_cmp);
         ts.dedup();
         let ref_pts: Vec<(f64, Point)> = ts.into_iter().map(|t| (t, curve.sample(t))).collect();
@@ -653,15 +648,10 @@ pub(in crate::geom) mod tests {
             reason = "test arc angles stay within a few turns, so k_min/k_max fit easily in i32"
         )]
         let k_max = (hi / core::f64::consts::FRAC_PI_2).floor() as i32;
-        let mut ts = Vec::new();
-        for k in k_min..=k_max {
-            let theta = f64::from(k) * core::f64::consts::FRAC_PI_2;
-            let t = (theta - start) / sweep;
-            if t > 0.0 && t < 1.0 {
-                ts.push(t);
-            }
-        }
-        ts
+        (k_min..=k_max)
+            .map(|k| (f64::from(k) * core::f64::consts::FRAC_PI_2 - start) / sweep)
+            .filter(|&t| t > 0.0 && t < 1.0)
+            .collect()
     }
 
     /// Returns the parabola apex parameter `t ∈ (0, 1)` for a quadratic Bézier (if any),
@@ -682,25 +672,27 @@ pub(in crate::geom) mod tests {
 
     /// Returns critical parameters `t ∈ (0, 1)` (inflections and coordinate extrema) for a CBS.
     pub(super) fn cbs_critical_ts(cbs: &super::CubicBezierSegment) -> Vec<f64> {
-        let mut ts: Vec<f64> = cbs.inflections().into_iter().collect();
-        for (p0, p1, p2, p3) in [
-            (cbs.from.x, cbs.ctrl1.x, cbs.ctrl2.x, cbs.to.x),
-            (cbs.from.y, cbs.ctrl1.y, cbs.ctrl2.y, cbs.to.y),
-        ] {
-            let d0 = p1 - p0;
-            let d1 = p2 - p1;
-            let d2 = p3 - p2;
-            for t in crate::geom::curves::roots::solve_quadratic(
-                (d2 - d1) - (d1 - d0),
-                2.0 * (d1 - d0),
-                d0,
-            ) {
-                if t > 0.0 && t < 1.0 {
-                    ts.push(t);
-                }
-            }
-        }
-        ts
+        cbs.inflections()
+            .into_iter()
+            .chain(
+                [
+                    (cbs.from.x, cbs.ctrl1.x, cbs.ctrl2.x, cbs.to.x),
+                    (cbs.from.y, cbs.ctrl1.y, cbs.ctrl2.y, cbs.to.y),
+                ]
+                .into_iter()
+                .flat_map(|(p0, p1, p2, p3)| {
+                    let d0 = p1 - p0;
+                    let d1 = p2 - p1;
+                    let d2 = p3 - p2;
+                    crate::geom::curves::roots::solve_quadratic(
+                        (d2 - d1) - (d1 - d0),
+                        2.0 * (d1 - d0),
+                        d0,
+                    )
+                })
+                .filter(|&t| t > 0.0 && t < 1.0),
+            )
+            .collect()
     }
 
     #[hegel::test]
@@ -712,7 +704,7 @@ pub(in crate::geom) mod tests {
         let q_pts = Flatten::flattened(&qbs, tolerance);
         tc.event_value(
             "flatten/quad_pts",
-            f64::from(u32::try_from(q_pts.len()).unwrap_or(u32::MAX)),
+            f64::from(u32::try_from(q_pts.len()).expect("test polyline length fits in u32")),
         );
         assert_eq!(q_pts.last().copied(), Some(qbs.to));
         let q_err = max_polyline_deviation_with_ts(&qbs, &q_pts, &qbs_apex_ts(&qbs));
@@ -725,7 +717,7 @@ pub(in crate::geom) mod tests {
         let c_pts = Flatten::flattened(&cbs, tolerance);
         tc.event_value(
             "flatten/cubic_pts",
-            f64::from(u32::try_from(c_pts.len()).unwrap_or(u32::MAX)),
+            f64::from(u32::try_from(c_pts.len()).expect("test polyline length fits in u32")),
         );
         assert_eq!(c_pts.last().copied(), Some(cbs.to));
         let c_err = max_polyline_deviation_with_ts(&cbs, &c_pts, &cbs_critical_ts(&cbs));
@@ -751,7 +743,7 @@ pub(in crate::geom) mod tests {
         assert!(a_pts.len() < 50_000 && q_pts.len() < 50_000 && c_pts.len() < 50_000);
         tc.event_value(
             "flatten/arc_pts",
-            f64::from(u32::try_from(a_pts.len()).unwrap_or(u32::MAX)),
+            f64::from(u32::try_from(a_pts.len()).expect("test polyline length fits in u32")),
         );
         assert_eq!(a_pts.last().copied(), Some(arc.end()));
         let axis_ts = arc_axis_ts(&arc);
@@ -921,7 +913,7 @@ pub(in crate::geom) mod tests {
                     let uniform_steps = usize::try_from(super::finite_step_count(
                         norm.sweep_angle.radians.abs() / min_step,
                     ))
-                    .unwrap_or(usize::MAX);
+                    .expect("u32 step count fits in usize");
                     assert!(
                         pts.len() <= uniform_steps + 2,
                         "adaptive marching ({}) exceeded uniform steps ({uniform_steps}) on {arc:?}",

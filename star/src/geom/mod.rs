@@ -172,13 +172,11 @@ mod tests {
             (seg_from(first) - from_s).length() <= eps && (seg_to(last) - to_s).length() <= eps,
             "flattened_with_arcs endpoints drifted at s={scale:e} for {orig:?}"
         );
-        for w in segs_s.windows(2) {
-            if let [a, b] = w {
-                assert!(
-                    (seg_to(a) - seg_from(b)).length() <= eps,
-                    "flattened_with_arcs discontinuity at s={scale:e} for {orig:?}"
-                );
-            }
+        for [a, b] in segs_s.array_windows::<2>() {
+            assert!(
+                (seg_to(a) - seg_from(b)).length() <= eps,
+                "flattened_with_arcs discontinuity at s={scale:e} for {orig:?}"
+            );
         }
         let dev = approx_max_deviation_with_ts(scaled, &segs_s, &[]);
         assert!(

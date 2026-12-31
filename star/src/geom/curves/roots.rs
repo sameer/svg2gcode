@@ -214,6 +214,38 @@ fn bracket_ray<S: Scalar>(eval: impl Fn(S) -> S, start: S, dir: S) -> Bracket<S>
     }
 }
 
+/// A partition point `x` together with its polynomial value `p(x)` and whether either adjacent
+/// subinterval already bracketed a sign-change root touching `x`.
+struct BracketSample<S> {
+    x: S,
+    val: S,
+    crossed: bool,
+}
+
+/// Solves every adjacent sign-change bracket across sorted `samples`, marking both endpoints
+/// of each crossing interval as `crossed` so tangential-root checks do not re-emit them.
+fn solve_adjacent_crossings<S: Scalar>(
+    samples: &mut [BracketSample<S>],
+    eval: impl Fn(S) -> S,
+    deriv: impl Fn(S) -> S,
+    mut push_root: impl FnMut(S),
+) {
+    let mut tail = samples;
+    while let Some((left, rest)) = tail.split_first_mut() {
+        let Some(right) = rest.first_mut() else {
+            break;
+        };
+        if (left.val > S::ZERO && right.val < S::ZERO)
+            || (left.val < S::ZERO && right.val > S::ZERO)
+        {
+            left.crossed = true;
+            right.crossed = true;
+            push_root(solve_bracket(&eval, &deriv, left.x, right.x));
+        }
+        tail = rest;
+    }
+}
+
 /// Solves `eval(t) = 0` on `[lo, hi]` given sorted strictly-interior derivative extrema
 /// `interior_extrema ⊂ (lo, hi)` (Yuksel 2022 bounded-interval Rolle partitioning).
 /// `eval_abs(t)` evaluates the Horner running-error scale `∑ |c_k| · |t|^k` on the normalized
@@ -227,40 +259,29 @@ fn solve_bounded_intervals<S: Scalar>(
     interior_extrema: &[S],
     mut push_root: impl FnMut(S),
 ) {
-    let mut pts = SmallVec::<[S; 5]>::new();
-    pts.push(lo);
-    pts.extend(
-        interior_extrema
-            .iter()
-            .copied()
-            .filter(|&e| e > lo && e < hi),
-    );
-    pts.push(hi);
+    let mut samples: SmallVec<[BracketSample<S>; 5]> = core::iter::once(lo)
+        .chain(
+            interior_extrema
+                .iter()
+                .copied()
+                .filter(|&e| e > lo && e < hi),
+        )
+        .chain(core::iter::once(hi))
+        .map(|x| BracketSample {
+            x,
+            val: eval(x),
+            crossed: false,
+        })
+        .collect();
 
-    let vals: SmallVec<[S; 5]> = pts.iter().map(|&x| eval(x)).collect();
-    let mut crossed: SmallVec<[bool; 5]> = SmallVec::from_elem(false, pts.len());
+    solve_adjacent_crossings(&mut samples, &eval, &deriv, &mut push_root);
 
-    for i in 0..pts.len().saturating_sub(1) {
-        if let (Some(&p1), Some(&p2), Some(&v1), Some(&v2)) =
-            (pts.get(i), pts.get(i + 1), vals.get(i), vals.get(i + 1))
-            && ((v1 > S::ZERO && v2 < S::ZERO) || (v1 < S::ZERO && v2 > S::ZERO))
-        {
-            if let Some(c) = crossed.get_mut(i) {
-                *c = true;
-            }
-            if let Some(c) = crossed.get_mut(i + 1) {
-                *c = true;
-            }
-            push_root(solve_bracket(&eval, &deriv, p1, p2));
-        }
-    }
-
-    let last = pts.len().saturating_sub(1);
-    for (i, ((&pt, &v), &was_crossed)) in pts.iter().zip(&vals).zip(&crossed).enumerate() {
-        if was_crossed {
+    let last = samples.len().saturating_sub(1);
+    for (i, sample) in samples.iter().enumerate() {
+        if sample.crossed {
             continue;
         }
-        let scale = eval_abs(pt).max(S::ONE);
+        let scale = eval_abs(sample.x).max(S::ONE);
         // Boundary endpoints `lo`/`hi` are exact (only Horner evaluation roundoff `<= DEGENERATE_COEFF_TOL`),
         // whereas interior critical points have `O(ε^(1/3))` location uncertainty (`<= NORMALIZED_ZERO_TOL`).
         let tol = if i == 0 || i == last {
@@ -268,8 +289,8 @@ fn solve_bounded_intervals<S: Scalar>(
         } else {
             S::NORMALIZED_ZERO_TOL * scale
         };
-        if v.abs() <= tol {
-            push_root(pt);
+        if sample.val.abs() <= tol {
+            push_root(sample.x);
         }
     }
 }
@@ -578,53 +599,39 @@ pub(in crate::geom) fn solve_quartic<S: Scalar>(
     let mut extrema = solve_cubic(d3, d2, d1, c1);
     extrema.sort_by(S::total_cmp);
 
-    let vals: SmallVec<[S; 3]> = extrema.iter().map(|&e| eval(e)).collect();
-    let mut crossed: SmallVec<[bool; 3]> = SmallVec::from_elem(false, extrema.len());
+    let mut samples: SmallVec<[BracketSample<S>; 3]> = extrema
+        .into_iter()
+        .map(|x| BracketSample {
+            x,
+            val: eval(x),
+            crossed: false,
+        })
+        .collect();
 
-    if let (Some(&first), Some(&v_first)) = (extrema.first(), vals.first())
-        && v_first < S::ZERO
+    if let Some(first) = samples.first_mut()
+        && first.val < S::ZERO
     {
-        if let Some(c) = crossed.first_mut() {
-            *c = true;
-        }
-        let bracket = bracket_ray(eval, first, -S::ONE);
+        first.crossed = true;
+        let bracket = bracket_ray(eval, first.x, -S::ONE);
         push_root(solve_bracket(eval, deriv, bracket.lo, bracket.hi));
     }
 
-    for i in 0..extrema.len().saturating_sub(1) {
-        if let (Some(&e1), Some(&e2), Some(&v1), Some(&v2)) = (
-            extrema.get(i),
-            extrema.get(i + 1),
-            vals.get(i),
-            vals.get(i + 1),
-        ) && ((v1 > S::ZERO && v2 < S::ZERO) || (v1 < S::ZERO && v2 > S::ZERO))
-        {
-            if let Some(c) = crossed.get_mut(i) {
-                *c = true;
-            }
-            if let Some(c) = crossed.get_mut(i + 1) {
-                *c = true;
-            }
-            push_root(solve_bracket(eval, deriv, e1, e2));
-        }
-    }
+    solve_adjacent_crossings(&mut samples, eval, deriv, &mut push_root);
 
-    if let (Some(&last), Some(&v_last)) = (extrema.last(), vals.last())
-        && v_last < S::ZERO
+    if let Some(last) = samples.last_mut()
+        && last.val < S::ZERO
     {
-        if let Some(c) = crossed.last_mut() {
-            *c = true;
-        }
-        let bracket = bracket_ray(eval, last, S::ONE);
+        last.crossed = true;
+        let bracket = bracket_ray(eval, last.x, S::ONE);
         push_root(solve_bracket(eval, deriv, bracket.lo, bracket.hi));
     }
 
     // Only emit an extremum as a tangential (even-multiplicity) root if neither adjacent
     // interval already crossed zero there.
-    for ((&ext, &v), &was_crossed) in extrema.iter().zip(&vals).zip(&crossed) {
-        let tol = S::NORMALIZED_ZERO_TOL * eval_abs(ext).max(S::ONE);
-        if !was_crossed && v.abs() <= tol {
-            push_root(ext);
+    for sample in &samples {
+        let tol = S::NORMALIZED_ZERO_TOL * eval_abs(sample.x).max(S::ONE);
+        if !sample.crossed && sample.val.abs() <= tol {
+            push_root(sample.x);
         }
     }
 
@@ -645,13 +652,25 @@ const BINOM: [[u32; 10]; 10] = [
     [1, 9, 36, 84, 126, 126, 84, 36, 9, 1],
 ];
 
+/// Performs one in-place de Casteljau reduction `active[i] = combine(active[i], active[i + 1])`
+/// and returns the shortened prefix without the trailing element.
 #[inline]
-fn binom(n: usize, k: usize) -> u32 {
-    BINOM
-        .get(n)
-        .and_then(|row| row.get(k))
-        .copied()
-        .unwrap_or(0)
+pub(in crate::geom) fn de_casteljau_step<T: Copy>(
+    active: &mut [T],
+    combine: impl Fn(T, T) -> T,
+) -> &mut [T] {
+    let mut tail = &mut *active;
+    while let [slot, rest @ ..] = tail {
+        let &[next, ..] = &*rest else {
+            break;
+        };
+        *slot = combine(*slot, next);
+        tail = rest;
+    }
+    match active {
+        [init @ .., _] => init,
+        [] => &mut [],
+    }
 }
 
 /// Evaluates a Bernstein polynomial of degree `coeffs.len() - 1 <= 9` at `t` via de Casteljau,
@@ -663,33 +682,27 @@ pub(in crate::geom) fn eval_bernstein<S: Scalar>(coeffs: &[S], t: S) -> S {
         "eval_bernstein supports degree <= 9, got {}",
         n - 1
     );
-    if n == 0 {
-        return S::ZERO;
-    }
+    let (&first, &last) = match coeffs {
+        [] => return S::ZERO,
+        [c] => return *c,
+        [first, .., last] => (first, last),
+    };
     if t == S::ZERO {
-        return coeffs.first().copied().unwrap_or(S::ZERO);
+        return first;
     }
     if t == S::ONE {
-        return coeffs.last().copied().unwrap_or(S::ZERO);
+        return last;
     }
     let one_minus_t = S::ONE - t;
-    let mut work = [S::ZERO; 10];
-    let len = n.min(10);
-    if let Some(dst) = work.get_mut(..len)
-        && let Some(src) = coeffs.get(..len)
-    {
-        dst.copy_from_slice(src);
+    let mut work: SmallVec<[S; 10]> = SmallVec::from_slice(coeffs);
+    let mut active = work.as_mut_slice();
+    while active.len() > 1 {
+        active = de_casteljau_step(active, |a, b| a.lerp_with_complement(b, t, one_minus_t));
     }
-    for level in 1..len {
-        for i in 0..(len - level) {
-            if let (Some(&a), Some(&b)) = (work.get(i), work.get(i + 1))
-                && let Some(slot) = work.get_mut(i)
-            {
-                *slot = a.lerp_with_complement(b, t, one_minus_t);
-            }
-        }
-    }
-    work[0]
+    let [val] = *active else {
+        return S::ZERO;
+    };
+    val
 }
 
 /// Evaluates both `p(t)` and `p'(t)` of a Bernstein polynomial (`coeffs.len() in 2..=10`) in a
@@ -700,36 +713,26 @@ fn eval_bernstein_and_deriv<S: Scalar>(coeffs: &[S], t: S) -> (S, S) {
         (2..=10).contains(&n),
         "eval_bernstein_and_deriv expects degree in 1..=9, got len {n}"
     );
-    let len = n.min(10);
-    let deg = f64::from(u32::try_from(len - 1).unwrap_or(9));
-    if t == S::ZERO {
-        let c0 = coeffs.first().copied().unwrap_or(S::ZERO);
-        let c1 = coeffs.get(1).copied().unwrap_or(c0);
-        return (c0, (c1 - c0).mul_f64(deg));
-    }
-    if t == S::ONE {
-        let cn = coeffs.get(len - 1).copied().unwrap_or(S::ZERO);
-        let cn_prev = coeffs.get(len - 2).copied().unwrap_or(cn);
-        return (cn, (cn - cn_prev).mul_f64(deg));
+    let Ok(deg_u32) = u32::try_from(n.saturating_sub(1)) else {
+        return (S::ZERO, S::ZERO);
+    };
+    let deg = f64::from(deg_u32);
+    match *coeffs {
+        [] => return (S::ZERO, S::ZERO),
+        [c0] => return (c0, S::ZERO),
+        [c0, c1, ..] if t == S::ZERO => return (c0, (c1 - c0).mul_f64(deg)),
+        [.., cn_prev, cn] if t == S::ONE => return (cn, (cn - cn_prev).mul_f64(deg)),
+        _ => {}
     }
     let one_minus_t = S::ONE - t;
-    let mut work = [S::ZERO; 10];
-    if let Some(dst) = work.get_mut(..len)
-        && let Some(src) = coeffs.get(..len)
-    {
-        dst.copy_from_slice(src);
+    let mut work: SmallVec<[S; 10]> = SmallVec::from_slice(coeffs);
+    let mut active = work.as_mut_slice();
+    while active.len() > 2 {
+        active = de_casteljau_step(active, |a, b| a.lerp_with_complement(b, t, one_minus_t));
     }
-    for level in 1..(len - 1) {
-        for i in 0..(len - level) {
-            if let (Some(&a), Some(&b)) = (work.get(i), work.get(i + 1))
-                && let Some(slot) = work.get_mut(i)
-            {
-                *slot = a.lerp_with_complement(b, t, one_minus_t);
-            }
-        }
-    }
-    let a = work[0];
-    let b = work[1];
+    let [a, b] = *active else {
+        return (S::ZERO, S::ZERO);
+    };
     (
         a.lerp_with_complement(b, t, one_minus_t),
         (b - a).mul_f64(deg),
@@ -738,27 +741,19 @@ fn eval_bernstein_and_deriv<S: Scalar>(coeffs: &[S], t: S) -> (S, S) {
 
 /// Splits a Bernstein polynomial on `[0, 1]` at `t = 0.5` via exact de Casteljau subdivision.
 fn split_bernstein_half<S: Scalar>(coeffs: &[S]) -> (SmallVec<[S; 10]>, SmallVec<[S; 10]>) {
-    let n = coeffs.len();
     let mut work: SmallVec<[S; 10]> = SmallVec::from_slice(coeffs);
-    let mut left: SmallVec<[S; 10]> = SmallVec::with_capacity(n);
-    let mut right: SmallVec<[S; 10]> = SmallVec::from_elem(S::ZERO, n);
-
-    for level in 0..n {
-        if let Some(&first) = work.first() {
-            left.push(first);
-        }
-        if let Some(&last) = work.get(n - 1 - level)
-            && let Some(slot) = right.get_mut(n - 1 - level)
-        {
-            *slot = last;
-        }
-        for i in 0..(n - 1 - level) {
-            if let (Some(&a), Some(&b)) = (work.get(i), work.get(i + 1))
-                && let Some(slot) = work.get_mut(i)
-            {
-                *slot = a.midpoint(b);
-            }
-        }
+    let mut left: SmallVec<[S; 10]> = SmallVec::from_elem(S::ZERO, coeffs.len());
+    let mut right: SmallVec<[S; 10]> = SmallVec::from_elem(S::ZERO, coeffs.len());
+    let mut active = work.as_mut_slice();
+    for (l_slot, r_slot) in left.iter_mut().zip(right.iter_mut().rev()) {
+        let (first, last) = match *active {
+            [only] => (only, only),
+            [first, .., last] => (first, last),
+            [] => break,
+        };
+        *l_slot = first;
+        *r_slot = last;
+        active = de_casteljau_step(active, S::midpoint);
     }
     (left, right)
 }
@@ -772,23 +767,29 @@ pub(in crate::geom) fn bernstein_mul<S: Scalar>(lhs: &[S], rhs: &[S]) -> SmallVe
     let deg_a = lhs.len() - 1;
     let deg_b = rhs.len() - 1;
     let deg = deg_a + deg_b;
+    let (Some(row_a), Some(row_b), Some(row_d)) =
+        (BINOM.get(deg_a), BINOM.get(deg_b), BINOM.get(deg))
+    else {
+        debug_assert!(
+            deg < BINOM.len(),
+            "bernstein_mul supports combined degree <= {}, got {deg}",
+            BINOM.len() - 1
+        );
+        return SmallVec::new();
+    };
     let mut out: SmallVec<[S; 10]> = SmallVec::from_elem(S::ZERO, deg + 1);
-    for (i, &ai) in lhs.iter().enumerate() {
-        let cm_i = binom(deg_a, i);
-        for (j, &bj) in rhs.iter().enumerate() {
-            if let Some(slot) = out.get_mut(i + j) {
-                let prod = ai * bj;
-                let w = cm_i * binom(deg_b, j);
-                *slot = if w == 1 {
-                    *slot + prod
-                } else {
-                    *slot + prod.mul_f64(f64::from(w))
-                };
-            }
+    for (i, (&ai, &cm_i)) in lhs.iter().zip(row_a).enumerate() {
+        for (slot, (&bj, &cn_j)) in out.iter_mut().skip(i).zip(rhs.iter().zip(row_b)) {
+            let prod = ai * bj;
+            let w = cm_i * cn_j;
+            *slot = if w == 1 {
+                *slot + prod
+            } else {
+                *slot + prod.mul_f64(f64::from(w))
+            };
         }
     }
-    for (k, slot) in out.iter_mut().enumerate() {
-        let coeff = binom(deg, k);
+    for (slot, &coeff) in out.iter_mut().zip(row_d) {
         if coeff > 1 {
             *slot = slot.div_small_u32(coeff);
         }
@@ -799,34 +800,31 @@ pub(in crate::geom) fn bernstein_mul<S: Scalar>(lhs: &[S], rhs: &[S]) -> SmallVe
 /// Degree-elevates a Bernstein polynomial to `target_deg` (`>= coeffs.len() - 1`).
 pub(in crate::geom) fn bernstein_elevate<S: Scalar>(
     coeffs: &[S],
-    target_deg: usize,
+    target_deg: u32,
 ) -> SmallVec<[S; 10]> {
+    let (&first, &last) = match coeffs {
+        [] => return SmallVec::new(),
+        [only] => (only, only),
+        [first, .., last] => (first, last),
+    };
     let mut cur: SmallVec<[S; 10]> = SmallVec::from_slice(coeffs);
-    if cur.is_empty() {
+    let Ok(mut cur_deg) = u32::try_from(cur.len() - 1) else {
         return cur;
-    }
-    while cur.len() - 1 < target_deg {
-        let d = cur.len() - 1;
-        let denom = u32::try_from(d + 1).unwrap_or(u32::MAX);
-        let mut scaled = SmallVec::<[S; 10]>::with_capacity(d + 1);
-        for &c in &cur {
-            scaled.push(c.div_small_u32(denom));
-        }
-        let mut next = SmallVec::with_capacity(d + 2);
-        if let Some(&first) = cur.first() {
-            next.push(first);
-        }
-        for k in 1..=d {
-            if let (Some(&prev), Some(&curr)) = (scaled.get(k - 1), scaled.get(k))
-                && let Ok(k_u32) = u32::try_from(k)
-            {
-                next.push(curr.mul_f64(f64::from(denom - k_u32)) + prev.mul_f64(f64::from(k_u32)));
-            }
-        }
-        if let Some(&last) = cur.last() {
-            next.push(last);
-        }
-        cur = next;
+    };
+    while cur_deg < target_deg {
+        let denom = cur_deg + 1;
+        let scaled: SmallVec<[S; 10]> = cur.iter().map(|&c| c.div_small_u32(denom)).collect();
+        cur = core::iter::once(first)
+            .chain(
+                (1_u32..)
+                    .zip(scaled.array_windows::<2>())
+                    .map(|(k_u32, &[prev, curr])| {
+                        curr.mul_f64(f64::from(denom - k_u32)) + prev.mul_f64(f64::from(k_u32))
+                    }),
+            )
+            .chain(core::iter::once(last))
+            .collect();
+        cur_deg = denom;
     }
     cur
 }
@@ -926,15 +924,13 @@ pub(in crate::geom) fn solve_bernstein_on_unit_interval<S: Scalar>(
         av <= S::NORMALIZED_ZERO_TOL && moves_away && ad <= S::TWO * S::NORMALIZED_ZERO_TOL.sqrt()
     };
 
-    if let Some(&first) = norm.first()
-        && is_endpoint_root(first, eval_and_deriv(S::ZERO).1, false)
-    {
-        push_root(S::ZERO);
-    }
-    if let Some(&last) = norm.last()
-        && is_endpoint_root(last, eval_and_deriv(S::ONE).1, true)
-    {
-        push_root(S::ONE);
+    if let &[first, .., last] = norm.as_slice() {
+        if is_endpoint_root(first, eval_and_deriv(S::ZERO).1, false) {
+            push_root(S::ZERO);
+        }
+        if is_endpoint_root(last, eval_and_deriv(S::ONE).1, true) {
+            push_root(S::ONE);
+        }
     }
 
     struct BernsteinSpan<S> {
@@ -942,22 +938,18 @@ pub(in crate::geom) fn solve_bernstein_on_unit_interval<S: Scalar>(
         hi: S,
         coeffs: SmallVec<[S; 10]>,
     }
-    let mut stack: SmallVec<[BernsteinSpan<S>; 64]> = SmallVec::new();
-    stack.push(BernsteinSpan {
+    let mut stack: SmallVec<[BernsteinSpan<S>; 64]> = SmallVec::from_iter([BernsteinSpan {
         lo: S::ZERO,
         hi: S::ONE,
         coeffs: norm.clone(),
-    });
+    }]);
 
     const GOLDEN_RATIO_CONJUGATE: f64 = 0.618_033_988_749_894_9;
 
     let inv_phi = S::from_f64(GOLDEN_RATIO_CONJUGATE);
 
     while let Some(BernsteinSpan { lo, hi, coeffs: b }) = stack.pop() {
-        let Some(&b0) = b.first() else {
-            continue;
-        };
-        let Some(&bn) = b.last() else {
+        let &[b0, .., bn] = b.as_slice() else {
             continue;
         };
         let variations = sign_variations(&b);
@@ -971,16 +963,13 @@ pub(in crate::geom) fn solve_bernstein_on_unit_interval<S: Scalar>(
             // Check derivative sign variations first: if p is monotonic on [lo, hi] (even on a
             // flat tail like (1 - t)^9 near 1.0), only the endpoint can be a root; if p has a
             // unique extremum (e.g. (t - r)^4), bisect p'(t) = 0 directly without subdividing.
-            let mut db = SmallVec::<[S; 9]>::new();
-            for &[a, c] in b.array_windows::<2>() {
-                db.push(c - a);
-            }
+            let db: SmallVec<[S; 9]> = b.array_windows::<2>().map(|&[a, c]| c - a).collect();
             let d_vars = sign_variations(&db);
             if d_vars == 0 {
                 continue;
             }
             if d_vars == 1
-                && let (Some(&d0), Some(&dn)) = (db.first(), db.last())
+                && let &[d0, .., dn] = db.as_slice()
                 && d0 * dn < S::ZERO
             {
                 // Bisect the local subdivided Bernstein derivative `db` directly on `s ∈ [0, 1]`:
@@ -1178,26 +1167,24 @@ pub(in crate::geom) fn solve_bernstein_on_unit_interval<S: Scalar>(
     // above `deg`, so closely-spaced distinct simple roots are never merged prematurely.
     let deg = norm.len() - 1;
     while roots.len() > deg {
-        let mut best_pair = 0;
-        let mut best_mid_val = S::INFINITY;
-        for i in 0..roots.len() - 1 {
-            if let (Some(&a), Some(&b)) = (roots.get(i), roots.get(i + 1)) {
-                let v = eval(a.midpoint(b)).abs();
-                if v < best_mid_val {
-                    best_mid_val = v;
-                    best_pair = i;
-                }
-            }
-        }
-        if let (Some(&a), Some(&b)) = (roots.get(best_pair), roots.get(best_pair + 1)) {
-            let keep = if eval(b).abs() < eval(a).abs() { b } else { a };
-            if let Some(slot) = roots.get_mut(best_pair) {
-                *slot = keep;
-            }
-            roots.remove(best_pair + 1);
-        } else {
+        let Some((best_pair, &[a, b])) =
+            roots
+                .array_windows::<2>()
+                .enumerate()
+                .min_by(|&(_, &[a1, b1]), &(_, &[a2, b2])| {
+                    eval(a1.midpoint(b1))
+                        .abs()
+                        .total_cmp(&eval(a2.midpoint(b2)).abs())
+                })
+        else {
             break;
-        }
+        };
+        let drop_idx = if eval(b).abs() < eval(a).abs() {
+            best_pair
+        } else {
+            best_pair + 1
+        };
+        roots.remove(drop_idx);
     }
 
     roots
@@ -1241,10 +1228,7 @@ pub(in crate::geom) fn solve_bernstein_non_crossing_extrema<S: Scalar>(
 
     // Derivative coefficients `db[i] = b_{i+1} - b_i` (up to positive factor `deg`) and
     // second-derivative coefficients `ddb[i] = db[i+1] - db[i]` (up to `deg * (deg - 1)`).
-    let mut db_all = SmallVec::<[S; 9]>::with_capacity(n - 1);
-    for &[a, b] in coeffs.array_windows::<2>() {
-        db_all.push(b - a);
-    }
+    let db_all: SmallVec<[S; 9]> = coeffs.array_windows::<2>().map(|&[a, b]| b - a).collect();
     if sign_variations(&db_all) == 0 {
         return extrema;
     }
@@ -1255,10 +1239,7 @@ pub(in crate::geom) fn solve_bernstein_non_crossing_extrema<S: Scalar>(
     let db_norm: SmallVec<[S; 9]> = db_all.iter().map(|&c| c / db_max).collect();
     let eval_db_and_deriv = |t: S| eval_bernstein_and_deriv(&db_norm, t);
 
-    let mut ddb = SmallVec::<[S; 8]>::with_capacity(n - 2);
-    for &[a, b] in db_all.array_windows::<2>() {
-        ddb.push(b - a);
-    }
+    let ddb: SmallVec<[S; 8]> = db_all.array_windows::<2>().map(|&[a, b]| b - a).collect();
 
     let mut push_extremum = |u: S| {
         if !u.is_finite() {
@@ -1283,12 +1264,11 @@ pub(in crate::geom) fn solve_bernstein_non_crossing_extrema<S: Scalar>(
         hi: S,
         b: SmallVec<[S; 10]>,
     }
-    let mut stack: SmallVec<[ExtremaSpan<S>; 64]> = SmallVec::new();
-    stack.push(ExtremaSpan {
+    let mut stack: SmallVec<[ExtremaSpan<S>; 64]> = SmallVec::from_iter([ExtremaSpan {
         lo: S::ZERO,
         hi: S::ONE,
         b: SmallVec::from_slice(coeffs),
-    });
+    }]);
 
     while let Some(ExtremaSpan { lo, hi, b }) = stack.pop() {
         // 1. Exact Bernstein convex-hull prune: if all coefficients lie strictly above
@@ -1304,10 +1284,7 @@ pub(in crate::geom) fn solve_bernstein_non_crossing_extrema<S: Scalar>(
         }
 
         // 2. Monotonicity prune: a non-crossing extremum requires `p'` to change sign.
-        let mut db_sub = SmallVec::<[S; 9]>::with_capacity(b.len() - 1);
-        for &[a, c] in b.array_windows::<2>() {
-            db_sub.push(c - a);
-        }
+        let db_sub: SmallVec<[S; 9]> = b.array_windows::<2>().map(|&[a, c]| c - a).collect();
         let d_vars = sign_variations(&db_sub);
         if d_vars == 0 {
             continue;
@@ -1317,8 +1294,7 @@ pub(in crate::geom) fn solve_bernstein_non_crossing_extrema<S: Scalar>(
         //    with `max(b0, bn) > eval_tol`) and strict local minima below zero (`db: - -> +` with
         //    `min(b0, bn) < -eval_tol`) immediately; otherwise bracket-solve `db_norm = 0`.
         if d_vars == 1
-            && let (Some(&d0), Some(&dn), Some(&b0), Some(&bn)) =
-                (db_sub.first(), db_sub.last(), b.first(), b.last())
+            && let (&[d0, .., dn], &[b0, .., bn]) = (db_sub.as_slice(), b.as_slice())
             && d0 * dn < S::ZERO
         {
             if (d0 > S::ZERO && (b0 > S::BERNSTEIN_EVAL_TOL || bn > S::BERNSTEIN_EVAL_TOL))
@@ -1349,8 +1325,7 @@ pub(in crate::geom) fn solve_bernstein_non_crossing_extrema<S: Scalar>(
         let (left, right) = split_bernstein_half(&b);
         // Catch an exact extremum landing right on a dyadic split boundary `mid` (where both
         // halves become monotone and would be pruned by `d_vars == 0`).
-        if let (Some(&b_mid), Some(&l_prev), Some(&r_next)) =
-            (left.last(), left.get(left.len() - 2), right.get(1))
+        if let (&[.., l_prev, b_mid], &[_, r_next, ..]) = (left.as_slice(), right.as_slice())
             && b_mid.abs() <= abs_zero_tol
             && (b_mid - l_prev) * (r_next - b_mid) <= S::ZERO
         {
@@ -1408,9 +1383,7 @@ mod tests {
             let idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(N - 1));
             let sign = if tc.draw(gs::booleans()) { 1.0 } else { -1.0 };
             let val = sign * 10.0_f64.powf(tc.draw(coord(-9.0, 3.0)));
-            if let Some(slot) = coeffs.get_mut(idx) {
-                *slot = val;
-            }
+            *coeffs.get_mut(idx).expect("idx drawn in 0..N") = val;
             max_c = val.abs();
         }
         (coeffs, max_c)
@@ -1495,7 +1468,7 @@ mod tests {
         assert!(qroots.len() <= 2, "quadratic returned >2 roots: {qroots:?}");
         tc.event_value(
             "quadratic/arb_root_count",
-            f64::from(u32::try_from(qroots.len()).unwrap_or(u32::MAX)),
+            f64::from(u32::try_from(qroots.len()).expect("quadratic root count fits in u32")),
         );
         for &r in &qroots {
             let res = eval(r).abs();
@@ -1611,7 +1584,7 @@ mod tests {
         );
         tc.event_value(
             "cubic/arb_root_count",
-            f64::from(u32::try_from(croots.len()).unwrap_or(u32::MAX)),
+            f64::from(u32::try_from(croots.len()).expect("cubic root count fits in u32")),
         );
         for &r in &broots {
             assert!(
@@ -1764,7 +1737,7 @@ mod tests {
         );
         tc.event_value(
             "quartic/arb_root_count",
-            f64::from(u32::try_from(qroots.len()).unwrap_or(u32::MAX)),
+            f64::from(u32::try_from(qroots.len()).expect("quartic root count fits in u32")),
         );
         for &r in &broots {
             assert!(
@@ -1830,110 +1803,106 @@ mod tests {
     #[hegel::test]
     fn solve_bernstein_on_unit_interval_recovers_planted_roots_and_is_sound(tc: TestCase) {
         let scale = nonzero_scale(&tc, 0.1, 20.0);
-        let mut planted = smallvec::SmallVec::<[f64; 9]>::new();
-        let (deg, tol): (usize, f64) = match tc.draw(gs::integers::<u8>().min_value(0).max_value(4))
-        {
-            0 => {
-                // General degree 4, 6, or 9 with >= 2 roots in [0, 1] (and occasional double root).
-                let deg = match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
-                    0 => {
-                        tc.event("bernstein/deg4");
-                        4_usize
-                    }
-                    1 => {
-                        tc.event("bernstein/deg6");
-                        6_usize
-                    }
-                    _ => {
-                        tc.event("bernstein/deg9");
-                        9_usize
-                    }
-                };
-                let r0 = draw_unit_root(&tc, 0.0, 1.0);
-                planted.push(r0);
-                let r1 = if tc.draw(gs::booleans()) {
-                    tc.event("bernstein/planted_double_root");
-                    r0
-                } else {
-                    draw_unit_root(&tc, 0.0, 1.0)
-                };
-                planted.push(r1);
-                for _ in 2..deg {
-                    planted.push(tc.draw(coord(-1.5, 2.5)));
+        let (planted, deg, tol): (smallvec::SmallVec<[f64; 9]>, usize, f64) =
+            match tc.draw(gs::integers::<u8>().min_value(0).max_value(4)) {
+                0 => {
+                    // General degree 4, 6, or 9 with >= 2 roots in [0, 1] (and occasional double root).
+                    let deg = match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
+                        0 => {
+                            tc.event("bernstein/deg4");
+                            4_usize
+                        }
+                        1 => {
+                            tc.event("bernstein/deg6");
+                            6_usize
+                        }
+                        _ => {
+                            tc.event("bernstein/deg9");
+                            9_usize
+                        }
+                    };
+                    let r0 = draw_unit_root(&tc, 0.0, 1.0);
+                    let r1 = if tc.draw(gs::booleans()) {
+                        tc.event("bernstein/planted_double_root");
+                        r0
+                    } else {
+                        draw_unit_root(&tc, 0.0, 1.0)
+                    };
+                    let planted = [r0, r1]
+                        .into_iter()
+                        .chain((2..deg).map(|_| tc.draw(coord(-1.5, 2.5))))
+                        .collect();
+                    (planted, deg, 5e-3)
                 }
-                (deg, 5e-3)
-            }
-            1 => {
-                // Degree-8 with four distinct double roots in [0.05, 0.95] (stresses degree cap).
-                tc.event("bernstein/four_double_roots");
-                let r0 = tc.draw(coord(0.05, 0.25));
-                let r1 = tc.draw(coord(r0 + 0.05, 0.5));
-                let r2 = tc.draw(coord(r1 + 0.05, 0.75));
-                let r3 = tc.draw(coord(r2 + 0.05, 0.95));
-                for r in [r0, r1, r2, r3] {
-                    planted.push(r);
-                    planted.push(r);
+                1 => {
+                    // Degree-8 with four distinct double roots in [0.05, 0.95] (stresses degree cap).
+                    tc.event("bernstein/four_double_roots");
+                    let r0 = tc.draw(coord(0.05, 0.25));
+                    let r1 = tc.draw(coord(r0 + 0.05, 0.5));
+                    let r2 = tc.draw(coord(r1 + 0.05, 0.75));
+                    let r3 = tc.draw(coord(r2 + 0.05, 0.95));
+                    (
+                        [r0, r0, r1, r1, r2, r2, r3, r3].into_iter().collect(),
+                        8,
+                        5e-3,
+                    )
                 }
-                (8, 5e-3)
-            }
-            2 => {
-                // Degree-8 with two distinct quadruple roots (including dyadic 0.5 mid-splits
-                // that stress flat zero-band & mid-split extremum recovery).
-                tc.event("bernstein/two_quadruple_roots");
-                let (r0, r1) = if tc.draw(gs::booleans()) {
-                    (0.5, tc.draw(coord(0.6, 0.9)))
-                } else {
-                    let r0 = tc.draw(coord(0.1, 0.45));
-                    (r0, tc.draw(coord(r0 + 0.1, 0.9)))
-                };
-                for r in [r0, r1] {
-                    for _ in 0..4 {
-                        planted.push(r);
+                2 => {
+                    // Degree-8 with two distinct quadruple roots (including dyadic 0.5 mid-splits
+                    // that stress flat zero-band & mid-split extremum recovery).
+                    tc.event("bernstein/two_quadruple_roots");
+                    let (r0, r1) = if tc.draw(gs::booleans()) {
+                        (0.5, tc.draw(coord(0.6, 0.9)))
+                    } else {
+                        let r0 = tc.draw(coord(0.1, 0.45));
+                        (r0, tc.draw(coord(r0 + 0.1, 0.9)))
+                    };
+                    (
+                        core::iter::repeat_n(r0, 4)
+                            .chain(core::iter::repeat_n(r1, 4))
+                            .collect(),
+                        8,
+                        5e-3,
+                    )
+                }
+                3 => {
+                    // Tight positive double-root pair `(t - r1)²(t - r2)²` (`r2 - r1 ∈ [1e-8.5, 1e-6.5]`,
+                    // stressing `variations == 0` with `d_vars >= 2` narrow spans & sorted dedup) and
+                    // non-dyadic upper-half double root (`r ∈ (0.55, 0.95)` hitting 53-bit `db` ULP).
+                    if tc.draw(gs::booleans()) {
+                        tc.event("bernstein/tight_double_pair");
+                        let r0 = tc.draw(coord(0.15, 0.80));
+                        let gap = 10.0_f64.powf(tc.draw(coord(-8.5, -6.5)));
+                        let r1 = r0 + gap;
+                        ([r0, r0, r1, r1].into_iter().collect(), 4, 5e-3)
+                    } else {
+                        tc.event("bernstein/non_dyadic_upper_double");
+                        let r0 = tc.draw(coord(0.55, 0.95));
+                        let r2 = tc.draw(coord(-2.0, -0.5));
+                        let r3 = tc.draw(coord(1.5, 3.0));
+                        ([r0, r0, r2, r3].into_iter().collect(), 4, 5e-3)
                     }
                 }
-                (8, 5e-3)
-            }
-            3 => {
-                // Tight positive double-root pair `(t - r1)²(t - r2)²` (`r2 - r1 ∈ [1e-8.5, 1e-6.5]`,
-                // stressing `variations == 0` with `d_vars >= 2` narrow spans & sorted dedup) and
-                // non-dyadic upper-half double root (`r ∈ (0.55, 0.95)` hitting 53-bit `db` ULP).
-                if tc.draw(gs::booleans()) {
-                    tc.event("bernstein/tight_double_pair");
-                    let r0 = tc.draw(coord(0.15, 0.80));
-                    let gap = 10.0_f64.powf(tc.draw(coord(-8.5, -6.5)));
-                    for r in [r0, r0 + gap] {
-                        planted.push(r);
-                        planted.push(r);
-                    }
-                    (4, 5e-3)
-                } else {
-                    tc.event("bernstein/non_dyadic_upper_double");
-                    let r0 = tc.draw(coord(0.55, 0.95));
-                    planted.push(r0);
-                    planted.push(r0);
-                    planted.push(tc.draw(coord(-2.0, -0.5)));
-                    planted.push(tc.draw(coord(1.5, 3.0)));
-                    (4, 5e-3)
+                _ => {
+                    // Degree-9 with an octuple root + nearby simple root (including very close
+                    // separations down to `1e-6` stressing small-span recovery & dedup).
+                    tc.event("bernstein/octuple_plus_simple");
+                    let r0 = tc.draw(coord(0.15, 0.85));
+                    let delta = 10.0_f64.powf(tc.draw(coord(-6.0, -1.1)));
+                    let r1 = if tc.draw(gs::booleans()) {
+                        r0 + delta
+                    } else {
+                        r0 - delta
+                    };
+                    (
+                        core::iter::repeat_n(r0, 8)
+                            .chain(core::iter::once(r1))
+                            .collect(),
+                        9,
+                        2e-2,
+                    )
                 }
-            }
-            _ => {
-                // Degree-9 with an octuple root + nearby simple root (including very close
-                // separations down to `1e-6` stressing small-span recovery & dedup).
-                tc.event("bernstein/octuple_plus_simple");
-                let r0 = tc.draw(coord(0.15, 0.85));
-                let delta = 10.0_f64.powf(tc.draw(coord(-6.0, -1.1)));
-                let r1 = if tc.draw(gs::booleans()) {
-                    r0 + delta
-                } else {
-                    r0 - delta
-                };
-                for _ in 0..8 {
-                    planted.push(r0);
-                }
-                planted.push(r1);
-                (9, 2e-2)
-            }
-        };
+            };
 
         // Build exact Bernstein form of scale * prod(t - ri):
         // linear factor (t - r) in Bernstein basis on [0, 1] is [-r, 1 - r].
@@ -1992,7 +1961,7 @@ mod tests {
         let aroots = solve_bernstein_on_unit_interval(&arb);
         tc.event_value(
             "bernstein/arb_deg9_root_count",
-            f64::from(u32::try_from(aroots.len()).unwrap_or(u32::MAX)),
+            f64::from(u32::try_from(aroots.len()).expect("bernstein root count fits in u32")),
         );
         assert!(
             aroots.len() <= 9,
@@ -2282,43 +2251,44 @@ mod tests {
             // 3: DoubleDouble Bernstein degree 4/6/8/9 with simple, double, and quadruple roots.
             3 => {
                 let scale = dd(nonzero_scale(&tc, 0.1, 20.0));
-                let mut planted = smallvec::SmallVec::<[DoubleDouble; 9]>::new();
-                let (deg, tol) = match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
-                    0 => {
-                        tc.event("dd_roots/bernstein_distinct_deg9");
-                        let r0 = dd(draw_unit_root(&tc, 0.05, 0.30));
-                        let r1 = dd(draw_unit_root(&tc, 0.35, 0.65));
-                        let r2 = dd(draw_unit_root(&tc, 0.70, 0.95));
-                        planted.extend([r0, r1, r2]);
-                        for _ in 3..9 {
-                            planted.push(dd(tc.draw(coord(1.2, 2.5))));
+                let (planted, deg, tol): (smallvec::SmallVec<[DoubleDouble; 9]>, usize, f64) =
+                    match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
+                        0 => {
+                            tc.event("dd_roots/bernstein_distinct_deg9");
+                            let r0 = dd(draw_unit_root(&tc, 0.05, 0.30));
+                            let r1 = dd(draw_unit_root(&tc, 0.35, 0.65));
+                            let r2 = dd(draw_unit_root(&tc, 0.70, 0.95));
+                            let planted = [r0, r1, r2]
+                                .into_iter()
+                                .chain((3..9).map(|_| dd(tc.draw(coord(1.2, 2.5)))))
+                                .collect();
+                            (planted, 9_usize, 1e-24)
                         }
-                        (9_usize, 1e-24)
-                    }
-                    1 => {
-                        tc.event("dd_roots/bernstein_four_double_roots");
-                        let r0 = dd(tc.draw(coord(0.05, 0.25)));
-                        let r1 = dd(tc.draw(coord(r0.to_f64() + 0.05, 0.50)));
-                        let r2 = dd(tc.draw(coord(r1.to_f64() + 0.05, 0.75)));
-                        let r3 = dd(tc.draw(coord(r2.to_f64() + 0.05, 0.95)));
-                        for r in [r0, r1, r2, r3] {
-                            planted.push(r);
-                            planted.push(r);
+                        1 => {
+                            tc.event("dd_roots/bernstein_four_double_roots");
+                            let r0 = dd(tc.draw(coord(0.05, 0.25)));
+                            let r1 = dd(tc.draw(coord(r0.to_f64() + 0.05, 0.50)));
+                            let r2 = dd(tc.draw(coord(r1.to_f64() + 0.05, 0.75)));
+                            let r3 = dd(tc.draw(coord(r2.to_f64() + 0.05, 0.95)));
+                            (
+                                [r0, r0, r1, r1, r2, r2, r3, r3].into_iter().collect(),
+                                8,
+                                1e-5,
+                            )
                         }
-                        (8, 1e-5)
-                    }
-                    _ => {
-                        tc.event("dd_roots/bernstein_two_quadruple_roots");
-                        let r0 = dd(tc.draw(coord(0.1, 0.45)));
-                        let r1 = dd(tc.draw(coord(r0.to_f64() + 0.1, 0.9)));
-                        for r in [r0, r1] {
-                            for _ in 0..4 {
-                                planted.push(r);
-                            }
+                        _ => {
+                            tc.event("dd_roots/bernstein_two_quadruple_roots");
+                            let r0 = dd(tc.draw(coord(0.1, 0.45)));
+                            let r1 = dd(tc.draw(coord(r0.to_f64() + 0.1, 0.9)));
+                            (
+                                core::iter::repeat_n(r0, 4)
+                                    .chain(core::iter::repeat_n(r1, 4))
+                                    .collect(),
+                                8,
+                                5e-3,
+                            )
                         }
-                        (8, 5e-3)
-                    }
-                };
+                    };
                 let mut b = smallvec::SmallVec::<[DoubleDouble; 10]>::from_slice(&[scale]);
                 for &ri in &planted {
                     b = bernstein_mul(&b, &[-ri, DoubleDouble::ONE - ri]);

@@ -991,7 +991,7 @@ mod tests {
             _ => tc.event("isects/3+"),
         }
         tc.target_labelled(
-            f64::from(u32::try_from(orig.len()).unwrap_or(u32::MAX)),
+            f64::from(u32::try_from(orig.len()).expect("intersection count fits in u32")),
             "intersection_count",
         );
 
@@ -1598,7 +1598,7 @@ mod tests {
         assert_intersections_sound_and_distinct(&c1, &c2_planted, &isects, "planted/fwd");
         tc.event_value(
             "planted/total_intersections",
-            f64::from(u32::try_from(isects.len()).unwrap_or(u32::MAX)),
+            f64::from(u32::try_from(isects.len()).expect("intersection count fits in u32")),
         );
         let well_conditioned = !is_curved_arc(&c1)
             && !is_curved_arc(&c2_planted)
@@ -3167,12 +3167,10 @@ mod tests {
         use crate::geom::test_generators::{coord, quadratic_bezier};
 
         let n = tc.draw(gs::integers::<usize>().min_value(5).max_value(10));
-        let mut raw = Vec::with_capacity(n + 2);
-        for _ in 0..n {
-            raw.push((tc.draw(coord(-0.1, 1.1)), tc.draw(coord(-0.1, 1.1))));
-        }
-        raw.push((f64::NAN, 0.5));
-        raw.push((0.5, f64::INFINITY));
+        let raw: Vec<(f64, f64)> = (0..n)
+            .map(|_| (tc.draw(coord(-0.1, 1.1)), tc.draw(coord(-0.1, 1.1))))
+            .chain([(f64::NAN, 0.5), (0.5, f64::INFINITY)])
+            .collect();
 
         let cleaned = super::clean_intersections(raw);
         for (i, &(t, u)) in cleaned.iter().enumerate() {
@@ -3196,16 +3194,17 @@ mod tests {
         let q1 = tc.draw(quadratic_bezier(BOUNDS));
         let q2 = tc.draw(quadratic_bezier(BOUNDS));
         let cap = tc.draw(gs::integers::<u32>().min_value(1).max_value(4));
-        let mut cands: SmallVec<[(f64, f64); 3]> = SmallVec::new();
-        for k in 0..(cap + 3) {
-            let base = (f64::from(k) + 0.5) / f64::from(cap + 3);
-            cands.push((base, tc.draw(coord(0.0, 1.0))));
-        }
+        let mut cands: SmallVec<[(f64, f64); 3]> = (0..(cap + 3))
+            .map(|k| {
+                let base = (f64::from(k) + 0.5) / f64::from(cap + 3);
+                (base, tc.draw(coord(0.0, 1.0)))
+            })
+            .collect();
         // Reverse half the time so the tighter-residual candidate appears at index `j > i`.
         if tc.draw(gs::booleans()) {
             cands.reverse();
         }
-        let cap_usize = usize::try_from(cap).unwrap_or(4);
+        let cap_usize = usize::try_from(cap).expect("cap in 1..=4 fits in usize");
         let capped = super::bezier::enforce_bezout_bound(&q1, &q2, cands.clone(), cap_usize);
         assert!(capped.len() <= cap_usize, "exceeded cap {cap}: {capped:?}");
         for pair in &capped {

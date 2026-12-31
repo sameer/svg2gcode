@@ -167,48 +167,47 @@ mod tests {
     #[hegel::test]
     fn signed_area_affine_covariance_reversal_and_shoelace(tc: TestCase) {
         let count = tc.draw(gs::integers::<usize>().min_value(2).max_value(5));
-        let mut vertices = Vec::with_capacity(count);
-        for _ in 0..count {
-            vertices.push(tc.draw(point_in(BOUNDS)));
-        }
+        let vertices: Vec<Point> = (0..count).map(|_| tc.draw(point_in(BOUNDS))).collect();
 
-        let mut segs = Vec::with_capacity(count);
-        for (&from, &to) in vertices.iter().zip(vertices.iter().cycle().skip(1)) {
-            let chord = (to - from).length();
-            let kind = if chord < 1e-2 {
-                0
-            } else {
-                tc.draw(gs::integers::<u8>().min_value(0).max_value(3))
-            };
-            let seg = match kind {
-                0 => LoopSeg::Line(LineSegment { from, to }),
-                1 => LoopSeg::Quad(QuadraticBezierSegment {
-                    from,
-                    ctrl: tc.draw(point_in(BOUNDS)),
-                    to,
-                }),
-                2 => LoopSeg::Cubic(CubicBezierSegment {
-                    from,
-                    ctrl1: tc.draw(point_in(BOUNDS)),
-                    ctrl2: tc.draw(point_in(BOUNDS)),
-                    to,
-                }),
-                _ => LoopSeg::Arc(SvgArc {
-                    from,
-                    to,
-                    radii: vector(
-                        tc.draw(coord(chord * 0.6, chord * 2.0 + 10.0)),
-                        tc.draw(coord(chord * 0.6, chord * 2.0 + 10.0)),
-                    ),
-                    x_rotation: Angle::radians(tc.draw(coord(0.0, core::f64::consts::TAU))),
-                    flags: ArcFlags {
-                        large_arc: tc.draw(gs::booleans()),
-                        sweep: tc.draw(gs::booleans()),
-                    },
-                }),
-            };
-            segs.push(seg);
-        }
+        let segs: Vec<LoopSeg> = vertices
+            .iter()
+            .zip(vertices.iter().cycle().skip(1))
+            .map(|(&from, &to)| {
+                let chord = (to - from).length();
+                let kind = if chord < 1e-2 {
+                    0
+                } else {
+                    tc.draw(gs::integers::<u8>().min_value(0).max_value(3))
+                };
+                match kind {
+                    0 => LoopSeg::Line(LineSegment { from, to }),
+                    1 => LoopSeg::Quad(QuadraticBezierSegment {
+                        from,
+                        ctrl: tc.draw(point_in(BOUNDS)),
+                        to,
+                    }),
+                    2 => LoopSeg::Cubic(CubicBezierSegment {
+                        from,
+                        ctrl1: tc.draw(point_in(BOUNDS)),
+                        ctrl2: tc.draw(point_in(BOUNDS)),
+                        to,
+                    }),
+                    _ => LoopSeg::Arc(SvgArc {
+                        from,
+                        to,
+                        radii: vector(
+                            tc.draw(coord(chord * 0.6, chord * 2.0 + 10.0)),
+                            tc.draw(coord(chord * 0.6, chord * 2.0 + 10.0)),
+                        ),
+                        x_rotation: Angle::radians(tc.draw(coord(0.0, core::f64::consts::TAU))),
+                        flags: ArcFlags {
+                            large_arc: tc.draw(gs::booleans()),
+                            sweep: tc.draw(gs::booleans()),
+                        },
+                    }),
+                }
+            })
+            .collect();
 
         let area: f64 = segs.iter().map(LoopSeg::area).sum();
 
@@ -234,7 +233,7 @@ mod tests {
         // 3. Convergence to dense polygon shoelace area.
         const SAMPLES_PER_SEG: u32 = 256;
         let mut poly_area = 0.0;
-        let mut bbox_min = segs.first().map_or(Point::zero(), |s| s.sample(0.0));
+        let mut bbox_min = segs.first().expect("closed loop is non-empty").sample(0.0);
         let mut bbox_max = bbox_min;
         for seg in &segs {
             let mut prev = seg.sample(0.0);
@@ -258,7 +257,8 @@ mod tests {
         let shifted_segs: Vec<LoopSeg> = segs.iter().map(|s| s.transformed(&big_shift)).collect();
         let shifted_origin = shifted_segs
             .first()
-            .map_or(Point::zero(), |s| s.sample(0.0));
+            .expect("closed loop is non-empty")
+            .sample(0.0);
         let shifted_area: f64 = shifted_segs
             .iter()
             .map(|s| s.area_relative_to(shifted_origin))

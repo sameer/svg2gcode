@@ -531,6 +531,14 @@ impl DoubleDouble {
             (sd / norm, cd / norm)
         }
     }
+
+    /// Strict IEEE-754 lexicographic total order on `(hi, lo)` pairs via [`f64::total_cmp`].
+    #[inline]
+    pub(in crate::geom) fn total_cmp(&self, other: &Self) -> Ordering {
+        self.hi
+            .total_cmp(&other.hi)
+            .then_with(|| self.lo.total_cmp(&other.lo))
+    }
 }
 
 impl PartialEq for DoubleDouble {
@@ -773,7 +781,10 @@ mod tests {
                 self.limbs.drain(..zero_words);
                 self.exp += i32::try_from(zero_words).unwrap() * 32;
             }
-            let tz = self.limbs.first().copied().unwrap_or(0).trailing_zeros();
+            let Some(&first) = self.limbs.first() else {
+                return self;
+            };
+            let tz = first.trailing_zeros();
             if tz > 0 {
                 let mut carry = 0_u32;
                 for w in self.limbs.iter_mut().rev() {
@@ -825,21 +836,21 @@ mod tests {
             let word_shift = bits / 32;
             let bit_shift = u32::try_from(bits % 32).unwrap();
             let mut out = vec![0_u32; word_shift + limbs.len() + usize::from(bit_shift > 0)];
+            let tail = out
+                .get_mut(word_shift..)
+                .expect("out has length >= word_shift + limbs.len()");
             if bit_shift == 0 {
-                if let Some(dst) = out.get_mut(word_shift..word_shift + limbs.len()) {
-                    dst.copy_from_slice(limbs);
+                for (slot, &w) in tail.iter_mut().zip(limbs) {
+                    *slot = w;
                 }
             } else {
                 let mut carry = 0_u32;
-                for (i, &w) in limbs.iter().enumerate() {
-                    if let Some(slot) = out.get_mut(word_shift + i) {
-                        *slot = (w << bit_shift) | carry;
-                    }
+                let mut slots = tail.iter_mut();
+                for (&w, slot) in limbs.iter().zip(&mut slots) {
+                    *slot = (w << bit_shift) | carry;
                     carry = w >> (32 - bit_shift);
                 }
-                if let Some(slot) = out.get_mut(word_shift + limbs.len()) {
-                    *slot = carry;
-                }
+                *slots.next().expect("out has extra carry limb") = carry;
             }
             while out.last() == Some(&0) {
                 out.pop();
@@ -958,17 +969,14 @@ mod tests {
             let mut out = vec![0_u32; self.limbs.len() + other.limbs.len()];
             for (i, &aw) in self.limbs.iter().enumerate() {
                 let mut carry = 0_u64;
-                for (j, &bw) in other.limbs.iter().enumerate() {
-                    let cur = u64::from(out.get(i + j).copied().unwrap_or(0));
-                    let prod = u64::from(aw) * u64::from(bw) + cur + carry;
-                    if let Some(slot) = out.get_mut(i + j) {
-                        *slot = u32::try_from(prod & u64::from(u32::MAX)).unwrap();
-                    }
+                let mut slots = out.iter_mut().skip(i);
+                for (&bw, slot) in other.limbs.iter().zip(&mut slots) {
+                    let prod = u64::from(aw) * u64::from(bw) + u64::from(*slot) + carry;
+                    *slot = u32::try_from(prod & u64::from(u32::MAX)).unwrap();
                     carry = prod >> 32;
                 }
-                if let Some(slot) = out.get_mut(i + other.limbs.len()) {
-                    *slot = u32::try_from(carry).unwrap();
-                }
+                *slots.next().expect("product fits in len_a + len_b limbs") =
+                    u32::try_from(carry).unwrap();
             }
             Self {
                 neg: self.neg != other.neg,

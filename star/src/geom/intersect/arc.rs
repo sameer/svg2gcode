@@ -10,7 +10,7 @@ use smallvec::{SmallVec, smallvec};
 
 use super::{
     Intersections,
-    bezier::{BezierCurve, enforce_bezout_bound, eval_bezier_and_deriv},
+    bezier::{BezierCurve, DdBezierCtrl, enforce_bezout_bound},
     clean_intersections,
 };
 use crate::geom::{
@@ -391,14 +391,14 @@ impl UnitCircleFrame {
     /// with the unit circle `f(u) = |b(u)|² - 1 = 0` via strictly monotone damped 1D polishing
     /// in ~106-bit [`DoubleDouble`], returning `(u, b(u), b'(u))` from a single de Casteljau pass.
     fn refine_unit_bezier_intersection(
-        ctrl: &[Vec2<DoubleDouble>],
+        ctrl: &DdBezierCtrl,
         u_init: DoubleDouble,
     ) -> (DoubleDouble, Vec2<DoubleDouble>, Vec2<DoubleDouble>) {
         const MAX_ITERS: usize = 16;
         const F_TOL: DoubleDouble = DoubleDouble::EPSILON.mul_pow2(2.0);
         let tight = <DoubleDouble as Scalar>::TIGHT_TOL;
         let mut u = u_init.clamp(DoubleDouble::ZERO, DoubleDouble::ONE);
-        let (mut pt, mut derivative) = eval_bezier_and_deriv(ctrl, u);
+        let (mut pt, mut derivative) = ctrl.eval_and_deriv(u);
         let mut f_u = pt.unit_circle_residual();
 
         for _ in 0..MAX_ITERS {
@@ -422,7 +422,7 @@ impl UnitCircleFrame {
             let mut accepted = false;
             for _ in 0..8 {
                 let u_try = (u - step).clamp(DoubleDouble::ZERO, DoubleDouble::ONE);
-                let (pt_try, deriv_try) = eval_bezier_and_deriv(ctrl, u_try);
+                let (pt_try, deriv_try) = ctrl.eval_and_deriv(u_try);
                 let f_try = pt_try.unit_circle_residual();
                 if f_try.abs() < f_u.abs() {
                     let moved = (u_try - u).abs();
@@ -446,35 +446,6 @@ impl UnitCircleFrame {
     }
 }
 
-type BezierControlPolygon = SmallVec<[Vec2<DoubleDouble>; 4]>;
-
-/// Exact de Casteljau halving of a `Vec2<DoubleDouble>` Bézier control polygon at `t = 0.5`.
-fn split_bezier_half(ctrl: &[Vec2<DoubleDouble>]) -> (BezierControlPolygon, BezierControlPolygon) {
-    let n = ctrl.len();
-    let mut work: SmallVec<[Vec2<DoubleDouble>; 4]> = SmallVec::from_slice(ctrl);
-    let mut left: SmallVec<[Vec2<DoubleDouble>; 4]> = SmallVec::with_capacity(n);
-    let mut right: SmallVec<[Vec2<DoubleDouble>; 4]> = SmallVec::from_elem(Vec2::default(), n);
-    for level in 0..n {
-        if let Some(&first) = work.first() {
-            left.push(first);
-        }
-        let r_idx = n - 1 - level;
-        if let Some(&last) = work.get(r_idx)
-            && let Some(slot) = right.get_mut(r_idx)
-        {
-            *slot = last;
-        }
-        for i in 0..r_idx {
-            if let (Some(&a), Some(&b)) = (work.get(i), work.get(i + 1))
-                && let Some(slot) = work.get_mut(i)
-            {
-                *slot = a.midpoint(b);
-            }
-        }
-    }
-    (left, right)
-}
-
 /// Recursive unit-circle Bézier solver in ~106-bit [`DoubleDouble`]: zooms into `[-1, 1]²` via
 /// de Casteljau halving when `bezier_scale > 16` so extreme coordinates stay well-conditioned
 /// and overflow-free, while retaining the root `radial_tol` (determined by the unsplit input
@@ -482,15 +453,16 @@ fn split_bezier_half(ctrl: &[Vec2<DoubleDouble>]) -> (BezierControlPolygon, Bezi
 fn intersect_unit_circle_bezier<C: BezierCurve>(
     to_unit: &UnitCircleFrame,
     curve: &C,
-    ctrl: &[Vec2<DoubleDouble>],
+    ctrl: &DdBezierCtrl,
     curve_world_scale: f64,
     radial_tol: f64,
     depth: u8,
 ) -> SmallVec<[(f64, f64); 3]> {
     const MAX_ZOOM_DEPTH: u8 = 16;
     const MAX_ZOOM_SCALE: f64 = 16.0;
-    let bx: SmallVec<[DoubleDouble; 4]> = ctrl.iter().map(|p| p.x).collect();
-    let by: SmallVec<[DoubleDouble; 4]> = ctrl.iter().map(|p| p.y).collect();
+    let ctrl_slice = ctrl.as_slice();
+    let bx: SmallVec<[DoubleDouble; 4]> = ctrl_slice.iter().map(|p| p.x).collect();
+    let by: SmallVec<[DoubleDouble; 4]> = ctrl_slice.iter().map(|p| p.y).collect();
     let bezier_scale = bx
         .iter()
         .chain(&by)
@@ -498,7 +470,7 @@ fn intersect_unit_circle_bezier<C: BezierCurve>(
 
     let mut min_pt = Point::new(f64::INFINITY, f64::INFINITY);
     let mut max_pt = Point::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for p in ctrl {
+    for p in ctrl_slice {
         let pt = p.to_point();
         min_pt = min_pt.min(pt);
         max_pt = max_pt.max(pt);
@@ -509,21 +481,18 @@ fn intersect_unit_circle_bezier<C: BezierCurve>(
     }
     if depth < MAX_ZOOM_DEPTH && bezier_scale > MAX_ZOOM_SCALE {
         let (left_curve, right_curve) = curve.split(0.5);
-        let (left, right) = split_bezier_half(ctrl);
-        let mut out = SmallVec::<[(f64, f64); 3]>::new();
-        out.extend(
-            intersect_unit_circle_bezier(
-                to_unit,
-                &left_curve,
-                &left,
-                curve_world_scale,
-                radial_tol,
-                depth + 1,
-            )
-            .into_iter()
-            .map(|(t, u)| (t, 0.5 * u)),
-        );
-        out.extend(
+        let (left, right) = ctrl.split_half();
+        return intersect_unit_circle_bezier(
+            to_unit,
+            &left_curve,
+            &left,
+            curve_world_scale,
+            radial_tol,
+            depth + 1,
+        )
+        .into_iter()
+        .map(|(t, u)| (t, 0.5 * u))
+        .chain(
             intersect_unit_circle_bezier(
                 to_unit,
                 &right_curve,
@@ -534,8 +503,8 @@ fn intersect_unit_circle_bezier<C: BezierCurve>(
             )
             .into_iter()
             .map(|(t, u)| (t, 0.5 + 0.5 * u)),
-        );
-        return out;
+        )
+        .collect();
     }
 
     // Express |b(u)|^2 - 1 = b_x(u)^2 + b_y(u)^2 - 1 directly in degree-4 (QBS) or
@@ -549,85 +518,78 @@ fn intersect_unit_circle_bezier<C: BezierCurve>(
         .collect();
 
     let snap_tol = (2.0 * radial_tol).sqrt();
-    let mut seeds = solve_bernstein_on_unit_interval(&coeffs);
-    seeds.extend(solve_bernstein_non_crossing_extrema(
-        &coeffs,
-        DoubleDouble::from_f64(radial_tol).mul_pow2(2.0),
-    ));
-    for (end_u, pt) in [
-        (
-            DoubleDouble::ZERO,
-            ctrl.first().copied().unwrap_or_default(),
-        ),
-        (DoubleDouble::ONE, ctrl.last().copied().unwrap_or_default()),
-    ] {
-        let end_radial_err = (pt.length() - DoubleDouble::ONE).abs().to_f64();
-        if end_radial_err <= radial_tol {
-            seeds.push(end_u);
-        }
-    }
+    let endpoint_seeds = [
+        (DoubleDouble::ZERO, ctrl.start()),
+        (DoubleDouble::ONE, ctrl.end()),
+    ]
+    .into_iter()
+    .filter(|&(_, pt)| (pt.length() - DoubleDouble::ONE).abs().to_f64() <= radial_tol)
+    .map(|(end_u, _)| end_u);
 
-    let mut results: SmallVec<[(f64, f64); 3]> = SmallVec::new();
-    for u_seed in seeds {
-        let (u_refined, canon_pt, deriv_dd) =
-            UnitCircleFrame::refine_unit_bezier_intersection(ctrl, u_seed);
-        let deriv = deriv_dd.to_vec();
-        let u_f64 = u_refined.to_f64();
-        let world_pt = curve.sample(u_f64);
-        if let Some(hit) = to_unit.verify_unit_contact(
-            &UnitContact {
-                canon_pt,
-                u: u_f64,
-                world_pt,
-                other_world_scale: curve_world_scale,
-                deriv,
-                radial_tol,
-                snap_tol,
-            },
-            |ep, u_init| {
-                let mut u = u_init.clamp(0.0, 1.0);
-                let mut best_u = u;
-                let mut best_pt = curve.sample(u);
-                let mut best_dist = (best_pt - ep).length();
-                for _ in 0..4 {
-                    let d = curve.derivative(u);
-                    let d_scale = d.x.abs().max(d.y.abs());
-                    if d_scale == 0.0 || !d_scale.is_finite() {
-                        break;
+    solve_bernstein_on_unit_interval(&coeffs)
+        .into_iter()
+        .chain(solve_bernstein_non_crossing_extrema(
+            &coeffs,
+            DoubleDouble::from_f64(radial_tol).mul_pow2(2.0),
+        ))
+        .chain(endpoint_seeds)
+        .filter_map(|u_seed| {
+            let (u_refined, canon_pt, deriv_dd) =
+                UnitCircleFrame::refine_unit_bezier_intersection(ctrl, u_seed);
+            let deriv = deriv_dd.to_vec();
+            let u_f64 = u_refined.to_f64();
+            let world_pt = curve.sample(u_f64);
+            to_unit.verify_unit_contact(
+                &UnitContact {
+                    canon_pt,
+                    u: u_f64,
+                    world_pt,
+                    other_world_scale: curve_world_scale,
+                    deriv,
+                    radial_tol,
+                    snap_tol,
+                },
+                |ep, u_init| {
+                    let mut u = u_init.clamp(0.0, 1.0);
+                    let mut best_u = u;
+                    let mut best_pt = curve.sample(u);
+                    let mut best_dist = (best_pt - ep).length();
+                    for _ in 0..4 {
+                        let d = curve.derivative(u);
+                        let d_scale = d.x.abs().max(d.y.abs());
+                        if d_scale == 0.0 || !d_scale.is_finite() {
+                            break;
+                        }
+                        let diff = ep - best_pt;
+                        let diff_scale = diff.x.abs().max(diff.y.abs());
+                        if diff_scale == 0.0 || !diff_scale.is_finite() {
+                            break;
+                        }
+                        let dn = d / d_scale;
+                        let dt = ((diff / diff_scale).dot(dn) / dn.square_length())
+                            * (diff_scale / d_scale);
+                        if !dt.is_finite() {
+                            break;
+                        }
+                        let next_u = (u + dt).clamp(0.0, 1.0);
+                        let next_pt = curve.sample(next_u);
+                        let next_dist = (next_pt - ep).length();
+                        if next_dist >= best_dist {
+                            break;
+                        }
+                        best_dist = next_dist;
+                        best_u = next_u;
+                        best_pt = next_pt;
+                        if (next_u - u).abs() <= f64::EPSILON {
+                            break;
+                        }
+                        u = next_u;
                     }
-                    let diff = ep - best_pt;
-                    let diff_scale = diff.x.abs().max(diff.y.abs());
-                    if diff_scale == 0.0 || !diff_scale.is_finite() {
-                        break;
-                    }
-                    let dn = d / d_scale;
-                    let dt =
-                        ((diff / diff_scale).dot(dn) / dn.square_length()) * (diff_scale / d_scale);
-                    if !dt.is_finite() {
-                        break;
-                    }
-                    let next_u = (u + dt).clamp(0.0, 1.0);
-                    let next_pt = curve.sample(next_u);
-                    let next_dist = (next_pt - ep).length();
-                    if next_dist >= best_dist {
-                        break;
-                    }
-                    best_dist = next_dist;
-                    best_u = next_u;
-                    best_pt = next_pt;
-                    if (next_u - u).abs() <= f64::EPSILON {
-                        break;
-                    }
-                    u = next_u;
-                }
-                (best_u, best_pt)
-            },
-        ) {
-            results.push(hit);
-        }
-    }
-
-    results
+                    (best_u, best_pt)
+                },
+            )
+        })
+        .collect()
 }
 
 /// Classifies an [`SvgArc`] for intersection dispatch without computing `DoubleDouble::atan2`:
@@ -735,32 +697,37 @@ fn frame_disjoint_from_hull(
     let sin_phi = frame.sin_phi.to_f64();
     let cos_phi = frame.cos_phi.to_f64();
 
-    let mut u_pts = SmallVec::<[Vector; 4]>::with_capacity(pts.len());
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     let mut canon_scale = 1.0_f64;
-    for &p in pts {
-        let d = p - center;
-        let u = if axis_aligned {
-            Vector::new(d.x * inv_rx, d.y * inv_ry)
-        } else {
-            Vector::new(
-                (cos_phi * d.x + sin_phi * d.y) * inv_rx,
-                (cos_phi * d.y - sin_phi * d.x) * inv_ry,
-            )
-        };
-        if !u.x.is_finite() || !u.y.is_finite() {
-            return false;
-        }
-        min_x = min_x.min(u.x);
-        max_x = max_x.max(u.x);
-        min_y = min_y.min(u.y);
-        max_y = max_y.max(u.y);
-        canon_scale = canon_scale.max(u.x.abs()).max(u.y.abs());
-        u_pts.push(u);
-    }
+    let Some(u_pts): Option<SmallVec<[Vector; 4]>> = pts
+        .iter()
+        .map(|&p| {
+            let d = p - center;
+            let u = if axis_aligned {
+                Vector::new(d.x * inv_rx, d.y * inv_ry)
+            } else {
+                Vector::new(
+                    (cos_phi * d.x + sin_phi * d.y) * inv_rx,
+                    (cos_phi * d.y - sin_phi * d.x) * inv_ry,
+                )
+            };
+            if !u.x.is_finite() || !u.y.is_finite() {
+                return None;
+            }
+            min_x = min_x.min(u.x);
+            max_x = max_x.max(u.x);
+            min_y = min_y.min(u.y);
+            max_y = max_y.max(u.y);
+            canon_scale = canon_scale.max(u.x.abs()).max(u.y.abs());
+            Some(u)
+        })
+        .collect()
+    else {
+        return false;
+    };
 
     // Analytical canonical margin matching `UnitCircleFrame`'s `snap_tol` (`√(2 · radial_tol)`)
     // plus worst-case `f64` projection error (`p - center_f64` scaled by `1 / min_r`).
@@ -926,11 +893,8 @@ fn intersect_arc_bezier<C: BezierCurve>(svg_arc: &SvgArc, curve: &C) -> SmallVec
     }
     let arc = exact_arc.to_arc();
     let to_unit = UnitCircleFrame::from_arc(&exact_arc);
-    let ctrl: SmallVec<[Vec2<DoubleDouble>; 4]> = ctrl_pts
-        .into_iter()
-        .map(|pt| to_unit.map_coords(Vec2::from_point(pt)))
-        .collect();
-    let initial_bezier_scale = ctrl.iter().fold(1.0_f64, |acc, p| {
+    let ctrl = curve.map_dd_ctrl(|pt| to_unit.map_coords(Vec2::from_point(pt)));
+    let initial_bezier_scale = ctrl.as_slice().iter().fold(1.0_f64, |acc, p| {
         acc.max(p.x.abs().to_f64()).max(p.y.abs().to_f64())
     });
     let curve_world_scale = b2
@@ -1394,24 +1358,23 @@ fn intersect_elliptical_arcs(
             || (q_val <= DoubleDouble::ZERO && q_dd <= DoubleDouble::ZERO)
     });
 
-    let mut candidate_t2 = SmallVec::<[f64; 6]>::new();
-    for s in s_roots.into_iter().chain(non_crossing_extrema) {
-        let alpha = 2.0 * s.to_f64().atan();
-        let t2 = 0.5 + alpha / sweep2;
-        if (-t2_margin..=1.0 + t2_margin).contains(&t2) {
-            candidate_t2.push(t2.clamp(0.0, 1.0));
-        }
-    }
-    let mut hits = SmallVec::<[(f64, f64); 3]>::new();
-    for seed_t2 in candidate_t2 {
-        let pt = exact2.sample(DoubleDouble::from_f64(seed_t2));
-        if let Some(seed_t1) =
-            to_unit1.unit_point_to_param_with_snap(to_unit1.map_coords(pt), pair_angle_snap)
-            && let Some(refined) = refine_arc_arc(exact1, exact2, seed_t1, seed_t2)
-        {
-            hits.push(refined);
-        }
-    }
+    let mut hits: SmallVec<[(f64, f64); 3]> = s_roots
+        .into_iter()
+        .chain(non_crossing_extrema)
+        .filter_map(|s| {
+            let alpha = 2.0 * s.to_f64().atan();
+            let t2 = 0.5 + alpha / sweep2;
+            (-t2_margin..=1.0 + t2_margin)
+                .contains(&t2)
+                .then(|| t2.clamp(0.0, 1.0))
+        })
+        .filter_map(|seed_t2| {
+            let pt = exact2.sample(DoubleDouble::from_f64(seed_t2));
+            let seed_t1 =
+                to_unit1.unit_point_to_param_with_snap(to_unit1.map_coords(pt), pair_angle_snap)?;
+            refine_arc_arc(exact1, exact2, seed_t1, seed_t2)
+        })
+        .collect();
 
     // Also check both arcs' exact endpoints `{0.0, 1.0}` directly (pinning the endpoint fixed)
     // so grazing contacts or roots near the `s = ±∞` Weierstrass pole (where `(1 + s^2)^2`

@@ -8,7 +8,7 @@ use crate::geom::{
     CROSS_ROUNDOFF_EPSILON, EPS_POW_3_4, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{
         Arc, ArcFlags, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc,
-        roots::solve_quartic_on,
+        roots::{de_casteljau_step, solve_quartic_on},
     },
     primitives::{Angle, Point, Vector, diff_of_products, sum_of_products, vector},
     traits::ParamCurve,
@@ -321,11 +321,10 @@ fn bernstein_in_range<const N: usize>(c: [f64; N], min_sq: f64, max_sq: f64, dep
     if c.into_iter().all(|bk| bk >= min_sq && bk <= max_sq) {
         return true;
     }
-    let Some(&first) = c.first() else {
-        return true;
-    };
-    let Some(&last) = c.last() else {
-        return true;
+    let (&first, &last) = match c.as_slice() {
+        [] => return true,
+        [only] => (only, only),
+        [first, .., last] => (first, last),
     };
     // Endpoint values are exact polynomial values: if either exceeds bounds, fail early.
     if depth == 0 || first < min_sq || first > max_sq || last < min_sq || last > max_sq {
@@ -334,21 +333,16 @@ fn bernstein_in_range<const N: usize>(c: [f64; N], min_sq: f64, max_sq: f64, dep
     let mut work = c;
     let mut left = [0.0; N];
     let mut right = [0.0; N];
-    for level in 0..N {
-        if let (Some(&w0), Some(dst)) = (work.first(), left.get_mut(level)) {
-            *dst = w0;
-        }
-        let r_idx = N - 1 - level;
-        if let (Some(&wn), Some(dst)) = (work.get(r_idx), right.get_mut(r_idx)) {
-            *dst = wn;
-        }
-        for i in 0..r_idx {
-            if let (Some(&a), Some(&b)) = (work.get(i), work.get(i + 1))
-                && let Some(slot) = work.get_mut(i)
-            {
-                *slot = f64::midpoint(a, b);
-            }
-        }
+    let mut active = work.as_mut_slice();
+    for (l_slot, r_slot) in left.iter_mut().zip(right.iter_mut().rev()) {
+        let (w0, wn) = match *active {
+            [only] => (only, only),
+            [first, .., last] => (first, last),
+            [] => break,
+        };
+        *l_slot = w0;
+        *r_slot = wn;
+        active = de_casteljau_step(active, f64::midpoint);
     }
     bernstein_in_range(left, min_sq, max_sq, depth - 1)
         && bernstein_in_range(right, min_sq, max_sq, depth - 1)
@@ -386,12 +380,12 @@ fn normalize_bezier_to_circular_arc<const N: usize>(
     }
 
     let sign = if svg_arc.flags.sweep { 1.0 } else { -1.0 };
-    let q_first = *q.first()?;
-    let q_last = *q.last()?;
-    if let Some(interior) = q.get(1..N.saturating_sub(1))
-        && !interior
-            .iter()
-            .all(|&qi| sign * q_first.cross(qi) >= 0.0 && sign * qi.cross(q_last) >= 0.0)
+    let &[q_first, ref interior @ .., q_last] = q.as_slice() else {
+        return None;
+    };
+    if !interior
+        .iter()
+        .all(|&qi| sign * q_first.cross(qi) >= 0.0 && sign * qi.cross(q_last) >= 0.0)
     {
         return None;
     }
@@ -634,9 +628,10 @@ impl FlattenWithArcs for CubicBezierSegment {
             return;
         }
 
-        let mut splits: SmallVec<[f64; 4]> = SmallVec::from_slice(&[0.0]);
-        splits.extend(self.inflections());
-        splits.push(1.0);
+        let splits: SmallVec<[f64; 4]> = core::iter::once(0.0)
+            .chain(self.inflections())
+            .chain(core::iter::once(1.0))
+            .collect();
 
         for window in splits.array_windows::<2>() {
             let inner_cbs = self.split_range(window[0]..window[1]);
@@ -673,19 +668,24 @@ impl FlattenWithArcs for SvgArc {
 
         let start_idx = acc.len();
         arc.flatten_into(tolerance, acc);
-        if acc.len() > start_idx {
-            if let Some(first) = acc.get_mut(start_idx) {
-                match first {
-                    ArcOrLineSegment::Arc(a) => a.from = self.from,
-                    ArcOrLineSegment::Line(l) => l.from = self.from,
-                }
+        let set_from = |seg: &mut ArcOrLineSegment| match seg {
+            ArcOrLineSegment::Arc(a) => a.from = self.from,
+            ArcOrLineSegment::Line(l) => l.from = self.from,
+        };
+        let set_to = |seg: &mut ArcOrLineSegment| match seg {
+            ArcOrLineSegment::Arc(a) => a.to = self.to,
+            ArcOrLineSegment::Line(l) => l.to = self.to,
+        };
+        match acc.get_mut(start_idx..) {
+            Some([only]) => {
+                set_from(only);
+                set_to(only);
             }
-            if let Some(last) = acc.last_mut() {
-                match last {
-                    ArcOrLineSegment::Arc(a) => a.to = self.to,
-                    ArcOrLineSegment::Line(l) => l.to = self.to,
-                }
+            Some([first, .., last]) => {
+                set_from(first);
+                set_to(last);
             }
+            _ => {}
         }
     }
 }
@@ -813,15 +813,11 @@ impl EllipseMidpointFrame {
         let q3 = 2.0 * (b_s - e_s);
         let q4 = -a_c + d_c;
 
-        let mut ts = SmallVec::new();
-        for s in solve_quartic_on(q4, q3, q2, q1, q0, -self.s_bound, self.s_bound) {
-            let alpha = 2.0 * s.atan();
-            let t = 0.5 + alpha / self.sweep;
-            if (0.0..=1.0).contains(&t) {
-                ts.push(t);
-            }
-        }
-        ts
+        solve_quartic_on(q4, q3, q2, q1, q0, -self.s_bound, self.s_bound)
+            .into_iter()
+            .map(|s| 0.5 + (2.0 * s.atan()) / self.sweep)
+            .filter(|t| (0.0..=1.0).contains(t))
+            .collect()
     }
 }
 
@@ -928,29 +924,29 @@ impl FlattenWithArcs for Arc {
             left.flatten_into(tolerance, acc);
             let right_start = acc.len();
             right.flatten_into(tolerance, acc);
-            if right_start > left_start && acc.len() > right_start {
+            if let Some(emitted) = acc.get_mut(left_start..)
+                && let Some(([.., prev], [next, ..])) =
+                    emitted.split_at_mut_checked(right_start - left_start)
+            {
                 let join = arc.sample(0.5);
-                let (left_slice, right_slice) = acc.split_at_mut(right_start);
-                if let (Some(prev), Some(next)) = (left_slice.last_mut(), right_slice.first_mut()) {
-                    let (prev_from, next_to) = (
-                        match *prev {
-                            ArcOrLineSegment::Arc(a) => a.from,
-                            ArcOrLineSegment::Line(l) => l.from,
-                        },
-                        match *next {
-                            ArcOrLineSegment::Arc(a) => a.to,
-                            ArcOrLineSegment::Line(l) => l.to,
-                        },
-                    );
-                    if prev_from != join && next_to != join {
-                        match prev {
-                            ArcOrLineSegment::Arc(a) => a.to = join,
-                            ArcOrLineSegment::Line(l) => l.to = join,
-                        }
-                        match next {
-                            ArcOrLineSegment::Arc(a) => a.from = join,
-                            ArcOrLineSegment::Line(l) => l.from = join,
-                        }
+                let (prev_from, next_to) = (
+                    match *prev {
+                        ArcOrLineSegment::Arc(a) => a.from,
+                        ArcOrLineSegment::Line(l) => l.from,
+                    },
+                    match *next {
+                        ArcOrLineSegment::Arc(a) => a.to,
+                        ArcOrLineSegment::Line(l) => l.to,
+                    },
+                );
+                if prev_from != join && next_to != join {
+                    match prev {
+                        ArcOrLineSegment::Arc(a) => a.to = join,
+                        ArcOrLineSegment::Line(l) => l.to = join,
+                    }
+                    match next {
+                        ArcOrLineSegment::Arc(a) => a.from = join,
+                        ArcOrLineSegment::Line(l) => l.from = join,
                     }
                 }
             }
@@ -1092,12 +1088,8 @@ pub(super) mod tests {
         const MAX_SAMPLES: u32 = 400;
         let mut ts: Vec<f64> = (0..=MAX_SAMPLES)
             .map(|step| f64::from(step) / f64::from(MAX_SAMPLES))
+            .chain(extra_ts.iter().copied().filter(|t| (0.0..=1.0).contains(t)))
             .collect();
-        for &t in extra_ts {
-            if (0.0..=1.0).contains(&t) {
-                ts.push(t);
-            }
-        }
         ts.sort_by(f64::total_cmp);
         ts.dedup();
         let ref_pts: Vec<(f64, Point)> = ts.into_iter().map(|t| (t, curve.sample(t))).collect();
@@ -1183,7 +1175,7 @@ pub(super) mod tests {
         let segments = FlattenWithArcs::flattened(&cbs, tolerance);
         tc.event_value(
             "flatten_arcs/segment_count",
-            f64::from(u32::try_from(segments.len()).unwrap_or(u32::MAX)),
+            f64::from(u32::try_from(segments.len()).expect("test segment count fits in u32")),
         );
         if segments
             .iter()
@@ -1237,7 +1229,7 @@ pub(super) mod tests {
         let q_segments = FlattenWithArcs::flattened(&qbs, tolerance);
         tc.event_value(
             "flatten_arcs/qbs_segment_count",
-            f64::from(u32::try_from(q_segments.len()).unwrap_or(u32::MAX)),
+            f64::from(u32::try_from(q_segments.len()).expect("test segment count fits in u32")),
         );
         assert_segments_sane(&q_segments);
         let q_scale = qbs
@@ -1329,7 +1321,7 @@ pub(super) mod tests {
 
         tc.event_value(
             "flatten_svg_arc/segment_count",
-            f64::from(u32::try_from(segments.len()).unwrap_or(u32::MAX)),
+            f64::from(u32::try_from(segments.len()).expect("test segment count fits in u32")),
         );
         assert_segments_sane(&segments);
         let [first, ..] = segments.as_slice() else {

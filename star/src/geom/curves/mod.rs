@@ -502,13 +502,11 @@ mod tests {
         }
         let size = cubic.bounding_box().size().length().max(1.0);
 
-        for window in inflections.windows(2) {
-            if let [t0, t1] = *window {
-                assert!(
-                    t0 < t1,
-                    "inflections not strictly ascending: {inflections:?}"
-                );
-            }
+        for &[t0, t1] in inflections.array_windows::<2>() {
+            assert!(
+                t0 < t1,
+                "inflections not strictly ascending: {inflections:?}"
+            );
         }
         let curvature_num = |t: f64| -> f64 {
             let d1 = cubic.derivative(t);
@@ -638,16 +636,14 @@ mod tests {
                     1.0,
                 );
                 let by = to_bez(s_y * t0 * t0, -2.0 * s_y * t0, s_y, 0.0);
-                let mk_pt = |i: usize| {
-                    let x = bx.get(i).copied().unwrap_or(0.0);
-                    let y = by.get(i).copied().unwrap_or(0.0);
-                    Point::new(x, y + shear * x)
-                };
+                let [x0, x1, x2, x3] = bx;
+                let [y0, y1, y2, y3] = by;
+                let mk_pt = |x: f64, y: f64| Point::new(x, y + shear * x);
                 let cbs = CubicBezierSegment {
-                    from: mk_pt(0),
-                    ctrl1: mk_pt(1),
-                    ctrl2: mk_pt(2),
-                    to: mk_pt(3),
+                    from: mk_pt(x0, y0),
+                    ctrl1: mk_pt(x1, y1),
+                    ctrl2: mk_pt(x2, y2),
+                    to: mk_pt(x3, y3),
                 };
                 let t1 = t0 - half_gap;
                 let t2 = t0 + half_gap;

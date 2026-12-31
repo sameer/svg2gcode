@@ -289,8 +289,7 @@ impl Scalar for DoubleDouble {
     }
     #[inline]
     fn total_cmp(&self, other: &Self) -> Ordering {
-        self.partial_cmp(other)
-            .unwrap_or_else(|| self.to_f64().total_cmp(&other.to_f64()))
+        Self::total_cmp(self, other)
     }
     #[inline]
     fn scale_pow2_for_quadratic(
