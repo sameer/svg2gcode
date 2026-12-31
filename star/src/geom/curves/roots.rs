@@ -40,15 +40,19 @@ pub(in crate::geom) fn solve_quadratic<S: Scalar>(a: S, b: S, c: S) -> SmallVec<
         return roots;
     }
 
-    let four = S::from_f64(4.0);
-    let two = S::from_f64(2.0);
-    let disc = S::diff_of_products(b, b, four * a, c);
+    let disc = S::diff_of_products(b, b, a.mul_pow2(4.0), c);
     if disc < S::ZERO {
         // Treat tiny negative roundoff (`ε^(3/4)`) as a double root only if the residual vanishes.
         if disc >= -S::TIGHT_TOL * max_coeff * max_coeff {
-            let r = -b / (two * a);
+            let r = -b / a.mul_pow2(2.0);
             let res = a.mul_add(r, b).mul_add(r, c).abs();
-            if res <= S::NORMALIZED_ZERO_TOL * max_coeff * (S::ONE + r * r) {
+            let ar = r.abs();
+            let scale = a
+                .abs()
+                .mul_add(ar, b.abs())
+                .mul_add(ar, c.abs())
+                .max(max_coeff);
+            if res <= S::NORMALIZED_ZERO_TOL * scale {
                 roots.push(r);
             }
         }
@@ -56,7 +60,7 @@ pub(in crate::geom) fn solve_quadratic<S: Scalar>(a: S, b: S, c: S) -> SmallVec<
     }
 
     let sqrt_disc = disc.sqrt();
-    let q = S::from_f64(-0.5) * (b + sqrt_disc.copysign(b));
+    let q = (b + sqrt_disc.copysign(b)).mul_pow2(-0.5);
     let t1 = q / a;
     if t1.is_finite() {
         roots.push(t1);
@@ -70,6 +74,59 @@ pub(in crate::geom) fn solve_quadratic<S: Scalar>(a: S, b: S, c: S) -> SmallVec<
         }
     }
     roots
+}
+
+/// Bracketed Newton-bisection on `[lo, hi]` where `eval_and_deriv` returns `(p(t), p'(t))`
+/// and `v_lo = p(lo)` and `v_hi = p(hi)` have opposite signs.
+fn solve_bracket_with_deriv<S: Scalar>(
+    eval_and_deriv: impl Fn(S) -> (S, S),
+    mut lo: S,
+    mut hi: S,
+    mut v_lo: S,
+    v_hi: S,
+) -> S {
+    if v_lo == S::ZERO {
+        return lo;
+    }
+    if v_hi == S::ZERO {
+        return hi;
+    }
+    let mut mid = lo.midpoint(hi);
+    // Strict 2-iteration halving guarantee: any step that fails to halve the bracket immediately
+    // forces bisection next, guaranteeing full mantissa convergence even on high-order roots.
+    for _ in 0..(2 * (S::MANTISSA_BITS + 64)) {
+        let (val, dv) = eval_and_deriv(mid);
+        let width = hi - lo;
+        if val == S::ZERO
+            || mid <= lo
+            || mid >= hi
+            || width <= S::BRACKET_REL_TOL * lo.abs().max(hi.abs()).max(S::ONE)
+        {
+            return mid;
+        }
+        if (val > S::ZERO) == (v_lo > S::ZERO) {
+            lo = mid;
+            v_lo = val;
+        } else {
+            hi = mid;
+        }
+        let new_width = hi - lo;
+        if new_width > width.mul_pow2(0.5) {
+            mid = lo.midpoint(hi);
+            continue;
+        }
+        let newton = if dv == S::ZERO {
+            S::NAN
+        } else {
+            mid - val / dv
+        };
+        if newton > lo && newton < hi {
+            mid = newton;
+        } else {
+            mid = lo.midpoint(hi);
+        }
+    }
+    mid
 }
 
 /// Bracketed Newton-bisection on `[lo, hi]` where `eval(lo)` and `eval(hi)` have opposite signs.
@@ -87,7 +144,6 @@ fn solve_bracket<S: Scalar>(
     if v_hi == S::ZERO {
         return hi;
     }
-    let half = S::from_f64(0.5);
     let mut mid = lo.midpoint(hi);
     // Strict 2-iteration halving guarantee: any step that fails to halve the bracket immediately
     // forces bisection next, guaranteeing full mantissa convergence even on high-order roots.
@@ -108,7 +164,7 @@ fn solve_bracket<S: Scalar>(
             hi = mid;
         }
         let new_width = hi - lo;
-        if new_width > half * width {
+        if new_width > width.mul_pow2(0.5) {
             mid = lo.midpoint(hi);
             continue;
         }
@@ -135,39 +191,40 @@ struct Bracket<S> {
 }
 
 /// Expands from `start` in `dir` (`-1` or `+1`) until `eval` changes sign.
-fn bracket_ray<S: Scalar>(eval: impl Fn(S) -> S, start: S, dir: S) -> Option<Bracket<S>> {
+///
+/// Callers normalize the polynomial (`c_lead > DEGENERATE_COEFF_TOL`, `|c_i| <= 1`) and orient
+/// `dir` toward the opposite asymptotic sign, so Cauchy's root bound guarantees a sign change
+/// within `<= 86` doublings (well below `f64::MAX_EXP`).
+fn bracket_ray<S: Scalar>(eval: impl Fn(S) -> S, start: S, dir: S) -> Bracket<S> {
     let v_start = eval(start);
-    let two = S::from_f64(2.0);
     let mut step = start.abs().max(S::ONE);
     let mut prev = start;
-    for _ in 0..f64::MAX_EXP {
+    loop {
         let next = start + dir * step;
-        if !next.is_finite() {
-            return None;
-        }
         let v_next = eval(next);
         if v_next == S::ZERO || (v_next > S::ZERO) != (v_start > S::ZERO) {
-            return Some(if dir < S::ZERO {
+            return if dir < S::ZERO {
                 Bracket { lo: next, hi: prev }
             } else {
                 Bracket { lo: prev, hi: next }
-            });
+            };
         }
         prev = next;
-        step = step * two;
+        step = step.mul_pow2(2.0);
     }
-    None
 }
 
 /// Solves `eval(t) = 0` on `[lo, hi]` given sorted strictly-interior derivative extrema
 /// `interior_extrema ⊂ (lo, hi)` (Yuksel 2022 bounded-interval Rolle partitioning).
+/// `eval_abs(t)` evaluates the Horner running-error scale `∑ |c_k| · |t|^k` on the normalized
+/// polynomial (`max(|c_k|) == 1`).
 fn solve_bounded_intervals<S: Scalar>(
     eval: impl Fn(S) -> S,
+    eval_abs: impl Fn(S) -> S,
     deriv: impl Fn(S) -> S,
     lo: S,
     hi: S,
     interior_extrema: &[S],
-    degree: i32,
     mut push_root: impl FnMut(S),
 ) {
     let mut pts = SmallVec::<[S; 5]>::new();
@@ -203,15 +260,16 @@ fn solve_bounded_intervals<S: Scalar>(
         if was_crossed {
             continue;
         }
-        if i == 0 || i == last {
-            if v == S::ZERO {
-                push_root(pt);
-            }
+        let scale = eval_abs(pt).max(S::ONE);
+        // Boundary endpoints `lo`/`hi` are exact (only Horner evaluation roundoff `<= DEGENERATE_COEFF_TOL`),
+        // whereas interior critical points have `O(ε^(1/3))` location uncertainty (`<= NORMALIZED_ZERO_TOL`).
+        let tol = if i == 0 || i == last {
+            S::DEGENERATE_COEFF_TOL * scale
         } else {
-            let tol = S::NORMALIZED_ZERO_TOL * (S::ONE + pt.abs().powi(degree));
-            if v.abs() <= tol {
-                push_root(pt);
-            }
+            S::NORMALIZED_ZERO_TOL * scale
+        };
+        if v.abs() <= tol {
+            push_root(pt);
         }
     }
 }
@@ -249,12 +307,19 @@ pub(in crate::geom) fn solve_cubic_on<S: Scalar>(
             .collect();
     }
 
-    let three = S::from_f64(3.0);
-    let two = S::from_f64(2.0);
+    let d2 = c3.mul_f64(3.0);
+    let d1 = c2.mul_pow2(2.0);
     let eval = |t: S| c3.mul_add(t, c2).mul_add(t, c1).mul_add(t, c0);
-    let deriv = |t: S| (three * c3).mul_add(t, two * c2).mul_add(t, c1);
+    let eval_abs = |t: S| {
+        let a = t.abs();
+        c3.abs()
+            .mul_add(a, c2.abs())
+            .mul_add(a, c1.abs())
+            .mul_add(a, c0.abs())
+    };
+    let deriv = |t: S| d2.mul_add(t, d1).mul_add(t, c1);
 
-    let mut extrema = solve_quadratic(three * c3, two * c2, c1);
+    let mut extrema = solve_quadratic(d2, d1, c1);
     if let [e0, e1] = extrema.as_mut_slice()
         && *e0 > *e1
     {
@@ -262,7 +327,7 @@ pub(in crate::geom) fn solve_cubic_on<S: Scalar>(
     }
 
     let mut roots = SmallVec::<[S; 3]>::new();
-    solve_bounded_intervals(eval, deriv, lo, hi, &extrema, 3, |r| {
+    solve_bounded_intervals(eval, eval_abs, deriv, lo, hi, &extrema, |r| {
         if r.is_finite()
             && !roots
                 .iter()
@@ -301,10 +366,17 @@ pub(in crate::geom) fn solve_cubic<S: Scalar>(
         return solve_quadratic(c2, c1, c0).into_iter().collect();
     }
 
-    let three = S::from_f64(3.0);
-    let two = S::from_f64(2.0);
+    let d2 = c3.mul_f64(3.0);
+    let d1 = c2.mul_pow2(2.0);
     let eval = |t: S| c3.mul_add(t, c2).mul_add(t, c1).mul_add(t, c0);
-    let deriv = |t: S| (three * c3).mul_add(t, two * c2).mul_add(t, c1);
+    let eval_abs = |t: S| {
+        let a = t.abs();
+        c3.abs()
+            .mul_add(a, c2.abs())
+            .mul_add(a, c1.abs())
+            .mul_add(a, c0.abs())
+    };
+    let deriv = |t: S| d2.mul_add(t, d1).mul_add(t, c1);
 
     let mut roots = SmallVec::<[S; 3]>::new();
     let mut push_root = |r: S| {
@@ -318,7 +390,7 @@ pub(in crate::geom) fn solve_cubic<S: Scalar>(
     };
 
     // Extrema of p(t) are roots of p'(t) = 3*c3*t^2 + 2*c2*t + c1 = 0.
-    let mut extrema = solve_quadratic(three * c3, two * c2, c1);
+    let mut extrema = solve_quadratic(d2, d1, c1);
     if let [e0, e1] = extrema.as_mut_slice()
         && *e0 > *e1
     {
@@ -329,13 +401,12 @@ pub(in crate::geom) fn solve_cubic<S: Scalar>(
         // Since c3 > 0, e1 is the local maximum and e2 is the local minimum.
         let v1 = eval(e1);
         let v2 = eval(e2);
-        let tol1 = S::NORMALIZED_ZERO_TOL * (S::ONE + e1.abs().powi(3));
-        let tol2 = S::NORMALIZED_ZERO_TOL * (S::ONE + e2.abs().powi(3));
+        let tol1 = S::NORMALIZED_ZERO_TOL * eval_abs(e1).max(S::ONE);
+        let tol2 = S::NORMALIZED_ZERO_TOL * eval_abs(e2).max(S::ONE);
 
         if v1 > S::ZERO {
-            if let Some(bracket) = bracket_ray(eval, e1, -S::ONE) {
-                push_root(solve_bracket(eval, deriv, bracket.lo, bracket.hi));
-            }
+            let bracket = bracket_ray(eval, e1, -S::ONE);
+            push_root(solve_bracket(eval, deriv, bracket.lo, bracket.hi));
         } else if v1.abs() <= tol1 {
             push_root(e1);
         }
@@ -345,23 +416,21 @@ pub(in crate::geom) fn solve_cubic<S: Scalar>(
         }
 
         if v2 < S::ZERO {
-            if let Some(bracket) = bracket_ray(eval, e2, S::ONE) {
-                push_root(solve_bracket(eval, deriv, bracket.lo, bracket.hi));
-            }
+            let bracket = bracket_ray(eval, e2, S::ONE);
+            push_root(solve_bracket(eval, deriv, bracket.lo, bracket.hi));
         } else if v2.abs() <= tol2 {
             push_root(e2);
         }
     } else {
         // Strictly monotonic on ℝ: unique real root.
-        let inflection = -c2 / (three * c3);
+        let inflection = -c2 / d2;
         let v_inf = eval(inflection);
         if v_inf == S::ZERO {
             push_root(inflection);
         } else {
             let dir = if v_inf > S::ZERO { -S::ONE } else { S::ONE };
-            if let Some(bracket) = bracket_ray(eval, inflection, dir) {
-                push_root(solve_bracket(eval, deriv, bracket.lo, bracket.hi));
-            }
+            let bracket = bracket_ray(eval, inflection, dir);
+            push_root(solve_bracket(eval, deriv, bracket.lo, bracket.hi));
         }
     }
 
@@ -406,27 +475,30 @@ pub(in crate::geom) fn solve_quartic_on<S: Scalar>(
         return solve_cubic_on(c3, c2, c1, c0, lo, hi).into_iter().collect();
     }
 
-    let four = S::from_f64(4.0);
-    let three = S::from_f64(3.0);
-    let two = S::from_f64(2.0);
+    let d3 = c4.mul_pow2(4.0);
+    let d2 = c3.mul_f64(3.0);
+    let d1 = c2.mul_pow2(2.0);
     let eval = |t: S| {
         c4.mul_add(t, c3)
             .mul_add(t, c2)
             .mul_add(t, c1)
             .mul_add(t, c0)
     };
-    let deriv = |t: S| {
-        (four * c4)
-            .mul_add(t, three * c3)
-            .mul_add(t, two * c2)
-            .mul_add(t, c1)
+    let eval_abs = |t: S| {
+        let a = t.abs();
+        c4.abs()
+            .mul_add(a, c3.abs())
+            .mul_add(a, c2.abs())
+            .mul_add(a, c1.abs())
+            .mul_add(a, c0.abs())
     };
+    let deriv = |t: S| d3.mul_add(t, d2).mul_add(t, d1).mul_add(t, c1);
 
-    let mut extrema = solve_cubic_on(four * c4, three * c3, two * c2, c1, lo, hi);
+    let mut extrema = solve_cubic_on(d3, d2, d1, c1, lo, hi);
     extrema.sort_by(S::total_cmp);
 
     let mut roots = SmallVec::<[S; 4]>::new();
-    solve_bounded_intervals(eval, deriv, lo, hi, &extrema, 4, |r| {
+    solve_bounded_intervals(eval, eval_abs, deriv, lo, hi, &extrema, |r| {
         if r.is_finite()
             && !roots
                 .iter()
@@ -473,21 +545,24 @@ pub(in crate::geom) fn solve_quartic<S: Scalar>(
         return solve_cubic(c3, c2, c1, c0).into_iter().collect();
     }
 
-    let four = S::from_f64(4.0);
-    let three = S::from_f64(3.0);
-    let two = S::from_f64(2.0);
+    let d3 = c4.mul_pow2(4.0);
+    let d2 = c3.mul_f64(3.0);
+    let d1 = c2.mul_pow2(2.0);
     let eval = |t: S| {
         c4.mul_add(t, c3)
             .mul_add(t, c2)
             .mul_add(t, c1)
             .mul_add(t, c0)
     };
-    let deriv = |t: S| {
-        (four * c4)
-            .mul_add(t, three * c3)
-            .mul_add(t, two * c2)
-            .mul_add(t, c1)
+    let eval_abs = |t: S| {
+        let a = t.abs();
+        c4.abs()
+            .mul_add(a, c3.abs())
+            .mul_add(a, c2.abs())
+            .mul_add(a, c1.abs())
+            .mul_add(a, c0.abs())
     };
+    let deriv = |t: S| d3.mul_add(t, d2).mul_add(t, d1).mul_add(t, c1);
 
     let mut roots = SmallVec::<[S; 4]>::new();
     let mut push_root = |r: S| {
@@ -500,7 +575,7 @@ pub(in crate::geom) fn solve_quartic<S: Scalar>(
         }
     };
 
-    let mut extrema = solve_cubic(four * c4, three * c3, two * c2, c1);
+    let mut extrema = solve_cubic(d3, d2, d1, c1);
     extrema.sort_by(S::total_cmp);
 
     let vals: SmallVec<[S; 3]> = extrema.iter().map(|&e| eval(e)).collect();
@@ -512,9 +587,8 @@ pub(in crate::geom) fn solve_quartic<S: Scalar>(
         if let Some(c) = crossed.first_mut() {
             *c = true;
         }
-        if let Some(bracket) = bracket_ray(eval, first, -S::ONE) {
-            push_root(solve_bracket(eval, deriv, bracket.lo, bracket.hi));
-        }
+        let bracket = bracket_ray(eval, first, -S::ONE);
+        push_root(solve_bracket(eval, deriv, bracket.lo, bracket.hi));
     }
 
     for i in 0..extrema.len().saturating_sub(1) {
@@ -541,15 +615,14 @@ pub(in crate::geom) fn solve_quartic<S: Scalar>(
         if let Some(c) = crossed.last_mut() {
             *c = true;
         }
-        if let Some(bracket) = bracket_ray(eval, last, S::ONE) {
-            push_root(solve_bracket(eval, deriv, bracket.lo, bracket.hi));
-        }
+        let bracket = bracket_ray(eval, last, S::ONE);
+        push_root(solve_bracket(eval, deriv, bracket.lo, bracket.hi));
     }
 
     // Only emit an extremum as a tangential (even-multiplicity) root if neither adjacent
     // interval already crossed zero there.
     for ((&ext, &v), &was_crossed) in extrema.iter().zip(&vals).zip(&crossed) {
-        let tol = S::NORMALIZED_ZERO_TOL * (S::ONE + ext.abs().powi(4));
+        let tol = S::NORMALIZED_ZERO_TOL * eval_abs(ext).max(S::ONE);
         if !was_crossed && v.abs() <= tol {
             push_root(ext);
         }
@@ -559,28 +632,30 @@ pub(in crate::geom) fn solve_quartic<S: Scalar>(
 }
 
 /// Precomputed binomial coefficients `C(n, k)` for `0 <= n <= 9`.
-const BINOM: [[f64; 10]; 10] = [
-    [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-    [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-    [1.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-    [1.0, 3.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-    [1.0, 4.0, 6.0, 4.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-    [1.0, 5.0, 10.0, 10.0, 5.0, 1.0, 0.0, 0.0, 0.0, 0.0],
-    [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0, 0.0, 0.0, 0.0],
-    [1.0, 7.0, 21.0, 35.0, 35.0, 21.0, 7.0, 1.0, 0.0, 0.0],
-    [1.0, 8.0, 28.0, 56.0, 70.0, 56.0, 28.0, 8.0, 1.0, 0.0],
-    [1.0, 9.0, 36.0, 84.0, 126.0, 126.0, 84.0, 36.0, 9.0, 1.0],
+const BINOM: [[u32; 10]; 10] = [
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 2, 1, 0, 0, 0, 0, 0, 0, 0],
+    [1, 3, 3, 1, 0, 0, 0, 0, 0, 0],
+    [1, 4, 6, 4, 1, 0, 0, 0, 0, 0],
+    [1, 5, 10, 10, 5, 1, 0, 0, 0, 0],
+    [1, 6, 15, 20, 15, 6, 1, 0, 0, 0],
+    [1, 7, 21, 35, 35, 21, 7, 1, 0, 0],
+    [1, 8, 28, 56, 70, 56, 28, 8, 1, 0],
+    [1, 9, 36, 84, 126, 126, 84, 36, 9, 1],
 ];
 
-fn binom(n: usize, k: usize) -> f64 {
+#[inline]
+fn binom(n: usize, k: usize) -> u32 {
     BINOM
         .get(n)
         .and_then(|row| row.get(k))
         .copied()
-        .unwrap_or(0.0)
+        .unwrap_or(0)
 }
 
-/// Evaluates a Bernstein polynomial of degree `coeffs.len() - 1 <= 9` at `t` via de Casteljau.
+/// Evaluates a Bernstein polynomial of degree `coeffs.len() - 1 <= 9` at `t` via de Casteljau,
+/// hoisting `1 - t` once across all interpolation levels.
 pub(in crate::geom) fn eval_bernstein<S: Scalar>(coeffs: &[S], t: S) -> S {
     let n = coeffs.len();
     debug_assert!(
@@ -591,6 +666,13 @@ pub(in crate::geom) fn eval_bernstein<S: Scalar>(coeffs: &[S], t: S) -> S {
     if n == 0 {
         return S::ZERO;
     }
+    if t == S::ZERO {
+        return coeffs.first().copied().unwrap_or(S::ZERO);
+    }
+    if t == S::ONE {
+        return coeffs.last().copied().unwrap_or(S::ZERO);
+    }
+    let one_minus_t = S::ONE - t;
     let mut work = [S::ZERO; 10];
     let len = n.min(10);
     if let Some(dst) = work.get_mut(..len)
@@ -603,35 +685,55 @@ pub(in crate::geom) fn eval_bernstein<S: Scalar>(coeffs: &[S], t: S) -> S {
             if let (Some(&a), Some(&b)) = (work.get(i), work.get(i + 1))
                 && let Some(slot) = work.get_mut(i)
             {
-                *slot = a.lerp(b, t);
+                *slot = a.lerp_with_complement(b, t, one_minus_t);
             }
         }
     }
     work[0]
 }
 
-/// Evaluates the derivative of a Bernstein polynomial of degree `coeffs.len() - 1 <= 9` at `t`.
-fn eval_bernstein_deriv<S: Scalar>(coeffs: &[S], t: S) -> S {
+/// Evaluates both `p(t)` and `p'(t)` of a Bernstein polynomial (`coeffs.len() in 2..=10`) in a
+/// single de Casteljau triangle.
+fn eval_bernstein_and_deriv<S: Scalar>(coeffs: &[S], t: S) -> (S, S) {
     let n = coeffs.len();
     debug_assert!(
-        n <= 10,
-        "eval_bernstein_deriv supports degree <= 9, got {}",
-        n - 1
+        (2..=10).contains(&n),
+        "eval_bernstein_and_deriv expects degree in 1..=9, got len {n}"
     );
-    if n <= 1 {
-        return S::ZERO;
+    let len = n.min(10);
+    let deg = (len - 1) as f64;
+    if t == S::ZERO {
+        let c0 = coeffs.first().copied().unwrap_or(S::ZERO);
+        let c1 = coeffs.get(1).copied().unwrap_or(c0);
+        return (c0, (c1 - c0).mul_f64(deg));
     }
-    let deg = S::from_f64((n - 1) as f64);
-    let mut diff = [S::ZERO; 9];
-    let diff_len = (n - 1).min(9);
-    for i in 0..diff_len {
-        if let (Some(&a), Some(&b), Some(slot)) =
-            (coeffs.get(i), coeffs.get(i + 1), diff.get_mut(i))
-        {
-            *slot = deg * (b - a);
+    if t == S::ONE {
+        let cn = coeffs.get(len - 1).copied().unwrap_or(S::ZERO);
+        let cn_prev = coeffs.get(len - 2).copied().unwrap_or(cn);
+        return (cn, (cn - cn_prev).mul_f64(deg));
+    }
+    let one_minus_t = S::ONE - t;
+    let mut work = [S::ZERO; 10];
+    if let Some(dst) = work.get_mut(..len)
+        && let Some(src) = coeffs.get(..len)
+    {
+        dst.copy_from_slice(src);
+    }
+    for level in 1..(len - 1) {
+        for i in 0..(len - level) {
+            if let (Some(&a), Some(&b)) = (work.get(i), work.get(i + 1))
+                && let Some(slot) = work.get_mut(i)
+            {
+                *slot = a.lerp_with_complement(b, t, one_minus_t);
+            }
         }
     }
-    eval_bernstein(diff.get(..diff_len).unwrap_or(&[]), t)
+    let a = work[0];
+    let b = work[1];
+    (
+        a.lerp_with_complement(b, t, one_minus_t),
+        (b - a).mul_f64(deg),
+    )
 }
 
 /// Splits a Bernstein polynomial on `[0, 1]` at `t = 0.5` via exact de Casteljau subdivision.
@@ -670,20 +772,25 @@ pub(in crate::geom) fn bernstein_mul<S: Scalar>(lhs: &[S], rhs: &[S]) -> SmallVe
     let deg_a = lhs.len() - 1;
     let deg_b = rhs.len() - 1;
     let deg = deg_a + deg_b;
-    let mut out = SmallVec::from_elem(S::ZERO, deg + 1);
+    let mut out: SmallVec<[S; 10]> = SmallVec::from_elem(S::ZERO, deg + 1);
     for (i, &ai) in lhs.iter().enumerate() {
         let cm_i = binom(deg_a, i);
         for (j, &bj) in rhs.iter().enumerate() {
             if let Some(slot) = out.get_mut(i + j) {
-                let w = S::from_f64(cm_i * binom(deg_b, j));
-                *slot = w.mul_add(ai * bj, *slot);
+                let prod = ai * bj;
+                let w = cm_i * binom(deg_b, j);
+                *slot = if w == 1 {
+                    *slot + prod
+                } else {
+                    *slot + prod.mul_f64(f64::from(w))
+                };
             }
         }
     }
     for (k, slot) in out.iter_mut().enumerate() {
         let coeff = binom(deg, k);
-        if coeff > 0.0 {
-            *slot = *slot / S::from_f64(coeff);
+        if coeff > 1 {
+            *slot = slot.div_small_u32(coeff);
         }
     }
     out
@@ -700,15 +807,18 @@ pub(in crate::geom) fn bernstein_elevate<S: Scalar>(
     }
     while cur.len() - 1 < target_deg {
         let d = cur.len() - 1;
-        let next_d = S::from_f64((d + 1) as f64);
+        let denom = (d + 1) as u32;
+        let mut scaled = SmallVec::<[S; 10]>::with_capacity(d + 1);
+        for &c in &cur {
+            scaled.push(c.div_small_u32(denom));
+        }
         let mut next = SmallVec::with_capacity(d + 2);
         if let Some(&first) = cur.first() {
             next.push(first);
         }
         for k in 1..=d {
-            if let (Some(&prev), Some(&curr)) = (cur.get(k - 1), cur.get(k)) {
-                let alpha = S::from_f64(k as f64) / next_d;
-                next.push(curr.lerp(prev, alpha));
+            if let (Some(&prev), Some(&curr)) = (scaled.get(k - 1), scaled.get(k)) {
+                next.push(curr.mul_f64((d + 1 - k) as f64) + prev.mul_f64(k as f64));
             }
         }
         if let Some(&last) = cur.last() {
@@ -778,27 +888,49 @@ pub(in crate::geom) fn solve_bernstein_on_unit_interval<S: Scalar>(
 
     let norm: SmallVec<[S; 10]> = coeffs.iter().map(|&c| c / max_abs).collect();
     let eval = |t: S| eval_bernstein(&norm, t);
-    let deriv = |t: S| eval_bernstein_deriv(&norm, t);
+    let eval_and_deriv = |t: S| eval_bernstein_and_deriv(&norm, t);
 
     let mut push_root = |r: S| {
         if r.is_finite() && r >= -S::TIGHT_TOL && r <= S::ONE + S::TIGHT_TOL {
             let clamped = r.clamp_unit();
-            if !roots
-                .iter()
-                .any(|&existing| (existing - clamped).abs() <= S::UNIT_DEDUP_TOL)
+            if let Some(existing) = roots
+                .iter_mut()
+                .find(|&&mut e| (e - clamped).abs() <= S::UNIT_DEDUP_TOL)
             {
+                if eval(clamped).abs() < eval(*existing).abs() {
+                    *existing = clamped;
+                }
+            } else {
                 roots.push(clamped);
             }
         }
     };
 
+    let is_endpoint_root = |val: S, d: S, at_upper: bool| -> bool {
+        let av = val.abs();
+        let ad = d.abs();
+        if av <= S::BERNSTEIN_EVAL_TOL || av <= S::UNIT_DEDUP_TOL * ad {
+            return true;
+        }
+        // For perturbed multiple/tangent roots right at the domain boundary (`|val| <=
+        // NORMALIZED_ZERO_TOL`), require a stationary boundary minimum of `|p(t)|` (`p` moving
+        // away from zero into `[0, 1]`, i.e., `val * d >= 0` at `0` and `val * d <= 0` at `1`),
+        // rejecting retreating flanks of nearby interior roots.
+        let moves_away = if at_upper {
+            val * d <= S::ZERO
+        } else {
+            val * d >= S::ZERO
+        };
+        av <= S::NORMALIZED_ZERO_TOL && moves_away && ad <= S::TWO * S::NORMALIZED_ZERO_TOL.sqrt()
+    };
+
     if let Some(&first) = norm.first()
-        && first.abs() <= S::NORMALIZED_ZERO_TOL
+        && is_endpoint_root(first, eval_and_deriv(S::ZERO).1, false)
     {
         push_root(S::ZERO);
     }
     if let Some(&last) = norm.last()
-        && last.abs() <= S::NORMALIZED_ZERO_TOL
+        && is_endpoint_root(last, eval_and_deriv(S::ONE).1, true)
     {
         push_root(S::ONE);
     }
@@ -815,8 +947,9 @@ pub(in crate::geom) fn solve_bernstein_on_unit_interval<S: Scalar>(
         coeffs: norm.clone(),
     });
 
-    let sixteen = S::from_f64(16.0);
-    let inv_phi = S::from_f64(0.618_033_988_749_894_9);
+    const GOLDEN_RATIO_CONJUGATE: f64 = 0.618_033_988_749_894_9;
+
+    let inv_phi = S::from_f64(GOLDEN_RATIO_CONJUGATE);
 
     while let Some(BernsteinSpan { lo, hi, coeffs: b }) = stack.pop() {
         let Some(&b0) = b.first() else {
@@ -837,51 +970,44 @@ pub(in crate::geom) fn solve_bernstein_on_unit_interval<S: Scalar>(
             // flat tail like (1 - t)^9 near 1.0), only the endpoint can be a root; if p has a
             // unique extremum (e.g. (t - r)^4), bisect p'(t) = 0 directly without subdividing.
             let mut db = SmallVec::<[S; 9]>::new();
-            for pair in b.windows(2) {
-                if let [a, c] = *pair {
-                    db.push(c - a);
-                }
+            for &[a, c] in b.array_windows::<2>() {
+                db.push(c - a);
             }
             let d_vars = sign_variations(&db);
-            let check_global_endpoints = |push: &mut dyn FnMut(S)| {
-                if lo <= S::ZERO && b0.abs() <= S::NORMALIZED_ZERO_TOL {
-                    push(S::ZERO);
-                }
-                if hi >= S::ONE && bn.abs() <= S::NORMALIZED_ZERO_TOL {
-                    push(S::ONE);
-                }
-            };
             if d_vars == 0 {
-                check_global_endpoints(&mut push_root);
                 continue;
             }
             if d_vars == 1
                 && let (Some(&d0), Some(&dn)) = (db.first(), db.last())
                 && d0 * dn < S::ZERO
             {
-                let (mut a, mut c) = (lo, hi);
-                let mut da = deriv(a);
-                let dc = deriv(c);
-                if (da > S::ZERO && dc < S::ZERO) || (da < S::ZERO && dc > S::ZERO) {
-                    for _ in 0..S::MANTISSA_BITS {
-                        let m = a.midpoint(c);
-                        if m <= a || m >= c {
-                            break;
-                        }
-                        let dm = deriv(m);
-                        if (da > S::ZERO && dm < S::ZERO) || (da < S::ZERO && dm > S::ZERO) {
-                            c = m;
-                        } else {
-                            a = m;
-                            da = dm;
-                        }
+                // Bisect the local subdivided Bernstein derivative `db` directly on `s ∈ [0, 1]`:
+                // `d0 * dn < 0` guarantees opposite signs at `s = 0` and `s = 1` without global
+                // polynomial cancellation, and `d_vars == 1` guarantees a unique interior extremum.
+                let (mut s_lo, mut s_hi) = (S::ZERO, S::ONE);
+                let mut da = d0;
+                for _ in 0..S::MANTISSA_BITS {
+                    let s_mid = s_lo.midpoint(s_hi);
+                    if s_mid <= s_lo || s_mid >= s_hi {
+                        break;
                     }
-                    let ext = a.midpoint(c);
-                    if eval(ext).abs() <= S::NORMALIZED_ZERO_TOL {
-                        push_root(ext);
+                    let dm = eval_bernstein(&db, s_mid);
+                    if dm == S::ZERO {
+                        s_lo = s_mid;
+                        s_hi = s_mid;
+                        break;
+                    }
+                    if (da > S::ZERO && dm < S::ZERO) || (da < S::ZERO && dm > S::ZERO) {
+                        s_hi = s_mid;
+                    } else {
+                        s_lo = s_mid;
+                        da = dm;
                     }
                 }
-                check_global_endpoints(&mut push_root);
+                let ext = lo.lerp(hi, s_lo.midpoint(s_hi));
+                if eval(ext).abs() <= S::NORMALIZED_ZERO_TOL {
+                    push_root(ext);
+                }
                 continue;
             }
             if max_sub <= S::NORMALIZED_ZERO_TOL {
@@ -912,7 +1038,6 @@ pub(in crate::geom) fn solve_bernstein_on_unit_interval<S: Scalar>(
                 if eval(best_t).abs() <= S::NORMALIZED_ZERO_TOL {
                     push_root(best_t);
                 }
-                check_global_endpoints(&mut push_root);
                 continue;
             }
             if hi - lo <= S::UNIT_DEDUP_TOL {
@@ -923,26 +1048,36 @@ pub(in crate::geom) fn solve_bernstein_on_unit_interval<S: Scalar>(
                 continue;
             }
         } else if variations == 1 && b0 * bn < S::ZERO {
-            // Verify that the global normalized polynomial actually changes sign on `[lo, hi]`
-            // (de Casteljau roundoff in a flat zero band can flip `b0 * bn` without a real root).
+            // Only short-circuit to a single `solve_bracket` call when the opposite endpoint
+            // signs exceed de Casteljau evaluation roundoff (`BERNSTEIN_EVAL_TOL`); otherwise a
+            // near-zero endpoint root (e.g. a quadruple root at `lo` or `hi`) can flip sign by
+            // `O(ε)` roundoff and create a spurious `variations == 1` bracket masking a second
+            // root on the same span.
             let v_lo = eval(lo);
             let v_hi = eval(hi);
-            if (v_lo > S::ZERO && v_hi < S::ZERO) || (v_lo < S::ZERO && v_hi > S::ZERO) {
-                push_root(solve_bracket(eval, deriv, lo, hi));
+            let certified_crossing = (v_lo > S::BERNSTEIN_EVAL_TOL
+                && v_hi < -S::BERNSTEIN_EVAL_TOL)
+                || (v_lo < -S::BERNSTEIN_EVAL_TOL && v_hi > S::BERNSTEIN_EVAL_TOL);
+            if certified_crossing {
+                push_root(solve_bracket_with_deriv(eval_and_deriv, lo, hi, v_lo, v_hi));
                 continue;
             }
             if hi - lo <= S::UNIT_DEDUP_TOL {
-                let mid = lo.midpoint(hi);
-                let mut best_t = mid;
-                let mut best_val = eval(mid).abs();
-                for (cand, v) in [(lo, v_lo.abs()), (hi, v_hi.abs())] {
-                    if v < best_val {
-                        best_val = v;
-                        best_t = cand;
+                if (v_lo > S::ZERO && v_hi < S::ZERO) || (v_lo < S::ZERO && v_hi > S::ZERO) {
+                    push_root(solve_bracket_with_deriv(eval_and_deriv, lo, hi, v_lo, v_hi));
+                } else {
+                    let mid = lo.midpoint(hi);
+                    let mut best_t = mid;
+                    let mut best_val = eval(mid).abs();
+                    for (cand, v) in [(lo, v_lo.abs()), (hi, v_hi.abs())] {
+                        if v < best_val {
+                            best_val = v;
+                            best_t = cand;
+                        }
                     }
-                }
-                if best_val <= S::NORMALIZED_ZERO_TOL {
-                    push_root(best_t);
+                    if best_val <= S::NORMALIZED_ZERO_TOL {
+                        push_root(best_t);
+                    }
                 }
                 continue;
             }
@@ -964,33 +1099,44 @@ pub(in crate::geom) fn solve_bernstein_on_unit_interval<S: Scalar>(
         }
 
         let mid = lo.midpoint(hi);
-        if mid <= lo || mid >= hi {
-            if eval(lo).abs() <= S::NORMALIZED_ZERO_TOL {
-                push_root(lo);
-            }
-            continue;
-        }
         let (left, right) = split_bernstein_half(&b);
-        // Check if `mid` itself is a root (odd or even multiplicity) using the exact
-        // left/right Bernstein control polygons, without firing on monotone flat tails.
+        // Check if `mid` itself is a root:
+        // - Crossing (`left_near * right_near < 0`): accept only when `mid` is within
+        //   `UNIT_DEDUP_TOL` of the crossing (`|v_mid| <= UNIT_DEDUP_TOL * |f'(mid)|`) or within
+        //   evaluation roundoff (`|v_mid| <= BERNSTEIN_EVAL_TOL` for odd-multiplicity inflections).
+        // - Extremum (`(left_near - b_mid) * (right_near - b_mid) > 0`): accept when stationary
+        //   (`|f'(mid)| <= 2 * sqrt(NORMALIZED_ZERO_TOL)` for even-multiplicity roots).
+        // Keeping crossing and extremum gates separate prevents monotone flanks `O(1e-5)` away from
+        // a double root (where `|f'|` is small and `|v| <= NORMALIZED_ZERO_TOL`) from being pushed
+        // as spurious crossing duplicates.
         if let Some(&b_mid) = left.last()
             && b_mid.abs() <= S::NORMALIZED_ZERO_TOL
         {
-            let rel_tol = (sixteen * b_mid.abs())
-                .max(S::BERNSTEIN_EVAL_TOL * max_sub)
-                .max(S::MIN_POSITIVE);
-            if let Some(&left_near) = left
-                .iter()
-                .rev()
-                .skip(1)
-                .find(|&&c| (c - b_mid).abs() > rel_tol)
-                && let Some(&right_near) =
-                    right.iter().skip(1).find(|&&c| (c - b_mid).abs() > rel_tol)
-            {
-                let crosses = left_near * right_near < S::ZERO;
-                let extremum = (left_near - b_mid) * (right_near - b_mid) > S::ZERO;
-                if (crosses || extremum) && eval(mid).abs() <= S::NORMALIZED_ZERO_TOL {
-                    push_root(mid);
+            let (v_mid, d_mid_raw) = eval_and_deriv(mid);
+            if v_mid.abs() <= S::NORMALIZED_ZERO_TOL {
+                let d_mid = d_mid_raw.abs();
+                // `norm` has unit scale `1.0`, so subdivided Bernstein coefficients retain
+                // `O(BERNSTEIN_EVAL_TOL)` absolute roundoff even when `max_sub << 1`; filter
+                // out coefficients within `BERNSTEIN_EVAL_TOL` of `b_mid` so `1e-18` noise
+                // adjacent to a flat multiple root cannot spoof a monotone slope.
+                let rel_tol = S::BERNSTEIN_EVAL_TOL;
+                if let Some(&left_near) = left
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .find(|&&c| (c - b_mid).abs() > rel_tol)
+                    && let Some(&right_near) =
+                        right.iter().skip(1).find(|&&c| (c - b_mid).abs() > rel_tol)
+                {
+                    let crosses = left_near * right_near < S::ZERO;
+                    let extremum = (left_near - b_mid) * (right_near - b_mid) > S::ZERO;
+                    let at_crossing = crosses
+                        && (v_mid.abs() <= S::UNIT_DEDUP_TOL * d_mid
+                            || v_mid.abs() <= S::BERNSTEIN_EVAL_TOL);
+                    let at_extremum = extremum && d_mid <= S::TWO * S::NORMALIZED_ZERO_TOL.sqrt();
+                    if at_crossing || at_extremum {
+                        push_root(mid);
+                    }
                 }
             }
         }
@@ -1007,6 +1153,23 @@ pub(in crate::geom) fn solve_bernstein_on_unit_interval<S: Scalar>(
     }
 
     roots.sort_by(S::total_cmp);
+
+    // Final sorted deduplication pass: in-place replacement in `push_root` can shift two
+    // distinct slots to within `UNIT_DEDUP_TOL` of each other; merge adjacent duplicates
+    // keeping whichever has the smaller residual.
+    let mut deduped: SmallVec<[S; 9]> = SmallVec::with_capacity(roots.len());
+    for r in roots {
+        if let Some(prev) = deduped.last_mut()
+            && r - *prev <= S::UNIT_DEDUP_TOL
+        {
+            if eval(r).abs() < eval(*prev).abs() {
+                *prev = r;
+            }
+        } else {
+            deduped.push(r);
+        }
+    }
+    roots = deduped;
 
     // Fundamental theorem of algebra: a degree-`deg` polynomial has at most `deg` real roots.
     // Only coalesce when roundoff duplicates inside a flat multiple-root band push the count
@@ -1036,6 +1199,174 @@ pub(in crate::geom) fn solve_bernstein_on_unit_interval<S: Scalar>(
     }
 
     roots
+}
+
+/// Finds interior non-crossing local extrema `u ∈ [0, 1]` of a Bernstein polynomial `coeffs`
+/// where `|p(u)| <= abs_zero_tol` and `p(u)` turns back without crossing zero (`p(u)` and
+/// `p''(u)` do not have strictly opposite signs).
+///
+/// Used by ~106-bit [`DoubleDouble`](crate::geom::primitives::DoubleDouble) implicit solvers
+/// (`Arc × Bézier`, `Bézier × Bézier`) where `f64` input quantization (`O(ε_f64 · coord_scale /
+/// extent)`) can shift a grazing contact off zero by orders of magnitude more than
+/// `DoubleDouble::NORMALIZED_ZERO_TOL`.
+pub(in crate::geom) fn solve_bernstein_non_crossing_extrema<S: Scalar>(
+    coeffs: &[S],
+    abs_zero_tol: S,
+) -> SmallVec<[S; 8]> {
+    let n = coeffs.len();
+    debug_assert!(
+        (3..=10).contains(&n),
+        "solve_bernstein_non_crossing_extrema expects degree in 2..=9, got len {n}"
+    );
+    let mut extrema = SmallVec::<[S; 8]>::new();
+
+    // Quick full-interval convex-hull & sign-variation checks before subdividing.
+    let (mut min_c, mut max_c) = (S::INFINITY, -S::INFINITY);
+    for &c in coeffs {
+        if !c.is_finite() {
+            return extrema;
+        }
+        min_c = min_c.min(c);
+        max_c = max_c.max(c);
+    }
+    if min_c > abs_zero_tol || max_c < -abs_zero_tol {
+        return extrema;
+    }
+    let min_abs = coeffs.iter().map(|c| c.abs()).fold(S::INFINITY, S::min);
+    if min_abs > abs_zero_tol && sign_variations(coeffs) <= 1 {
+        return extrema;
+    }
+
+    // Derivative coefficients `db[i] = b_{i+1} - b_i` (up to positive factor `deg`) and
+    // second-derivative coefficients `ddb[i] = db[i+1] - db[i]` (up to `deg * (deg - 1)`).
+    let mut db_all = SmallVec::<[S; 9]>::with_capacity(n - 1);
+    for &[a, b] in coeffs.array_windows::<2>() {
+        db_all.push(b - a);
+    }
+    if sign_variations(&db_all) == 0 {
+        return extrema;
+    }
+    let db_max = db_all.iter().map(|c| c.abs()).fold(S::ZERO, S::max);
+    if db_max == S::ZERO || !db_max.is_finite() {
+        return extrema;
+    }
+    let db_norm: SmallVec<[S; 9]> = db_all.iter().map(|&c| c / db_max).collect();
+    let eval_db_and_deriv = |t: S| eval_bernstein_and_deriv(&db_norm, t);
+
+    let mut ddb = SmallVec::<[S; 8]>::with_capacity(n - 2);
+    for &[a, b] in db_all.array_windows::<2>() {
+        ddb.push(b - a);
+    }
+
+    let mut push_extremum = |u: S| {
+        if !u.is_finite() {
+            return;
+        }
+        let u = u.clamp_unit();
+        let val = eval_bernstein(coeffs, u);
+        if val.abs() <= abs_zero_tol {
+            let d2 = eval_bernstein(&ddb, u);
+            // Exclude secant bulges between two real crossings (`val` and `d2` strictly opposite
+            // in sign); keep 2nd-order (`val·d2 > 0`) and higher even-order (`d2 == 0`) contacts.
+            if ((val >= S::ZERO && d2 >= S::ZERO) || (val <= S::ZERO && d2 <= S::ZERO))
+                && !extrema.iter().any(|&e| (e - u).abs() <= S::UNIT_DEDUP_TOL)
+            {
+                extrema.push(u);
+            }
+        }
+    };
+
+    struct ExtremaSpan<S> {
+        lo: S,
+        hi: S,
+        b: SmallVec<[S; 10]>,
+    }
+    let mut stack: SmallVec<[ExtremaSpan<S>; 64]> = SmallVec::new();
+    stack.push(ExtremaSpan {
+        lo: S::ZERO,
+        hi: S::ONE,
+        b: SmallVec::from_slice(coeffs),
+    });
+
+    while let Some(ExtremaSpan { lo, hi, b }) = stack.pop() {
+        // 1. Exact Bernstein convex-hull prune: if all coefficients lie strictly above
+        //    `+abs_zero_tol` or strictly below `-abs_zero_tol`, `|p(u)| > abs_zero_tol`
+        //    everywhere on `[lo, hi]`.
+        let (mut sub_min, mut sub_max) = (S::INFINITY, -S::INFINITY);
+        for &c in &b {
+            sub_min = sub_min.min(c);
+            sub_max = sub_max.max(c);
+        }
+        if sub_min > abs_zero_tol || sub_max < -abs_zero_tol {
+            continue;
+        }
+
+        // 2. Monotonicity prune: a non-crossing extremum requires `p'` to change sign.
+        let mut db_sub = SmallVec::<[S; 9]>::with_capacity(b.len() - 1);
+        for &[a, c] in b.array_windows::<2>() {
+            db_sub.push(c - a);
+        }
+        let d_vars = sign_variations(&db_sub);
+        if d_vars == 0 {
+            continue;
+        }
+
+        // 3. Unique derivative sign change: reject strict local maxima above zero (`db: + -> -`
+        //    with `max(b0, bn) > eval_tol`) and strict local minima below zero (`db: - -> +` with
+        //    `min(b0, bn) < -eval_tol`) immediately; otherwise bracket-solve `db_norm = 0`.
+        if d_vars == 1
+            && let (Some(&d0), Some(&dn), Some(&b0), Some(&bn)) =
+                (db_sub.first(), db_sub.last(), b.first(), b.last())
+            && d0 * dn < S::ZERO
+        {
+            if (d0 > S::ZERO && (b0 > S::BERNSTEIN_EVAL_TOL || bn > S::BERNSTEIN_EVAL_TOL))
+                || (d0 < S::ZERO && (b0 < -S::BERNSTEIN_EVAL_TOL || bn < -S::BERNSTEIN_EVAL_TOL))
+            {
+                continue;
+            }
+            let dv_lo = eval_bernstein(&db_norm, lo);
+            let dv_hi = eval_bernstein(&db_norm, hi);
+            if (dv_lo > S::ZERO && dv_hi < S::ZERO) || (dv_lo < S::ZERO && dv_hi > S::ZERO) {
+                push_extremum(solve_bracket_with_deriv(
+                    eval_db_and_deriv,
+                    lo,
+                    hi,
+                    dv_lo,
+                    dv_hi,
+                ));
+                continue;
+            }
+        }
+
+        if hi - lo <= S::UNIT_DEDUP_TOL {
+            push_extremum(lo.midpoint(hi));
+            continue;
+        }
+
+        let mid = lo.midpoint(hi);
+        let (left, right) = split_bernstein_half(&b);
+        // Catch an exact extremum landing right on a dyadic split boundary `mid` (where both
+        // halves become monotone and would be pruned by `d_vars == 0`).
+        if let (Some(&b_mid), Some(&l_prev), Some(&r_next)) =
+            (left.last(), left.get(left.len() - 2), right.get(1))
+            && b_mid.abs() <= abs_zero_tol
+            && (b_mid - l_prev) * (r_next - b_mid) <= S::ZERO
+        {
+            push_extremum(mid);
+        }
+        stack.push(ExtremaSpan {
+            lo: mid,
+            hi,
+            b: right,
+        });
+        stack.push(ExtremaSpan {
+            lo,
+            hi: mid,
+            b: left,
+        });
+    }
+
+    extrema
 }
 
 #[cfg(test)]
@@ -1083,9 +1414,44 @@ mod tests {
         (coeffs, max_c)
     }
 
+    /// Draws a unit-interval root mixing continuous values with dyadic split landmarks
+    /// `(k / 2^n) + {-1, 0, +1} · ε` so de Casteljau midpoint boundaries are continuously hammered.
+    fn draw_unit_root(tc: &TestCase, lo: f64, hi: f64) -> f64 {
+        if tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) == 0 {
+            let depth = tc.draw(gs::integers::<u32>().min_value(1).max_value(6));
+            let denom = 1_u32 << depth;
+            let k = tc.draw(gs::integers::<u32>().min_value(1).max_value(denom - 1));
+            let ulp_off = tc.draw(gs::integers::<i8>().min_value(-1).max_value(1));
+            let cand = f64::from(k) / f64::from(denom) + f64::from(ulp_off) * f64::EPSILON;
+            if (lo..=hi).contains(&cand) {
+                tc.event("roots/dyadic_landmark");
+                return cand;
+            }
+        }
+        tc.draw(coord(lo, hi))
+    }
+
+    /// Draws a non-zero quadratic scale mixing normal range with extreme power-of-two exponents
+    /// (`2^[-850..-300]` and `2^[300..850]`) where `scale_pow2_for_quadratic` activates.
+    fn quadratic_scale(tc: &TestCase) -> f64 {
+        match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+            0 => {
+                tc.event("quadratic/extreme_exponent");
+                let exp = if tc.draw(gs::booleans()) {
+                    tc.draw(gs::integers::<i32>().min_value(300).max_value(850))
+                } else {
+                    tc.draw(gs::integers::<i32>().min_value(-850).max_value(-300))
+                };
+                let sign = if tc.draw(gs::booleans()) { 1.0 } else { -1.0 };
+                sign * 2.0_f64.powi(exp)
+            }
+            _ => nonzero_scale(tc, 0.1, 100.0),
+        }
+    }
+
     #[hegel::test]
     fn solve_quadratic_recovers_planted_roots_and_is_sound(tc: TestCase) {
-        let scale = nonzero_scale(&tc, 0.1, 100.0);
+        let scale = quadratic_scale(&tc);
         let r1 = tc.draw(coord(-5.0, 5.0));
         let r2 = match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
             0 => {
@@ -1173,20 +1539,37 @@ mod tests {
         let d = -scale * r1 * r2 * r3;
         let roots = solve_cubic(a, b, c, d);
 
-        // Triple roots have O(cbrt(eps)) ~ 6e-6 sensitivity in f64.
+        // Wilkinson first-order root conditioning: `|Δr| <= O(ε) · max_c · (1 + |r|³) / |p'(r)|`
+        // for simple roots (tight `1e-11` when well-conditioned), capped at `1e-3` for multiple roots.
         let bounded = solve_cubic_on(a, b, c, d, -5.5, 5.5);
-        for expected in [r1, r2, r3] {
+        let max_planted_c = a.abs().max(b.abs()).max(c.abs()).max(d.abs());
+        let planted = [r1, r2, r3];
+        for (idx, &expected) in planted.iter().enumerate() {
+            let deriv_mag = planted
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != idx)
+                .fold(scale.abs(), |acc, (_, &other)| {
+                    acc * (expected - other).abs()
+                });
+            let poly_mag = max_planted_c * (1.0 + expected.abs().powi(3));
+            let tol = if deriv_mag > 0.0 {
+                (256.0 * f64::EPSILON * poly_mag / deriv_mag).clamp(1e-11, 1e-3)
+            } else {
+                1e-3
+            };
             assert!(
-                roots.iter().any(|&r| (r - expected).abs() <= 1e-3),
-                "missed planted cubic root {expected} in {roots:?} for ({a}, {b}, {c}, {d})"
+                roots.iter().any(|&r| (r - expected).abs() <= tol),
+                "missed planted cubic root {expected} (deriv={deriv_mag:e}, tol={tol:e}) in {roots:?} for ({a}, {b}, {c}, {d})"
             );
             assert!(
-                bounded.iter().any(|&r| (r - expected).abs() <= 1e-3),
-                "missed planted bounded cubic root {expected} in {bounded:?} for ({a}, {b}, {c}, {d})"
+                bounded.iter().any(|&r| (r - expected).abs() <= tol),
+                "missed planted bounded cubic root {expected} (tol={tol:e}) in {bounded:?} for ({a}, {b}, {c}, {d})"
             );
         }
 
-        // Arbitrary & log-scale coefficients: residual soundness & sign-change completeness on [0, 1]
+        // Arbitrary & log-scale coefficients: residual soundness, bounded consistency, and
+        // multi-point interior sign-change completeness on [0, 1].
         let ([ca, cb, cc, cd], max_c) = nonzero_poly::<4>(&tc);
         if ca.abs() <= 1e-12 * max_c {
             tc.event("cubic/degenerate_leading");
@@ -1195,6 +1578,27 @@ mod tests {
         let eval = |t: f64| ((ca * t + cb) * t + cc) * t + cd;
         let croots = solve_cubic(ca, cb, cc, cd);
         let broots = solve_cubic_on(ca, cb, cc, cd, -1e-6, 1.0 + 1e-6);
+        assert!(solve_cubic_on(ca, cb, cc, cd, 1.0, 0.0).is_empty());
+        // Inflection-point crossing `(t - 0.5)^3 - δ` (zero derivative right at initial midpoint
+        // `0.5`, exercising `solve_bracket`'s `dv == 0` bisection fallback) and exact upper-bound
+        // root `hi = 1.0` (`v_hi == 0` fast return).
+        let infl_delta = 10.0_f64.powf(tc.draw(coord(-13.0, -6.0)));
+        let dr = infl_delta.cbrt();
+        let infl_r = 0.5 + dr;
+        // (t - 0.5)^3 - delta = t^3 - 1.5*t^2 + 0.75*t - (0.125 + delta)
+        // First-order Wilkinson root conditioning: `|Δr| <= O(ε) / (3 * dr²)`.
+        let infl_tol = (32.0 * f64::EPSILON / (3.0 * dr * dr)).max(1e-11);
+        let infl_roots = solve_cubic_on(1.0, -1.5, 0.75, -(0.125 + infl_delta), 0.0, 1.0);
+        assert!(
+            infl_roots.iter().any(|&r| (r - infl_r).abs() <= infl_tol),
+            "missed inflection-crossing cubic root {infl_r} (tol={infl_tol:e}) for delta={infl_delta:e}: {infl_roots:?}"
+        );
+        // Exact root at upper bracket endpoint `hi = 1.0`: `t^3 - 1 = 0` on `[0.0, 1.0]`.
+        let hi_root = solve_cubic_on(1.0, 0.0, 0.0, -1.0, 0.0, 1.0);
+        assert!(
+            hi_root.iter().any(|&r| (r - 1.0).abs() <= 1e-12),
+            "missed exact hi=1.0 cubic root: {hi_root:?}"
+        );
         assert!(croots.len() <= 3, "cubic returned >3 roots: {croots:?}");
         assert!(
             broots.len() <= 3,
@@ -1215,21 +1619,51 @@ mod tests {
         }
         for &r in &croots {
             let res = eval(r).abs();
-            let bound = 1e-7 * max_c * (1.0 + r.abs().powi(3));
+            let ar = r.abs();
+            let horner_scale =
+                (((ca.abs() * ar + cb.abs()) * ar + cc.abs()) * ar + cd.abs()).max(max_c);
+            let bound = 1e-7 * horner_scale + 18.0 * f64::EPSILON * max_c * ar.powi(3);
             assert!(res <= bound, "cubic residual {res} > {bound} at r={r}");
+            // Any root with Horner-level residual must be captured right on a bracket boundary.
+            if ar <= 1e50 && res <= 4.0 * f64::EPSILON * horner_scale {
+                let at_lo = solve_cubic_on(ca, cb, cc, cd, r, r + 1.0);
+                let at_hi = solve_cubic_on(ca, cb, cc, cd, r - 1.0, r);
+                assert!(
+                    at_lo
+                        .iter()
+                        .any(|&br| (br - r).abs() <= 1e-6 * r.abs().max(1.0))
+                        && at_hi
+                            .iter()
+                            .any(|&br| (br - r).abs() <= 1e-6 * r.abs().max(1.0)),
+                    "solve_cubic_on missed boundary root {r}: at_lo={at_lo:?}, at_hi={at_hi:?}"
+                );
+            }
+            // Every well-interior root of `solve_cubic` must also appear in `solve_cubic_on`.
+            if (1e-3..=1.0 - 1e-3).contains(&r) {
+                let deriv = (3.0 * ca * r + 2.0 * cb) * r + cc;
+                if deriv.abs() > 1e-6 * max_c {
+                    assert!(
+                        broots.iter().any(|&br| (br - r).abs() <= 1e-6),
+                        "solve_cubic_on missed interior simple root {r} from solve_cubic: broots={broots:?}"
+                    );
+                }
+            }
         }
-        let p0 = eval(0.0);
-        let p1 = eval(1.0);
-        if p0 * p1 < 0.0 && p0.abs() > 1e-9 * max_c && p1.abs() > 1e-9 * max_c {
-            tc.event("cubic/sign_change_in_unit_interval");
-            assert!(
-                croots.iter().any(|&r| (-1e-9..=1.0 + 1e-9).contains(&r)),
-                "missed sign-change root in [0, 1]: p0={p0}, p1={p1}, roots={croots:?}"
-            );
-            assert!(
-                broots.iter().any(|&r| (-1e-6..=1.0 + 1e-6).contains(&r)),
-                "missed bounded sign-change root in [0, 1]: p0={p0}, p1={p1}, broots={broots:?}"
-            );
+        let grid = [0.0, 0.25, 0.5, 0.75, 1.0];
+        for &[g0, g1] in grid.array_windows::<2>() {
+            let p0 = eval(g0);
+            let p1 = eval(g1);
+            if p0 * p1 < 0.0 && p0.abs() > 1e-9 * max_c && p1.abs() > 1e-9 * max_c {
+                tc.event("cubic/sign_change_in_unit_interval");
+                assert!(
+                    croots.iter().any(|&r| (g0 - 1e-7..=g1 + 1e-7).contains(&r)),
+                    "missed sign-change root in [{g0}, {g1}]: p0={p0}, p1={p1}, roots={croots:?}"
+                );
+                assert!(
+                    broots.iter().any(|&r| (g0 - 1e-6..=g1 + 1e-6).contains(&r)),
+                    "missed bounded sign-change root in [{g0}, {g1}]: p0={p0}, p1={p1}, broots={broots:?}"
+                );
+            }
         }
     }
 
@@ -1274,20 +1708,37 @@ mod tests {
         let e = scale * r1 * r2 * r3 * r4;
         let roots = solve_quartic(a, b, c, d, e);
 
-        // Quadruple roots have O(eps^(1/4)) ~ 1.2e-4 sensitivity in f64.
+        // Wilkinson first-order root conditioning: `|Δr| <= O(ε) · max_c · (1 + |r|⁴) / |p'(r)|`
+        // for simple roots (tight `1e-10` when well-conditioned), capped at `5e-3` for quadruple roots.
         let bounded = solve_quartic_on(a, b, c, d, e, -4.5, 4.5);
-        for expected in [r1, r2, r3, r4] {
+        let max_planted_c = a.abs().max(b.abs()).max(c.abs()).max(d.abs()).max(e.abs());
+        let planted = [r1, r2, r3, r4];
+        for (idx, &expected) in planted.iter().enumerate() {
+            let deriv_mag = planted
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != idx)
+                .fold(scale.abs(), |acc, (_, &other)| {
+                    acc * (expected - other).abs()
+                });
+            let poly_mag = max_planted_c * (1.0 + expected.abs().powi(4));
+            let tol = if deriv_mag > 0.0 {
+                (256.0 * f64::EPSILON * poly_mag / deriv_mag).clamp(1e-10, 5e-3)
+            } else {
+                5e-3
+            };
             assert!(
-                roots.iter().any(|&r| (r - expected).abs() <= 5e-3),
-                "missed planted quartic root {expected} in {roots:?} for ({a}, {b}, {c}, {d}, {e})"
+                roots.iter().any(|&r| (r - expected).abs() <= tol),
+                "missed planted quartic root {expected} (deriv={deriv_mag:e}, tol={tol:e}) in {roots:?} for ({a}, {b}, {c}, {d}, {e})"
             );
             assert!(
-                bounded.iter().any(|&r| (r - expected).abs() <= 5e-3),
-                "missed planted bounded quartic root {expected} in {bounded:?} for ({a}, {b}, {c}, {d}, {e})"
+                bounded.iter().any(|&r| (r - expected).abs() <= tol),
+                "missed planted bounded quartic root {expected} (tol={tol:e}) in {bounded:?} for ({a}, {b}, {c}, {d}, {e})"
             );
         }
 
-        // Arbitrary & log-scale coefficients: residual soundness & sign-change completeness on [0, 1]
+        // Arbitrary & log-scale coefficients: residual soundness, bounded consistency, and
+        // multi-point interior sign-change completeness on [0, 1].
         let ([qa, qb, qc, qd, qe], max_c) = nonzero_poly::<5>(&tc);
         if qa.abs() <= 1e-12 * max_c {
             tc.event("quartic/degenerate_leading");
@@ -1296,6 +1747,8 @@ mod tests {
         let eval = |t: f64| (((qa * t + qb) * t + qc) * t + qd) * t + qe;
         let qroots = solve_quartic(qa, qb, qc, qd, qe);
         let broots = solve_quartic_on(qa, qb, qc, qd, qe, -1e-6, 1.0 + 1e-6);
+        assert!(solve_quartic_on(qa, qb, qc, qd, qe, 1.0, 0.0).is_empty());
+        assert!(solve_quartic_on(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0).is_empty());
         assert!(qroots.len() <= 4, "quartic returned >4 roots: {qroots:?}");
         assert!(
             broots.len() <= 4,
@@ -1316,21 +1769,50 @@ mod tests {
         }
         for &r in &qroots {
             let res = eval(r).abs();
-            let bound = 1e-6 * max_c * (1.0 + r.abs().powi(4));
+            let ar = r.abs();
+            let horner_scale =
+                ((((qa.abs() * ar + qb.abs()) * ar + qc.abs()) * ar + qd.abs()) * ar + qe.abs())
+                    .max(max_c);
+            let bound = 1e-6 * horner_scale + 18.0 * f64::EPSILON * max_c * ar.powi(4);
             assert!(res <= bound, "quartic residual {res} > {bound} at r={r}");
+            if ar <= 1e50 && res <= 4.0 * f64::EPSILON * horner_scale {
+                let at_lo = solve_quartic_on(qa, qb, qc, qd, qe, r, r + 1.0);
+                let at_hi = solve_quartic_on(qa, qb, qc, qd, qe, r - 1.0, r);
+                assert!(
+                    at_lo
+                        .iter()
+                        .any(|&br| (br - r).abs() <= 1e-5 * r.abs().max(1.0))
+                        && at_hi
+                            .iter()
+                            .any(|&br| (br - r).abs() <= 1e-5 * r.abs().max(1.0)),
+                    "solve_quartic_on missed boundary root {r}: at_lo={at_lo:?}, at_hi={at_hi:?}"
+                );
+            }
+            if (1e-3..=1.0 - 1e-3).contains(&r) {
+                let deriv = ((4.0 * qa * r + 3.0 * qb) * r + 2.0 * qc) * r + qd;
+                if deriv.abs() > 1e-5 * max_c {
+                    assert!(
+                        broots.iter().any(|&br| (br - r).abs() <= 1e-5),
+                        "solve_quartic_on missed interior simple root {r} from solve_quartic: broots={broots:?}"
+                    );
+                }
+            }
         }
-        let p0 = eval(0.0);
-        let p1 = eval(1.0);
-        if p0 * p1 < 0.0 && p0.abs() > 1e-9 * max_c && p1.abs() > 1e-9 * max_c {
-            tc.event("quartic/sign_change_in_unit_interval");
-            assert!(
-                qroots.iter().any(|&r| (-1e-9..=1.0 + 1e-9).contains(&r)),
-                "missed sign-change root in [0, 1]: p0={p0}, p1={p1}, roots={qroots:?}"
-            );
-            assert!(
-                broots.iter().any(|&r| (-1e-6..=1.0 + 1e-6).contains(&r)),
-                "missed bounded sign-change root in [0, 1]: p0={p0}, p1={p1}, broots={broots:?}"
-            );
+        let grid = [0.0, 0.25, 0.5, 0.75, 1.0];
+        for &[g0, g1] in grid.array_windows::<2>() {
+            let p0 = eval(g0);
+            let p1 = eval(g1);
+            if p0 * p1 < 0.0 && p0.abs() > 1e-9 * max_c && p1.abs() > 1e-9 * max_c {
+                tc.event("quartic/sign_change_in_unit_interval");
+                assert!(
+                    qroots.iter().any(|&r| (g0 - 1e-6..=g1 + 1e-6).contains(&r)),
+                    "missed sign-change root in [{g0}, {g1}]: p0={p0}, p1={p1}, roots={qroots:?}"
+                );
+                assert!(
+                    broots.iter().any(|&r| (g0 - 1e-5..=g1 + 1e-5).contains(&r)),
+                    "missed bounded sign-change root in [{g0}, {g1}]: p0={p0}, p1={p1}, broots={broots:?}"
+                );
+            }
         }
     }
 
@@ -1338,7 +1820,8 @@ mod tests {
     fn solve_bernstein_on_unit_interval_recovers_planted_roots_and_is_sound(tc: TestCase) {
         let scale = nonzero_scale(&tc, 0.1, 20.0);
         let mut planted = smallvec::SmallVec::<[f64; 9]>::new();
-        let (deg, tol) = match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+        let (deg, tol): (usize, f64) = match tc.draw(gs::integers::<u8>().min_value(0).max_value(4))
+        {
             0 => {
                 // General degree 4, 6, or 9 with >= 2 roots in [0, 1] (and occasional double root).
                 let deg = match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
@@ -1355,13 +1838,13 @@ mod tests {
                         9_usize
                     }
                 };
-                let r0 = tc.draw(coord(0.0, 1.0));
+                let r0 = draw_unit_root(&tc, 0.0, 1.0);
                 planted.push(r0);
                 let r1 = if tc.draw(gs::booleans()) {
                     tc.event("bernstein/planted_double_root");
                     r0
                 } else {
-                    tc.draw(coord(0.0, 1.0))
+                    draw_unit_root(&tc, 0.0, 1.0)
                 };
                 planted.push(r1);
                 for _ in 2..deg {
@@ -1383,10 +1866,15 @@ mod tests {
                 (8, 5e-3)
             }
             2 => {
-                // Degree-8 with two distinct quadruple roots (stresses flat zero-band recovery).
+                // Degree-8 with two distinct quadruple roots (including dyadic 0.5 mid-splits
+                // that stress flat zero-band & mid-split extremum recovery).
                 tc.event("bernstein/two_quadruple_roots");
-                let r0 = tc.draw(coord(0.1, 0.45));
-                let r1 = tc.draw(coord(r0 + 0.1, 0.9));
+                let (r0, r1) = if tc.draw(gs::booleans()) {
+                    (0.5, tc.draw(coord(0.6, 0.9)))
+                } else {
+                    let r0 = tc.draw(coord(0.1, 0.45));
+                    (r0, tc.draw(coord(r0 + 0.1, 0.9)))
+                };
                 for r in [r0, r1] {
                     for _ in 0..4 {
                         planted.push(r);
@@ -1394,12 +1882,35 @@ mod tests {
                 }
                 (8, 5e-3)
             }
+            3 => {
+                // Tight positive double-root pair `(t - r1)²(t - r2)²` (`r2 - r1 ∈ [1e-8.5, 1e-6.5]`,
+                // stressing `variations == 0` with `d_vars >= 2` narrow spans & sorted dedup) and
+                // non-dyadic upper-half double root (`r ∈ (0.55, 0.95)` hitting 53-bit `db` ULP).
+                if tc.draw(gs::booleans()) {
+                    tc.event("bernstein/tight_double_pair");
+                    let r0 = tc.draw(coord(0.15, 0.80));
+                    let gap = 10.0_f64.powf(tc.draw(coord(-8.5, -6.5)));
+                    for r in [r0, r0 + gap] {
+                        planted.push(r);
+                        planted.push(r);
+                    }
+                    (4, 5e-3)
+                } else {
+                    tc.event("bernstein/non_dyadic_upper_double");
+                    let r0 = tc.draw(coord(0.55, 0.95));
+                    planted.push(r0);
+                    planted.push(r0);
+                    planted.push(tc.draw(coord(-2.0, -0.5)));
+                    planted.push(tc.draw(coord(1.5, 3.0)));
+                    (4, 5e-3)
+                }
+            }
             _ => {
-                // Degree-9 with an octuple root + nearby simple root (stresses unverified-bracket
-                // guard and Wilkinson ε^(1/9) conditioning).
+                // Degree-9 with an octuple root + nearby simple root (including very close
+                // separations down to `1e-6` stressing small-span recovery & dedup).
                 tc.event("bernstein/octuple_plus_simple");
                 let r0 = tc.draw(coord(0.15, 0.85));
-                let delta = tc.draw(coord(0.005, 0.08));
+                let delta = 10.0_f64.powf(tc.draw(coord(-6.0, -1.1)));
                 let r1 = if tc.draw(gs::booleans()) {
                     r0 + delta
                 } else {
@@ -1426,6 +1937,12 @@ mod tests {
             "deg-{deg} Bernstein returned {} > {deg} roots: {roots:?}",
             roots.len()
         );
+        for &[a, b_r] in roots.array_windows::<2>() {
+            assert!(
+                a < b_r && b_r - a > crate::geom::SQRT_EPSILON,
+                "Bernstein roots not strictly ascending & deduplicated: {roots:?}"
+            );
+        }
         let max_b = b.iter().map(|c| c.abs()).fold(0.0_f64, f64::max);
         for &r in &roots {
             assert!((0.0..=1.0).contains(&r), "root {r} outside [0, 1]");
@@ -1436,16 +1953,30 @@ mod tests {
                 1e-6 * max_b
             );
         }
-        for &expected in &planted {
+        for (idx, &expected) in planted.iter().enumerate() {
             if (0.0..=1.0).contains(&expected) {
+                let deriv_mag = planted
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != idx)
+                    .fold(scale.abs(), |acc, (_, &other)| {
+                        acc * (expected - other).abs()
+                    });
+                // Wilkinson first-order conditioning on [0, 1] (`|Δr| <= O(ε) · max_b / |p'(r)|`),
+                // clamped to `[1e-10, tol]` so well-conditioned simple roots are verified tightly.
+                let eff_tol = if deriv_mag > 0.0 {
+                    (256.0 * f64::EPSILON * max_b / deriv_mag).clamp(1e-10, tol)
+                } else {
+                    tol
+                };
                 assert!(
-                    roots.iter().any(|&r| (r - expected).abs() <= tol),
-                    "missed planted Bernstein root {expected} (deg={deg}) in {roots:?} for {b:?}"
+                    roots.iter().any(|&r| (r - expected).abs() <= eff_tol),
+                    "missed planted Bernstein root {expected} (deg={deg}, deriv={deriv_mag:e}, tol={eff_tol:e}) in {roots:?} for {b:?}"
                 );
             }
         }
 
-        // Arbitrary Bernstein coefficients of degree 9: soundness & sign-change completeness.
+        // Arbitrary Bernstein coefficients of degree 9: soundness, ordering, and 5-point sign-change completeness.
         let (arb, max_c) = nonzero_poly::<10>(&tc);
         let aroots = solve_bernstein_on_unit_interval(&arb);
         tc.event_value("bernstein/arb_deg9_root_count", aroots.len() as f64);
@@ -1453,20 +1984,29 @@ mod tests {
             aroots.len() <= 9,
             "deg-9 Bernstein returned >9 roots: {aroots:?}"
         );
+        for &[a, b_r] in aroots.array_windows::<2>() {
+            assert!(
+                a < b_r,
+                "arbitrary Bernstein roots not strictly ascending: {aroots:?}"
+            );
+        }
         for &r in &aroots {
             assert!((0.0..=1.0).contains(&r), "root {r} outside [0, 1]");
             let res = eval_bernstein(&arb, r).abs();
             let bound = 1e-6 * max_c;
             assert!(res <= bound, "Bernstein residual {res} > {bound} at r={r}");
         }
-        let p0 = eval_bernstein(&arb, 0.0);
-        let p1 = eval_bernstein(&arb, 1.0);
-        if p0 * p1 < 0.0 && p0.abs() > 1e-9 * max_c && p1.abs() > 1e-9 * max_c {
-            tc.event("bernstein/sign_change_in_unit_interval");
-            assert!(
-                !aroots.is_empty(),
-                "missed sign-change root in [0, 1]: p0={p0}, p1={p1}"
-            );
+        let grid = [0.0, 0.25, 0.5, 0.75, 1.0];
+        for &[g0, g1] in grid.array_windows::<2>() {
+            let p0 = eval_bernstein(&arb, g0);
+            let p1 = eval_bernstein(&arb, g1);
+            if p0 * p1 < 0.0 && p0.abs() > 1e-9 * max_c && p1.abs() > 1e-9 * max_c {
+                tc.event("bernstein/sign_change_in_unit_interval");
+                assert!(
+                    aroots.iter().any(|&r| (g0 - 1e-7..=g1 + 1e-7).contains(&r)),
+                    "missed sign-change root in [{g0}, {g1}]: p0={p0}, p1={p1}, aroots={aroots:?}"
+                );
+            }
         }
     }
 
@@ -1561,6 +2101,383 @@ mod tests {
                     "steep root accuracy loss: found={found}, expected={expected}, diff={:e} > tol={tol:e}",
                     (found - expected).abs()
                 );
+            }
+        }
+    }
+
+    /// Direct oracle for the ~106-bit [`DoubleDouble`] instantiations of `solve_quadratic`,
+    /// `solve_cubic{,_on}`, `solve_quartic{,_on}`, `solve_bernstein_on_unit_interval`, and
+    /// `solve_bracket` (including `BRACKET_REL_TOL = 4·ε_dd` and clustered roots closer than `f64::EPSILON`).
+    #[hegel::test]
+    fn double_double_root_solvers_satisfy_extended_precision(tc: TestCase) {
+        use super::solve_bracket;
+        use crate::geom::primitives::DoubleDouble;
+
+        let dd = DoubleDouble::from_f64;
+
+        match tc.draw(gs::integers::<u8>().min_value(0).max_value(5)) {
+            // 0: DoubleDouble quadratic on double, sub-f64-ULP clustered (`1e-16..1e-6`), and
+            //    extreme-exponent (`2^±850`) roots exercising `scale_pow2_for_quadratic`.
+            0 => {
+                let scale = dd(quadratic_scale(&tc));
+                let r1 = dd(tc.draw(coord(-5.0, 5.0)));
+                let (r2, is_double) = match tc.draw(gs::integers::<u8>().min_value(0).max_value(2))
+                {
+                    0 => {
+                        tc.event("dd_roots/quad_distinct");
+                        (dd(tc.draw(coord(-5.0, 5.0))), false)
+                    }
+                    1 => {
+                        tc.event("dd_roots/quad_double");
+                        (r1, true)
+                    }
+                    _ => {
+                        tc.event("dd_roots/quad_sub_f64_clustered");
+                        (r1 + dd(10.0_f64.powf(tc.draw(coord(-16.0, -6.0)))), false)
+                    }
+                };
+                let a = scale;
+                let b = -(scale * (r1 + r2));
+                let c = scale * r1 * r2;
+                let roots = solve_quadratic(a, b, c);
+                let sep = (r1 - r2).abs().to_f64();
+                let r_scale = r1.abs().max(r2.abs()).to_f64().max(1.0);
+                // Exact quadratic root conditioning in DoubleDouble:
+                // `|Δr| <= O(ε_dd / max(sep, √ε_dd)) * r_scale²`.
+                let eps_dd = DoubleDouble::EPSILON.to_f64();
+                let tol = (128.0 * eps_dd / sep.max(eps_dd.sqrt())) * r_scale * r_scale;
+                for expected in [r1, r2] {
+                    assert!(
+                        roots.iter().any(|&r| (r - expected).abs().to_f64() <= tol),
+                        "DD quadratic missed root {expected:?} (tol={tol:e}, sep={sep:e}, is_double={is_double}) in {roots:?}"
+                    );
+                }
+            }
+            // 1: DoubleDouble cubic (distinct, double, triple, clustered).
+            1 => {
+                let scale = dd(nonzero_scale(&tc, 0.1, 50.0));
+                let r1 = dd(tc.draw(coord(-4.0, 4.0)));
+                let (r2, r3, tol) = match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+                    0 => {
+                        tc.event("dd_roots/cubic_distinct");
+                        let r2 = dd(tc.draw(coord(-4.0, 4.0)));
+                        let r3 = dd(tc.draw(coord(-4.0, 4.0)));
+                        let min_sep = (r1 - r2)
+                            .abs()
+                            .min((r1 - r3).abs())
+                            .min((r2 - r3).abs())
+                            .to_f64();
+                        (r2, r3, if min_sep > 1e-2 { 1e-24 } else { 1e-7 })
+                    }
+                    1 => {
+                        tc.event("dd_roots/cubic_double");
+                        (r1, dd(tc.draw(coord(-4.0, 4.0))), 1e-7)
+                    }
+                    2 => {
+                        tc.event("dd_roots/cubic_triple");
+                        (r1, r1, 1e-6)
+                    }
+                    _ => {
+                        tc.event("dd_roots/cubic_clustered");
+                        let d1 = dd(10.0_f64.powf(tc.draw(coord(-9.0, -4.0))));
+                        let d2 = dd(10.0_f64.powf(tc.draw(coord(-9.0, -4.0))));
+                        (r1 + d1, r1 + d1 + d2, 1e-6)
+                    }
+                };
+                let a = scale;
+                let b = -(scale * (r1 + r2 + r3));
+                let c = scale * (r1 * r2 + r2 * r3 + r3 * r1);
+                let d = -(scale * r1 * r2 * r3);
+                let roots = solve_cubic(a, b, c, d);
+                let bounded = solve_cubic_on(a, b, c, d, dd(-4.5), dd(4.5));
+                for expected in [r1, r2, r3] {
+                    assert!(
+                        roots.iter().any(|&r| (r - expected).abs().to_f64() <= tol),
+                        "DD cubic missed root {expected:?} (tol={tol:e}) in {roots:?}"
+                    );
+                    assert!(
+                        bounded
+                            .iter()
+                            .any(|&r| (r - expected).abs().to_f64() <= tol),
+                        "DD bounded cubic missed root {expected:?} (tol={tol:e}) in {bounded:?}"
+                    );
+                }
+            }
+            // 2: DoubleDouble quartic (distinct, double, triple, quadruple).
+            2 => {
+                let scale = dd(nonzero_scale(&tc, 0.1, 50.0));
+                let r1 = dd(tc.draw(coord(-3.0, 3.0)));
+                let (r2, r3, r4, tol) =
+                    match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+                        0 => {
+                            tc.event("dd_roots/quartic_distinct");
+                            let r2 = dd(tc.draw(coord(-3.0, 3.0)));
+                            let r3 = dd(tc.draw(coord(-3.0, 3.0)));
+                            let r4 = dd(tc.draw(coord(-3.0, 3.0)));
+                            let min_sep = [
+                                (r1 - r2).abs(),
+                                (r1 - r3).abs(),
+                                (r1 - r4).abs(),
+                                (r2 - r3).abs(),
+                                (r2 - r4).abs(),
+                                (r3 - r4).abs(),
+                            ]
+                            .into_iter()
+                            .fold(DoubleDouble::from_f64(f64::INFINITY), DoubleDouble::min)
+                            .to_f64();
+                            (r2, r3, r4, if min_sep > 1e-2 { 1e-22 } else { 1e-5 })
+                        }
+                        1 => {
+                            tc.event("dd_roots/quartic_double");
+                            (
+                                r1,
+                                dd(tc.draw(coord(-3.0, 3.0))),
+                                dd(tc.draw(coord(-3.0, 3.0))),
+                                1e-5,
+                            )
+                        }
+                        2 => {
+                            tc.event("dd_roots/quartic_triple");
+                            (r1, r1, dd(tc.draw(coord(-3.0, 3.0))), 1e-5)
+                        }
+                        _ => {
+                            tc.event("dd_roots/quartic_quadruple");
+                            (r1, r1, r1, 2e-3)
+                        }
+                    };
+                let a = scale;
+                let b = -(scale * (r1 + r2 + r3 + r4));
+                let c = scale * (r1 * r2 + r1 * r3 + r1 * r4 + r2 * r3 + r2 * r4 + r3 * r4);
+                let d = -(scale * (r1 * r2 * r3 + r1 * r2 * r4 + r1 * r3 * r4 + r2 * r3 * r4));
+                let e = scale * r1 * r2 * r3 * r4;
+                let roots = solve_quartic(a, b, c, d, e);
+                let bounded = solve_quartic_on(a, b, c, d, e, dd(-3.5), dd(3.5));
+                for expected in [r1, r2, r3, r4] {
+                    assert!(
+                        roots.iter().any(|&r| (r - expected).abs().to_f64() <= tol),
+                        "DD quartic missed root {expected:?} (tol={tol:e}) in {roots:?}"
+                    );
+                    assert!(
+                        bounded
+                            .iter()
+                            .any(|&r| (r - expected).abs().to_f64() <= tol),
+                        "DD bounded quartic missed root {expected:?} (tol={tol:e}) in {bounded:?}"
+                    );
+                }
+            }
+            // 3: DoubleDouble Bernstein degree 4/6/8/9 with simple, double, and quadruple roots.
+            3 => {
+                let scale = dd(nonzero_scale(&tc, 0.1, 20.0));
+                let mut planted = smallvec::SmallVec::<[DoubleDouble; 9]>::new();
+                let (deg, tol) = match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
+                    0 => {
+                        tc.event("dd_roots/bernstein_distinct_deg9");
+                        let r0 = dd(draw_unit_root(&tc, 0.05, 0.30));
+                        let r1 = dd(draw_unit_root(&tc, 0.35, 0.65));
+                        let r2 = dd(draw_unit_root(&tc, 0.70, 0.95));
+                        planted.extend([r0, r1, r2]);
+                        for _ in 3..9 {
+                            planted.push(dd(tc.draw(coord(1.2, 2.5))));
+                        }
+                        (9_usize, 1e-24)
+                    }
+                    1 => {
+                        tc.event("dd_roots/bernstein_four_double_roots");
+                        let r0 = dd(tc.draw(coord(0.05, 0.25)));
+                        let r1 = dd(tc.draw(coord(r0.to_f64() + 0.05, 0.50)));
+                        let r2 = dd(tc.draw(coord(r1.to_f64() + 0.05, 0.75)));
+                        let r3 = dd(tc.draw(coord(r2.to_f64() + 0.05, 0.95)));
+                        for r in [r0, r1, r2, r3] {
+                            planted.push(r);
+                            planted.push(r);
+                        }
+                        (8, 1e-5)
+                    }
+                    _ => {
+                        tc.event("dd_roots/bernstein_two_quadruple_roots");
+                        let r0 = dd(tc.draw(coord(0.1, 0.45)));
+                        let r1 = dd(tc.draw(coord(r0.to_f64() + 0.1, 0.9)));
+                        for r in [r0, r1] {
+                            for _ in 0..4 {
+                                planted.push(r);
+                            }
+                        }
+                        (8, 5e-3)
+                    }
+                };
+                let mut b = smallvec::SmallVec::<[DoubleDouble; 10]>::from_slice(&[scale]);
+                for &ri in &planted {
+                    b = bernstein_mul(&b, &[-ri, DoubleDouble::ONE - ri]);
+                }
+                let roots = solve_bernstein_on_unit_interval(&b);
+                assert!(
+                    roots.len() <= deg,
+                    "DD deg-{deg} Bernstein returned {} > {deg} roots",
+                    roots.len()
+                );
+                for &[a, b_r] in roots.array_windows::<2>() {
+                    assert!(
+                        a < b_r,
+                        "DD Bernstein roots not strictly ascending: {roots:?}"
+                    );
+                }
+                let max_b = b
+                    .iter()
+                    .map(|c| c.abs())
+                    .fold(DoubleDouble::ZERO, DoubleDouble::max);
+                for &r in &roots {
+                    assert!(r >= DoubleDouble::ZERO && r <= DoubleDouble::ONE);
+                    let res = eval_bernstein(&b, r).abs();
+                    assert!(
+                        res <= dd(1e-10) * max_b,
+                        "DD Bernstein residual {res:?} > 1e-10 * {max_b:?} at {r:?}"
+                    );
+                }
+                for &expected in &planted {
+                    if expected >= DoubleDouble::ZERO && expected <= DoubleDouble::ONE {
+                        assert!(
+                            roots.iter().any(|&r| (r - expected).abs().to_f64() <= tol),
+                            "DD Bernstein missed planted root {expected:?} (tol={tol:e}) in {roots:?}"
+                        );
+                    }
+                }
+            }
+            // 4: Direct DoubleDouble `solve_bracket` oracle verifying `BRACKET_REL_TOL = 4·ε_dd = 2^-102`.
+            4 => {
+                let lo = dd(tc.draw(coord(-10.0, 0.0)));
+                let hi = dd(tc.draw(coord(1.0, 10.0)));
+                let frac = dd(tc.draw(coord(0.05, 0.95)));
+                let expected = lo + frac * (hi - lo);
+                let tol = DoubleDouble::EPSILON.mul_pow2(8.0)
+                    * lo.abs().max(hi.abs()).max(DoubleDouble::ONE);
+                let found = match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
+                    0 => {
+                        tc.event("dd_roots/bracket_deg7");
+                        solve_bracket(
+                            |t| (t - expected).powi(7),
+                            |t| dd(7.0) * (t - expected).powi(6),
+                            lo,
+                            hi,
+                        )
+                    }
+                    1 => {
+                        tc.event("dd_roots/bracket_deg9");
+                        solve_bracket(
+                            |t| (t - expected).powi(9),
+                            |t| dd(9.0) * (t - expected).powi(8),
+                            lo,
+                            hi,
+                        )
+                    }
+                    _ => {
+                        tc.event("dd_roots/bracket_steep");
+                        let k = dd(10.0_f64.powf(tc.draw(coord(4.0, 12.0))));
+                        solve_bracket(
+                            |t| {
+                                let d = t - expected;
+                                d * (DoubleDouble::ONE + k * d * d)
+                            },
+                            |t| {
+                                let d = t - expected;
+                                DoubleDouble::ONE + dd(3.0) * k * d * d
+                            },
+                            lo,
+                            hi,
+                        )
+                    }
+                };
+                assert!(
+                    (found - expected).abs() <= tol,
+                    "DD solve_bracket accuracy loss: diff={:?} > tol={tol:?}",
+                    (found - expected).abs()
+                );
+            }
+            // 5: Arbitrary (unfactored) DoubleDouble polynomials: soundness, bounds, ordering,
+            //    and 5-point sign-change completeness for quartic and deg-9 Bernstein.
+            _ => {
+                tc.event("dd_roots/arbitrary_unfactored");
+                let ([qa, qb, qc, qd, qe], max_q) = nonzero_poly::<5>(&tc);
+                let (qa, qb, qc, qd, qe) = (dd(qa), dd(qb), dd(qc), dd(qd), dd(qe));
+                let eval_q = |t: DoubleDouble| (((qa * t + qb) * t + qc) * t + qd) * t + qe;
+                let qroots = solve_quartic(qa, qb, qc, qd, qe);
+                let broots = solve_quartic_on(qa, qb, qc, qd, qe, dd(-1e-6), dd(1.0 + 1e-6));
+                assert!(qroots.len() <= 4 && broots.len() <= 4);
+                let dd_zero_tol = 2.0
+                    * <DoubleDouble as crate::geom::primitives::Scalar>::NORMALIZED_ZERO_TOL
+                        .to_f64();
+                for &r in &qroots {
+                    let res = eval_q(r).abs().to_f64();
+                    let bound = dd_zero_tol * max_q * (1.0 + r.abs().to_f64().powi(4));
+                    assert!(
+                        res <= bound,
+                        "DD arbitrary quartic residual {res:e} > {bound:e} at r={r:?}"
+                    );
+                }
+                for &r in &broots {
+                    assert!(r >= dd(-1e-6) && r <= dd(1.0 + 1e-6));
+                    let res = eval_q(r).abs().to_f64();
+                    let bound = dd_zero_tol * max_q * (1.0 + r.abs().to_f64().powi(4));
+                    assert!(
+                        res <= bound,
+                        "DD bounded quartic residual {res:e} > {bound:e} at r={r:?}"
+                    );
+                }
+                let grid = [0.0, 0.25, 0.5, 0.75, 1.0];
+                for &[g0, g1] in grid.array_windows::<2>() {
+                    let p0 = eval_q(dd(g0)).to_f64();
+                    let p1 = eval_q(dd(g1)).to_f64();
+                    if p0 * p1 < 0.0 && p0.abs() > 1e-12 * max_q && p1.abs() > 1e-12 * max_q {
+                        assert!(
+                            qroots
+                                .iter()
+                                .any(|&r| (g0 - 1e-9..=g1 + 1e-9).contains(&r.to_f64())),
+                            "DD arbitrary quartic missed sign-change root in [{g0}, {g1}]"
+                        );
+                        assert!(
+                            broots
+                                .iter()
+                                .any(|&r| (g0 - 1e-6..=g1 + 1e-6).contains(&r.to_f64())),
+                            "DD bounded quartic missed sign-change root in [{g0}, {g1}]"
+                        );
+                    }
+                }
+
+                let (arb_f, max_b) = nonzero_poly::<10>(&tc);
+                let arb_dd: [DoubleDouble; 10] = arb_f.map(dd);
+                let aroots = solve_bernstein_on_unit_interval(&arb_dd);
+                assert!(aroots.len() <= 9);
+                for &[a, b_r] in aroots.array_windows::<2>() {
+                    assert!(
+                        a < b_r,
+                        "DD arbitrary Bernstein roots not strictly ascending: {aroots:?}"
+                    );
+                }
+                for &r in &aroots {
+                    assert!(r >= DoubleDouble::ZERO && r <= DoubleDouble::ONE);
+                    let res = eval_bernstein(&arb_dd, r).abs().to_f64();
+                    // `DoubleDouble::NORMALIZED_ZERO_TOL` is `ε_64^(3/4) ≈ 1.82e-12` so tangential
+                    // extrema on `f64`-quantized curve polynomials are preserved.
+                    let dd_bern_tol = 2.0
+                        * <DoubleDouble as crate::geom::primitives::Scalar>::NORMALIZED_ZERO_TOL
+                            .to_f64()
+                        * max_b;
+                    assert!(
+                        res <= dd_bern_tol,
+                        "DD arbitrary Bernstein residual {res:e} > {dd_bern_tol:e} at {r:?}"
+                    );
+                }
+                for &[g0, g1] in grid.array_windows::<2>() {
+                    let p0 = eval_bernstein(&arb_dd, dd(g0)).to_f64();
+                    let p1 = eval_bernstein(&arb_dd, dd(g1)).to_f64();
+                    if p0 * p1 < 0.0 && p0.abs() > 1e-12 * max_b && p1.abs() > 1e-12 * max_b {
+                        assert!(
+                            aroots
+                                .iter()
+                                .any(|&r| (g0 - 1e-9..=g1 + 1e-9).contains(&r.to_f64())),
+                            "DD arbitrary Bernstein missed sign-change root in [{g0}, {g1}]"
+                        );
+                    }
+                }
             }
         }
     }

@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::{CubicBezierSegment, LineSegment};
+use super::CubicBezierSegment;
 use crate::geom::{
     primitives::{Box2D, Point, Transform, Vector, point},
     traits::{BoundingBox, ParamCurve, Transformable},
@@ -17,15 +17,6 @@ pub struct QuadraticBezierSegment {
 }
 
 impl QuadraticBezierSegment {
-    /// Straight chord connecting `from` to `to`.
-    #[must_use]
-    pub const fn baseline(&self) -> LineSegment {
-        LineSegment {
-            from: self.from,
-            to: self.to,
-        }
-    }
-
     /// Conservative axis-aligned bounding box of the control polygon.
     pub const fn control_polygon_bounds(&self) -> Box2D {
         let min_x = self.from.x.min(self.ctrl.x).min(self.to.x);
@@ -48,6 +39,16 @@ impl QuadraticBezierSegment {
 }
 
 impl ParamCurve for QuadraticBezierSegment {
+    #[inline]
+    fn start(&self) -> Point {
+        self.from
+    }
+
+    #[inline]
+    fn end(&self) -> Point {
+        self.to
+    }
+
     fn sample(&self, t: f64) -> Point {
         // De Casteljau via P0811 monotonic `lerp`: guarantees exact endpoint interpolation
         // and convex-hull containment even far from the origin.
@@ -140,6 +141,11 @@ impl BoundingBox for QuadraticBezierSegment {
         }
 
         Box2D::new(point(min_x, min_y), point(max_x, max_y))
+    }
+
+    #[inline]
+    fn fast_bounding_box(&self) -> Box2D {
+        self.control_polygon_bounds()
     }
 }
 

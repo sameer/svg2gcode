@@ -15,5 +15,5 @@ pub use self::{
 pub(in crate::geom) use self::{
     double_double::DoubleDouble,
     scalar::{Scalar, Vec2},
-    vec::{diff_of_products, lerp_f64, sum_of_products, unit_circle_residual},
+    vec::{diff_of_products, lerp_f64, sum_of_products},
 };

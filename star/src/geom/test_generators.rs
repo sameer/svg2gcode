@@ -7,7 +7,7 @@ use hegel::{TestCase, generators as gs};
 use super::{
     curves::{Arc, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc},
     primitives::{Angle, Box2D, Point, Transform, point, vector},
-    traits::BoundingBox,
+    traits::{BoundingBox, ParamCurve},
 };
 
 pub(crate) const MIN_LEN: f64 = 1E-2;
@@ -59,20 +59,42 @@ pub fn line_segment(tc: &TestCase, bounds: Box2D) -> LineSegment {
     LineSegment { from, to }
 }
 
+/// Clamps `alpha` so `from.lerp(to, alpha)` stays inside `bounds` **without** leaving the
+/// line through `from..to` (independent x/y clamping bends collinear foldbacks off the line).
+fn collinear_point_in_bounds(from: Point, to: Point, bounds: Box2D, alpha: f64) -> Point {
+    let d = to - from;
+    let mut lo = f64::NEG_INFINITY;
+    let mut hi = f64::INFINITY;
+    for (p0, dp, bmin, bmax) in [
+        (from.x, d.x, bounds.min.x, bounds.max.x),
+        (from.y, d.y, bounds.min.y, bounds.max.y),
+    ] {
+        if dp > 0.0 {
+            lo = lo.max((bmin - p0) / dp);
+            hi = hi.min((bmax - p0) / dp);
+        } else if dp < 0.0 {
+            lo = lo.max((bmax - p0) / dp);
+            hi = hi.min((bmin - p0) / dp);
+        }
+    }
+    let a = if lo <= hi {
+        alpha.clamp(lo, hi)
+    } else {
+        alpha.clamp(0.0, 1.0)
+    };
+    from.lerp(to, a)
+}
+
 #[hegel::composite]
 pub fn quadratic_bezier(tc: &TestCase, bounds: Box2D) -> QuadraticBezierSegment {
     let mut seg = match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
-        // Collinear foldback: ctrl lies on the line through from..to
+        // Collinear foldback: ctrl lies strictly on the line through from..to
         2 => {
             tc.event("quad/foldback");
             let [from, raw_to] = tc.draw(gs::arrays(point_in(bounds)));
             let to = ensure_apart(from, raw_to, bounds, MIN_LEN);
             let alpha = tc.draw(coord(-1.0, 2.0));
-            let raw = from.lerp(to, alpha);
-            let ctrl = point(
-                raw.x.clamp(bounds.min.x, bounds.max.x),
-                raw.y.clamp(bounds.min.y, bounds.max.y),
-            );
+            let ctrl = collinear_point_in_bounds(from, to, bounds, alpha);
             QuadraticBezierSegment { from, ctrl, to }
         }
         // Closed spike (from == to) or zero endpoint tangent (ctrl == from / to)
@@ -150,36 +172,33 @@ pub fn cubic_bezier(tc: &TestCase, bounds: Box2D) -> CubicBezierSegment {
                 to: from,
             }
         }
-        // Collinear foldback: all 4 points on one line
+        // Collinear foldback: all 4 points strictly on one line
         4 => {
             tc.event("cubic/foldback");
             let [from, raw_to] = tc.draw(gs::arrays(point_in(bounds)));
             let to = ensure_apart(from, raw_to, bounds, MIN_LEN);
             let [a1, a2] = tc.draw(gs::arrays(coord(-1.0, 2.0)));
-            let clamp_pt = |p: Point| {
-                point(
-                    p.x.clamp(bounds.min.x, bounds.max.x),
-                    p.y.clamp(bounds.min.y, bounds.max.y),
-                )
-            };
             CubicBezierSegment {
                 from,
-                ctrl1: clamp_pt(from.lerp(to, a1)),
-                ctrl2: clamp_pt(from.lerp(to, a2)),
+                ctrl1: collinear_point_in_bounds(from, to, bounds, a1),
+                ctrl2: collinear_point_in_bounds(from, to, bounds, a2),
                 to,
             }
         }
-        // Near-quadratic cubic (tiny non-zero t^3 coefficient)
+        // Near-quadratic cubic: sweeps continuously across `NEAR_QUADRATIC_TOL = 18·ε`
+        // (including exact degree-elevated quadratics `eps == 0`).
         5 => {
             tc.event("cubic/near_quadratic");
             let q = tc.draw(quadratic_bezier(bounds));
             let mut c = q.to_cubic();
-            let eps = 10.0_f64.powf(tc.draw(coord(-12.0, -5.0)));
-            let sign = if tc.draw(gs::booleans()) { 1.0 } else { -1.0 };
-            c.to = point(
-                (c.to.x + sign * eps).clamp(bounds.min.x, bounds.max.x),
-                (c.to.y - sign * eps).clamp(bounds.min.y, bounds.max.y),
-            );
+            if tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) != 0 {
+                let eps = 10.0_f64.powf(tc.draw(coord(-16.0, -5.0)));
+                let sign = if tc.draw(gs::booleans()) { 1.0 } else { -1.0 };
+                c.to = point(
+                    (c.to.x + sign * eps).clamp(bounds.min.x, bounds.max.x),
+                    (c.to.y - sign * eps).clamp(bounds.min.y, bounds.max.y),
+                );
+            }
             c
         }
         // Interior cusp (δ == 0) or self-intersecting loop (δ > 0) at t = 0.5
@@ -295,11 +314,11 @@ pub fn svg_arc(tc: &TestCase, bounds: Box2D) -> SvgArc {
             let delta_sign = if tc.draw(gs::booleans()) { 1.0 } else { -1.0 };
             (rx, ry, sign * (PI + delta_sign * delta))
         }
-        // Nearly full ellipse (|sweep| ≈ 2π, reaching into the `>= 2π - 1e-6` Weierstrass pole)
+        // Nearly full ellipse (|sweep| ≈ 2π, sweeping across `2π - √ε` into the Weierstrass pole)
         4 => {
             tc.event("arc/nearly_full");
             let [rx, ry] = tc.draw(gs::arrays(coord(1.0_f64.min(max_r), max_r)));
-            let gap = 10.0_f64.powf(tc.draw(coord(-7.0, -1.0)));
+            let gap = 10.0_f64.powf(tc.draw(coord(-9.5, -1.0)));
             (rx, ry, sign * (TAU - gap))
         }
         // High aspect ratio ellipse (up to 1000:1) or large-radius shallow arc
@@ -342,22 +361,20 @@ pub fn svg_arc(tc: &TestCase, bounds: Box2D) -> SvgArc {
         x_rotation,
     };
     // Ensure endpoints are separated (avoiding degenerate zero-chord arcs while preserving
-    // nearly-full and micro-sweep arcs).
-    if arc_kind != 7 {
-        let min_chord = if (TAU - sweep_rad.abs()).abs() <= 1e-3 {
-            1e-7
-        } else {
-            MIN_LEN
-        };
-        if (arc.to() - arc.from()).length() < min_chord {
+    // nearly-full `2π - δ` and micro-sweep arcs).
+    if arc_kind != 4 && arc_kind != 7 {
+        if (arc.end() - arc.start()).length() < MIN_LEN {
             // Choose a sweep whose chord is well-separated while keeping the arc's direction.
             let safe_sweep = PI.copysign(if sweep_rad == 0.0 { sign } else { sweep_rad });
             arc.sweep_angle = Angle::radians(safe_sweep);
-            if (arc.to() - arc.from()).length() < MIN_LEN {
+            if (arc.end() - arc.start()).length() < MIN_LEN {
                 // Endpoints fell on a very tiny minor axis; rotate start_angle by π/2 onto the major axis.
                 arc.start_angle = Angle::radians(start_angle.radians + std::f64::consts::FRAC_PI_2);
             }
         }
+    } else if arc.start() == arc.end() {
+        arc.sweep_angle =
+            Angle::radians(PI.copysign(if sweep_rad == 0.0 { sign } else { sweep_rad }));
     }
 
     // Uniformly scale radii down if the arc's bounding box exceeds `bounds`,

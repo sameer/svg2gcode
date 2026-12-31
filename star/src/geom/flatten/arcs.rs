@@ -1,6 +1,6 @@
 //! Approximate Bézier curves and elliptical arcs with circular arcs and line segments.
 
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::PI;
 
 use smallvec::SmallVec;
 
@@ -8,9 +8,9 @@ use crate::geom::{
     CROSS_ROUNDOFF_EPSILON, EPS_POW_3_4, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{
         Arc, ArcFlags, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc,
-        roots::{solve_quadratic, solve_quartic_on},
+        roots::solve_quartic_on,
     },
-    primitives::{Angle, Point, Vector, diff_of_products, vector},
+    primitives::{Angle, Point, Vector, diff_of_products, sum_of_products, vector},
     traits::ParamCurve,
 };
 
@@ -21,26 +21,6 @@ pub enum ArcOrLineSegment {
     Arc(SvgArc),
     /// A straight [`LineSegment`] approximation segment.
     Line(LineSegment),
-}
-
-impl Arc {
-    /// Calculates the distance from `p` to the nearest point on this *circular* arc
-    /// (assumes `self.radii.x.abs() == self.radii.y.abs()`).
-    fn circular_distance_to_point(&self, p: Point) -> f64 {
-        let from_center = p - self.center;
-        let angle = from_center.y.atan2(from_center.x);
-        let sweep = self.sweep_angle.radians;
-        let delta = (angle - self.x_rotation.radians - self.start_angle.radians).rem_euclid(TAU);
-        let projected_t = if sweep >= 0.0 {
-            delta / sweep
-        } else {
-            (delta - TAU) / sweep
-        };
-        [0.0, 1.0, projected_t.clamp(0.0, 1.0)]
-            .into_iter()
-            .map(|t| (self.sample(t) - p).length())
-            .fold(f64::INFINITY, f64::min)
-    }
 }
 
 impl SvgArc {
@@ -388,25 +368,24 @@ fn normalize_bezier_to_circular_arc<const N: usize>(
     svg_arc: &SvgArc,
     tolerance: f64,
 ) -> Option<NormalizedCircularArc<N>> {
-    let arc = svg_arc.to_arc();
-    let sweep = arc.sweep_angle.radians;
-    if !arc.center.x.is_finite() || !arc.center.y.is_finite() || sweep.abs() >= PI {
+    // Reject major arcs and near-straight radii (where `r * ε^(3/4) > tolerance`, leaving `ε^(1/4)`
+    // headroom above `r² * ε` roundoff in `q·q`) before running `DoubleDouble` F.6.5 center math.
+    let r_in = svg_arc.radii.x.abs();
+    if svg_arc.flags.large_arc || r_in == 0.0 || !r_in.is_finite() || r_in * EPS_POW_3_4 > tolerance
+    {
         return None;
     }
-    let r = arc.radii.x.abs();
-    // Reject near-straight arcs where `r * ε^(3/4)` exceeds `tolerance` (leaving `ε^(1/4)`
-    // headroom above `r² * ε` roundoff in `q·q`, so they split and emit as line segments instead).
-    if r == 0.0 || !r.is_finite() || r * EPS_POW_3_4 > tolerance {
-        return None;
-    }
+    // Reconstruct the exact SVG F.6.5 circular center in `DoubleDouble` without computing `atan2`
+    // angles (`minor_circular_center` guarantees `!large_arc && scale < 1`, i.e. `|sweep| < π`).
+    let (center, r) = svg_arc.minor_circular_center()?;
     // Normalize vectors by `r` so `q_i · q_j` and `q_0 × q_i` are O(1) and never overflow/underflow.
     let inv_r = 1.0 / r;
-    let q = pts.map(|p| (p - arc.center) * inv_r);
+    let q = pts.map(|p| (p - center) * inv_r);
     if !q.iter().all(|v| v.x.is_finite() && v.y.is_finite()) {
         return None;
     }
 
-    let sign = if sweep >= 0.0 { 1.0 } else { -1.0 };
+    let sign = if svg_arc.flags.sweep { 1.0 } else { -1.0 };
     let q_first = *q.first()?;
     let q_last = *q.last()?;
     if let Some(interior) = q.get(1..N.saturating_sub(1))
@@ -679,18 +658,12 @@ impl FlattenWithArcs for SvgArc {
         {
             return;
         } else if self.is_straight_line() {
-            acc.push(ArcOrLineSegment::Line(LineSegment {
-                from: self.from,
-                to: self.to,
-            }));
+            acc.push(ArcOrLineSegment::Line(self.baseline()));
             return;
         }
         let arc = self.to_arc();
         if arc.radii.x == 0.0 || arc.radii.y == 0.0 {
-            acc.push(ArcOrLineSegment::Line(LineSegment {
-                from: self.from,
-                to: self.to,
-            }));
+            acc.push(ArcOrLineSegment::Line(self.baseline()));
             return;
         }
         if arc.is_circular() {
@@ -717,107 +690,176 @@ impl FlattenWithArcs for SvgArc {
     }
 }
 
-impl Arc {
-    /// Returns all parameters `t ∈ [0, 1]` where `|E(t) - target|²` has a stationary point on
-    /// this arc (with `|sweep| < π`) via exact Weierstrass substitution `s = tan(α / 2)`.
-    fn distance_extrema_params(&self, target: Point) -> SmallVec<[f64; 4]> {
-        let sweep = self.sweep_angle.radians;
-        let (sin_phi, cos_phi) = self.x_rotation.sin_cos();
-        let u_axis = vector(self.radii.x * cos_phi, self.radii.x * sin_phi);
-        let v_axis = vector(-self.radii.y * sin_phi, self.radii.y * cos_phi);
-
-        let theta_mid = self.start_angle.radians + 0.5 * sweep;
-        let (sin_m, cos_m) = theta_mid.sin_cos();
-        let u_m = u_axis * cos_m + v_axis * sin_m;
-        let v_m = v_axis * cos_m - u_axis * sin_m;
-        let d = self.center - target;
-
-        // Extrema of |E(theta_mid + alpha) - target|^2 satisfy:
-        //   a_c * cos(alpha) + b_s * sin(alpha) + d_c * (cos^2 - sin^2) + e_s * sin*cos = 0
-        // Under s = tan(alpha / 2), multiplying by (1 + s^2)^2 yields an exact quartic in s.
-        let a_c = d.dot(v_m);
-        let b_s = -d.dot(u_m);
-        let d_c = u_m.dot(v_m);
-        let e_s = v_m.square_length() - u_m.square_length();
-
-        let q0 = a_c + d_c;
-        let q1 = 2.0 * (b_s + e_s);
-        let q2 = -6.0 * d_c;
-        let q3 = 2.0 * (b_s - e_s);
-        let q4 = -a_c + d_c;
-
-        let s_bound = (0.25 * sweep.abs()).tan() + SQRT_EPSILON;
-        let mut ts = SmallVec::new();
-        for s in solve_quartic_on(q4, q3, q2, q1, q0, -s_bound, s_bound) {
-            let alpha = 2.0 * s.atan();
-            let t = 0.5 + alpha / sweep;
-            if (0.0..=1.0).contains(&t) {
-                ts.push(t);
-            }
-        }
-        ts
+/// Returns all parameters `t ∈ [0, 1]` where `|E(t) - target|²` has a stationary point on an
+/// elliptical arc with radii `(rx, ry)`, midpoint trig `(sin_m, cos_m)`, midpoint frame
+/// `(u_m, v_m)`, offset `d = center - target`, sweep `sweep` (`|sweep| < π`), and Weierstrass
+/// bound `s_bound = tan(|sweep|/4) + √ε`.
+#[allow(clippy::too_many_arguments)]
+fn distance_extrema_params(
+    d: Vector,
+    u_m: Vector,
+    v_m: Vector,
+    rx: f64,
+    ry: f64,
+    sin_m: f64,
+    cos_m: f64,
+    sweep: f64,
+    s_bound: f64,
+) -> SmallVec<[f64; 4]> {
+    let rx = rx.abs();
+    let ry = ry.abs();
+    // Rescale `(u_m, v_m, d, rx, ry)` by their maximum coordinate magnitude so the degree-2
+    // homogeneous dot/square coefficients never overflow or underflow outside `[1e-154, 1e154]`.
+    let scale = u_m
+        .x
+        .abs()
+        .max(u_m.y.abs())
+        .max(v_m.x.abs())
+        .max(v_m.y.abs())
+        .max(d.x.abs())
+        .max(d.y.abs())
+        .max(rx)
+        .max(ry);
+    if scale == 0.0 || !scale.is_finite() {
+        return SmallVec::new();
     }
+    let inv_scale = 1.0 / scale;
+    let (u_m, v_m, d, rx_s, ry_s) = if inv_scale.is_finite() {
+        (
+            u_m * inv_scale,
+            v_m * inv_scale,
+            d * inv_scale,
+            rx * inv_scale,
+            ry * inv_scale,
+        )
+    } else {
+        (u_m / scale, v_m / scale, d / scale, rx / scale, ry / scale)
+    };
 
+    // Extrema of |E(theta_mid + alpha) - target|^2 satisfy:
+    //   a_c * cos(alpha) + b_s * sin(alpha) + d_c * (cos^2 - sin^2) + e_s * sin*cos = 0
+    // Under s = tan(alpha / 2), multiplying by (1 + s^2)^2 yields an exact quartic in s.
+    // Factored analytical forms for `u_m · v_m` and `|v_m|² - |u_m|²` eliminate near-circle
+    // (`rx ≈ ry`) cancellation completely (`ry_s - rx_s` is exact by Sterbenz's lemma).
+    let a_c = d.dot(v_m);
+    let b_s = -d.dot(u_m);
+    let delta_r_sq = (ry_s - rx_s) * (ry_s + rx_s);
+    let d_c = delta_r_sq * (sin_m * cos_m);
+    let e_s = delta_r_sq * ((cos_m - sin_m) * (cos_m + sin_m));
+
+    let q0 = a_c + d_c;
+    let q1 = 2.0 * (b_s + e_s);
+    let q2 = -6.0 * d_c;
+    let q3 = 2.0 * (b_s - e_s);
+    let q4 = -a_c + d_c;
+
+    let mut ts = SmallVec::new();
+    for s in solve_quartic_on(q4, q3, q2, q1, q0, -s_bound, s_bound) {
+        let alpha = 2.0 * s.atan();
+        let t = 0.5 + alpha / sweep;
+        if (0.0..=1.0).contains(&t) {
+            ts.push(t);
+        }
+    }
+    ts
+}
+
+impl Arc {
     /// Checks whether this elliptical arc (with `|sweep| < π`) stays within `tolerance` of a
-    /// circular approximation `approx` by checking all exact stationary points of
-    /// [`Self::circular_distance_to_point`] (radial extrema to `approx.center`, plus endpoint-clamped
-    /// extrema to `approx.from()` and `approx.to()`).
-    fn within_arc_tolerance(&self, approx: &Self, tolerance: f64) -> bool {
-        let r = approx.radii.x.abs();
+    /// minor circular [`SvgArc`] approximation `approx_svg` by checking all exact stationary
+    /// points of the circular-arc distance (radial extrema to `center`, plus endpoint-clamped
+    /// extrema to `from` and `to`) using the exact minor-sector distance without `atan2`.
+    fn within_arc_tolerance(&self, approx_svg: &SvgArc, tolerance: f64) -> bool {
+        let r_in = approx_svg.radii.x.abs();
+        let approx_sign = if approx_svg.flags.sweep { 1.0 } else { -1.0 };
         // Account for reflection when `rx` and `ry` have opposite signs: traversing `+dθ` then
         // winds in the opposite geometric direction from `self.sweep_angle`.
         let expected_sign =
             self.sweep_angle.radians * self.radii.x.signum() * self.radii.y.signum();
-        if !r.is_finite()
-            || r * EPS_POW_3_4 > tolerance
-            || approx.sweep_angle.radians.abs() >= PI
-            || approx.sweep_angle.radians * expected_sign <= 0.0
+        if approx_svg.flags.large_arc
+            || !r_in.is_finite()
+            || r_in * EPS_POW_3_4 > tolerance
+            || approx_sign * expected_sign <= 0.0
         {
             return false;
         }
-
-        let exceeds_tol = |p: Point| {
-            let dist = approx.circular_distance_to_point(p);
-            !dist.is_finite() || dist >= tolerance
+        let Some((center, r)) = approx_svg.minor_circular_center() else {
+            return false;
         };
-
-        // Check midpoint first (catches complementary-arc orientation flips in O(1)).
-        if exceeds_tol(self.sample(0.5)) {
+        if r * EPS_POW_3_4 > tolerance {
             return false;
         }
 
-        for target in [approx.center, approx.from(), approx.to()] {
-            for t in self.distance_extrema_params(target) {
-                if exceeds_tol(self.sample(t)) {
-                    return false;
+        let from = approx_svg.from;
+        let to = approx_svg.to;
+        let inv_r = 1.0 / r;
+        let q0 = (from - center) * inv_r;
+        let q1 = (to - center) * inv_r;
+        let circular_dist = |p: Point| {
+            let vp = p - center;
+            let ep_dist = (p - from).length().min((p - to).length());
+            let vp_len = vp.length();
+            if vp_len > 0.0 && vp_len.is_finite() {
+                let vn = vp * (1.0 / vp_len);
+                if approx_sign * q0.cross(vn) >= 0.0 && approx_sign * vn.cross(q1) >= 0.0 {
+                    return (vp_len - r).abs().min(ep_dist);
                 }
             }
-        }
+            ep_dist
+        };
 
-        // Also check the non-smooth kink points where `E(t)` crosses the radial rays from
-        // `approx.center` through `from` or `to` (where `circular_distance_to_point` switches
-        // between radial distance and endpoint-clamped distance): `(E(α) - C) × ray = 0` is
-        // quadratic in s.
+        // Hoist the ellipse midpoint frame `(u_m, v_m)` and Weierstrass bound `s_bound` once
+        // across all three stationary-point targets `{center, from, to}`.
         let sweep = self.sweep_angle.radians;
-        let (sin_phi, cos_phi) = self.x_rotation.sin_cos();
+        let axis_aligned = self.x_rotation.radians == 0.0;
+        let (sin_phi, cos_phi) = if axis_aligned {
+            (0.0, 1.0)
+        } else {
+            self.x_rotation.sin_cos()
+        };
         let u_axis = vector(self.radii.x * cos_phi, self.radii.x * sin_phi);
         let v_axis = vector(-self.radii.y * sin_phi, self.radii.y * cos_phi);
         let theta_mid = self.start_angle.radians + 0.5 * sweep;
         let (sin_m, cos_m) = theta_mid.sin_cos();
         let u_m = u_axis * cos_m + v_axis * sin_m;
         let v_m = v_axis * cos_m - u_axis * sin_m;
-        let d = self.center - approx.center;
-        for ray in [
-            approx.from() - approx.center,
-            approx.to() - approx.center,
-            (approx.to() - approx.from()).perp(),
-        ] {
-            let c0 = d.cross(ray);
-            let c_cos = u_m.cross(ray);
-            let c_sin = v_m.cross(ray);
-            for s in solve_quadratic(c0 - c_cos, 2.0 * c_sin, c0 + c_cos) {
-                let t = 0.5 + (2.0 * s.atan()) / sweep;
-                if (0.0..=1.0).contains(&t) && exceeds_tol(self.sample(t)) {
+        let s_bound = (0.25 * sweep.abs()).tan() + SQRT_EPSILON;
+        let sample_self = |t: f64| {
+            let angle = self.start_angle.radians + sweep * t;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let rx_cos = self.radii.x * cos_a;
+            let ry_sin = self.radii.y * sin_a;
+            if axis_aligned {
+                self.center + vector(rx_cos, ry_sin)
+            } else {
+                self.center
+                    + vector(
+                        diff_of_products(cos_phi, rx_cos, sin_phi, ry_sin),
+                        sum_of_products(sin_phi, rx_cos, cos_phi, ry_sin),
+                    )
+            }
+        };
+
+        // Smooth stationary points of `|E(t) - target|²` over `{center, from, to}` are
+        // sufficient for `< π` elliptical arcs: the circular-arc distance is C¹-smooth across
+        // both positive boundary rays `(C → from)` and `(C → to)` (matching values and
+        // gradients), passing through `C` is a smooth minimum of `|E(t) - C|²`, and strict
+        // convexity keeps `E((0, 1))` on the midpoint side of chord `from..to`, never crossing
+        // the perpendicular bisector inside the endpoint-clamped region.
+        for target in [center, from, to] {
+            for t in distance_extrema_params(
+                self.center - target,
+                u_m,
+                v_m,
+                self.radii.x,
+                self.radii.y,
+                sin_m,
+                cos_m,
+                sweep,
+                s_bound,
+            ) {
+                let dist = circular_dist(sample_self(t));
+                if !dist.is_finite() || dist >= tolerance {
                     return false;
                 }
             }
@@ -847,10 +889,7 @@ impl FlattenWithArcs for Arc {
         // Weierstrass parameter `s = tan(alpha / 2)` stays in `(-1, 1)`.
         if arc.sweep_angle.radians.abs() >= PI {
             if tolerance <= 0.0 || !tolerance.is_finite() {
-                let chord = LineSegment {
-                    from: arc.sample(0.0),
-                    to: arc.sample(1.0),
-                };
+                let chord = arc.baseline();
                 if chord.from.x.is_finite()
                     && chord.from.y.is_finite()
                     && chord.to.x.is_finite()
@@ -894,10 +933,7 @@ impl FlattenWithArcs for Arc {
             }
             return;
         }
-        let chord = LineSegment {
-            from: arc.sample(0.0),
-            to: arc.sample(1.0),
-        };
+        let chord = arc.baseline();
         if !chord.from.x.is_finite()
             || !chord.from.y.is_finite()
             || !chord.to.x.is_finite()
@@ -929,38 +965,18 @@ impl FlattenWithArcs for Arc {
 }
 
 impl Arc {
-    /// Attempts to fit this `< π` elliptical arc span with a single chord or circular arc
-    /// certified within `tolerance`.
+    /// Attempts to fit this finite, non-circular `< π` elliptical arc span with a single chord
+    /// or circular arc certified within `tolerance` (preconditions enforced by `Arc::flatten_into`).
     fn try_fit(&self, tolerance: f64) -> FitResult {
-        if self.sweep_angle.radians.abs() >= PI {
-            return FitResult::NeedsSplit;
-        }
-        let chord = LineSegment {
-            from: self.sample(0.0),
-            to: self.sample(1.0),
-        };
-        if !chord.from.x.is_finite()
-            || !chord.from.y.is_finite()
-            || !chord.to.x.is_finite()
-            || !chord.to.y.is_finite()
-        {
+        let chord = self.baseline();
+        if chord.from == chord.to {
             return FitResult::ZeroLength;
         }
         if self.sweep_angle.radians.abs() < SQRT_EPSILON || self.chord_error_bound() < tolerance {
-            return if chord.from == chord.to {
-                FitResult::ZeroLength
-            } else {
-                FitResult::Emit(ArcOrLineSegment::Line(chord))
-            };
-        }
-        if chord.from == chord.to {
-            return FitResult::NeedsSplit;
-        }
-        if self.is_circular() {
-            return FitResult::Emit(ArcOrLineSegment::Arc(self.to_svg_arc()));
+            return FitResult::Emit(ArcOrLineSegment::Line(chord));
         }
         if let Some(svg_arc) = SvgArc::from_three_points(chord.from, self.sample(0.5), chord.to)
-            .filter(|approx_svg_arc| self.within_arc_tolerance(&approx_svg_arc.to_arc(), tolerance))
+            .filter(|approx_svg_arc| self.within_arc_tolerance(approx_svg_arc, tolerance))
         {
             FitResult::Emit(ArcOrLineSegment::Arc(svg_arc))
         } else {
@@ -970,7 +986,7 @@ impl Arc {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::f64::consts;
 
     use hegel::TestCase;
@@ -985,17 +1001,17 @@ mod tests {
     const BOUNDS: Box2D = Box2D::new(Point::new(-100.0, -100.0), Point::new(100.0, 100.0));
 
     impl ArcOrLineSegment {
-        fn from(&self) -> Point {
+        fn start(&self) -> Point {
             match self {
-                Self::Arc(svg_arc) => svg_arc.from,
-                Self::Line(line_segment) => line_segment.from,
+                Self::Arc(svg_arc) => svg_arc.start(),
+                Self::Line(line_segment) => line_segment.start(),
             }
         }
 
-        fn to(&self) -> Point {
+        fn end(&self) -> Point {
             match self {
-                Self::Arc(svg_arc) => svg_arc.to,
-                Self::Line(line_segment) => line_segment.to,
+                Self::Arc(svg_arc) => svg_arc.end(),
+                Self::Line(line_segment) => line_segment.end(),
             }
         }
     }
@@ -1045,7 +1061,7 @@ mod tests {
     /// Two-sided Hausdorff distance between `curve` and the flattened arc/line `segments`,
     /// always including caller-supplied critical parameters `extra_ts` (ellipse axis tips,
     /// parabola apices, cubic inflections/extrema) so sharp features are never stepped over.
-    fn approx_max_deviation_with_ts(
+    pub(in crate::geom) fn approx_max_deviation_with_ts(
         curve: &impl ParamCurve,
         segments: &[ArcOrLineSegment],
         extra_ts: &[f64],
@@ -1063,15 +1079,28 @@ mod tests {
         ts.dedup();
         let ref_pts: Vec<(f64, Point)> = ts.into_iter().map(|t| (t, curve.sample(t))).collect();
 
+        // Pre-resolve `SvgArc::to_arc()` once per segment instead of repeating ~106-bit
+        // endpoint-to-center reconstruction inside the `MAX_SAMPLES` inner loop.
+        enum ResolvedSeg {
+            Arc(super::Arc),
+            Line(super::LineSegment),
+        }
+        let resolved: Vec<ResolvedSeg> = segments
+            .iter()
+            .map(|seg| match seg {
+                ArcOrLineSegment::Arc(svg_arc) => ResolvedSeg::Arc(svg_arc.to_arc()),
+                ArcOrLineSegment::Line(line) => ResolvedSeg::Line(*line),
+            })
+            .collect();
+
         // Forward direction: curve -> emitted segments.
         let forward = ref_pts
             .iter()
             .map(|&(_, sample_point)| {
-                segments
+                resolved
                     .iter()
                     .map(|segment| match segment {
-                        ArcOrLineSegment::Arc(svg_arc) => {
-                            let arc = svg_arc.to_arc();
+                        ResolvedSeg::Arc(arc) => {
                             let from_center = sample_point - arc.center;
                             let sweep_radians = arc.sweep_angle.radians;
                             let angle_from_start = (from_center.y.atan2(from_center.x)
@@ -1088,7 +1117,7 @@ mod tests {
                                 .into_iter()
                                 .fold(f64::INFINITY, f64::min)
                         }
-                        ArcOrLineSegment::Line(line) => {
+                        ResolvedSeg::Line(line) => {
                             (line.closest_point(sample_point) - sample_point).length()
                         }
                     })
@@ -1098,20 +1127,19 @@ mod tests {
 
         // Reverse direction: emitted segments -> curve (catches flipped large_arc/sweep flags,
         // stray bulges outside tolerance, and non-monotonic arc midpoints).
-        let stride = (segments.len() / 256).max(1);
+        let stride = (resolved.len() / 256).max(1);
         let mut reverse = 0.0_f64;
-        for (idx, segment) in segments.iter().enumerate() {
+        for (idx, segment) in resolved.iter().enumerate() {
             if idx % stride != 0 {
                 continue;
             }
             match segment {
-                ArcOrLineSegment::Arc(svg_arc) => {
-                    let arc = svg_arc.to_arc();
+                ResolvedSeg::Arc(arc) => {
                     for t in [0.25, 0.5, 0.75] {
                         reverse = reverse.max(point_to_curve_dist(curve, &ref_pts, arc.sample(t)));
                     }
                 }
-                ArcOrLineSegment::Line(line) => {
+                ResolvedSeg::Line(line) => {
                     reverse = reverse.max(point_to_curve_dist(
                         curve,
                         &ref_pts,
@@ -1148,14 +1176,14 @@ mod tests {
             panic!("flattening emits at least one segment");
         };
 
-        let first_start = first.from();
-        let last_end = segments.last().unwrap().to();
+        let first_start = first.start();
+        let last_end = segments.last().unwrap().end();
         assert_eq!(first_start, cbs.from);
         assert_eq!(last_end, cbs.to);
 
         for [a, b] in segments.array_windows::<2>() {
-            let prev_end = a.to();
-            let next_start = b.from();
+            let prev_end = a.end();
+            let next_start = b.start();
             assert_eq!(prev_end, next_start);
         }
 
@@ -1204,10 +1232,10 @@ mod tests {
                 "empty QBS arc flattening exceeded tolerance: qbs={qbs:?}, tol={tolerance}"
             );
         } else {
-            assert_eq!(q_segments.first().unwrap().from(), qbs.from);
-            assert_eq!(q_segments.last().unwrap().to(), qbs.to);
+            assert_eq!(q_segments.first().unwrap().start(), qbs.from);
+            assert_eq!(q_segments.last().unwrap().end(), qbs.to);
             for [a, b] in q_segments.array_windows::<2>() {
-                assert_eq!(a.to(), b.from());
+                assert_eq!(a.end(), b.start());
             }
             let q_dist = approx_max_deviation_with_ts(&qbs, &q_segments, &qbs_apex_ts(&qbs));
             assert!(
@@ -1242,7 +1270,16 @@ mod tests {
             if tc.draw(hegel::generators::booleans()) {
                 let arc = tc.draw(svg_arc(BOUNDS));
                 let segments = FlattenWithArcs::flattened(&arc, tolerance);
-                (arc.to_arc(), arc.from, arc.to, segments)
+                // Circular curved `SvgArc` must emit itself as a single circular arc (never over-split).
+                let resolved = arc.to_arc();
+                if resolved.is_circular() && resolved.radii.x != 0.0 && resolved.radii.y != 0.0 {
+                    assert_eq!(
+                        segments,
+                        vec![ArcOrLineSegment::Arc(arc)],
+                        "circular SvgArc was not preserved as a single arc: {arc:?}"
+                    );
+                }
+                (resolved, arc.from, arc.to, segments)
             } else {
                 let mut raw = tc.draw(svg_arc(BOUNDS)).to_arc();
                 let sign = if tc.draw(hegel::generators::booleans()) {
@@ -1258,7 +1295,7 @@ mod tests {
                 };
                 raw.sweep_angle = crate::geom::primitives::Angle::radians(sign * mag);
                 let segments = FlattenWithArcs::flattened(&raw, tolerance);
-                (raw, raw.from(), raw.to(), segments)
+                (raw, raw.start(), raw.end(), segments)
             };
 
         tc.event_value("flatten_svg_arc/segment_count", segments.len() as f64);
@@ -1267,8 +1304,8 @@ mod tests {
             panic!("arc flattening must emit at least one segment");
         };
 
-        let first_start = first.from();
-        let last_end = segments.last().unwrap().to();
+        let first_start = first.start();
+        let last_end = segments.last().unwrap().end();
         assert!(
             (first_start - expected_from).length() < 1e-8,
             "start mismatch: got {first_start:?}, expected {expected_from:?}"
@@ -1287,7 +1324,7 @@ mod tests {
             .max(raw_arc.center.y.abs())
             .max(1.0);
         for [a, b] in segments.array_windows::<2>() {
-            assert_eq!(a.to(), b.from(), "arc join discontinuity");
+            assert_eq!(a.end(), b.start(), "arc join discontinuity");
         }
 
         let dist = approx_max_deviation_with_ts(&raw_arc, &segments, &arc_axis_ts(&raw_arc));
@@ -1311,11 +1348,11 @@ mod tests {
             traits::Transformable,
         };
 
-        let tolerance = 10.0_f64.powf(tc.draw(coord(-4.0, 0.5)));
+        let tolerance = 10.0_f64.powf(tc.draw(coord(-6.5, 0.5)));
         match tc.draw(
             hegel::generators::integers::<u8>()
                 .min_value(0)
-                .max_value(3),
+                .max_value(4),
         ) {
             0 => {
                 // High-eccentricity ellipse (10:1..1000:1), optionally reflected and/or far from origin.
@@ -1360,7 +1397,7 @@ mod tests {
                     .max(crate::geom::SQRT_EPSILON * rx_mag)
                     .max(crate::geom::PAIR_ROUNDOFF_EPSILON * scale);
                 for [a, b] in segs.array_windows::<2>() {
-                    assert_eq!(a.to(), b.from(), "high-eccentricity join discontinuity");
+                    assert_eq!(a.end(), b.start(), "high-eccentricity join discontinuity");
                 }
                 let err = approx_max_deviation_with_ts(&arc, &segs, &arc_axis_ts(&arc));
                 assert!(
@@ -1408,10 +1445,10 @@ mod tests {
                     assert_eq!(cbs.from, cbs.to);
                     assert!(cbs.approx_linear(eff_tol));
                 } else {
-                    assert_eq!(segs.first().unwrap().from(), cbs.from);
-                    assert_eq!(segs.last().unwrap().to(), cbs.to);
+                    assert_eq!(segs.first().unwrap().start(), cbs.from);
+                    assert_eq!(segs.last().unwrap().end(), cbs.to);
                     for [a, b] in segs.array_windows::<2>() {
-                        assert_eq!(a.to(), b.from());
+                        assert_eq!(a.end(), b.start());
                     }
                     let err = approx_max_deviation_with_ts(&cbs, &segs, &cbs_critical_ts(&cbs));
                     assert!(
@@ -1455,10 +1492,10 @@ mod tests {
                     assert_eq!(qbs.from, qbs.to);
                     assert!(qbs.approx_linear(eff_tol));
                 } else {
-                    assert_eq!(segs.first().unwrap().from(), qbs.from);
-                    assert_eq!(segs.last().unwrap().to(), qbs.to);
+                    assert_eq!(segs.first().unwrap().start(), qbs.from);
+                    assert_eq!(segs.last().unwrap().end(), qbs.to);
                     for [a, b] in segs.array_windows::<2>() {
-                        assert_eq!(a.to(), b.from());
+                        assert_eq!(a.end(), b.start());
                     }
                     let err = approx_max_deviation_with_ts(&qbs, &segs, &qbs_apex_ts(&qbs));
                     assert!(
@@ -1467,7 +1504,7 @@ mod tests {
                     );
                 }
             }
-            _ => {
+            3 => {
                 // Reversal & mirror symmetry oracle on symmetric cubics and axis-aligned ellipses:
                 // outside-in marching must emit identical reversed segment endpoints and mirror
                 // across the symmetry axis.
@@ -1496,18 +1533,18 @@ mod tests {
                     let scale = half_w.max(h).max(1.0);
                     for (a, b) in fwd.iter().zip(rev.iter().rev()) {
                         assert!(
-                            (a.from() - b.to()).length() <= 1e-10 * scale
-                                && (a.to() - b.from()).length() <= 1e-10 * scale,
+                            (a.start() - b.end()).length() <= 1e-10 * scale
+                                && (a.end() - b.start()).length() <= 1e-10 * scale,
                             "symmetric cubic reversal mismatch: fwd={a:?}, rev={b:?}"
                         );
                     }
                     // Mirror symmetry across x = 0: `fwd[i]` mirrors `rev[i]` via `(x, y) <-> (-x, y)`.
                     for (a, m) in fwd.iter().zip(rev.iter()) {
                         assert!(
-                            (a.from().x + m.from().x).abs() <= 1e-10 * scale
-                                && (a.from().y - m.from().y).abs() <= 1e-10 * scale
-                                && (a.to().x + m.to().x).abs() <= 1e-10 * scale
-                                && (a.to().y - m.to().y).abs() <= 1e-10 * scale,
+                            (a.start().x + m.start().x).abs() <= 1e-10 * scale
+                                && (a.start().y - m.start().y).abs() <= 1e-10 * scale
+                                && (a.end().x + m.end().x).abs() <= 1e-10 * scale
+                                && (a.end().y - m.end().y).abs() <= 1e-10 * scale,
                             "symmetric cubic mirror mismatch: fwd={a:?}, mirror={m:?}"
                         );
                     }
@@ -1542,22 +1579,235 @@ mod tests {
                     let scale = rx.max(ry).max(1.0);
                     for (a, b) in fwd.iter().zip(rev.iter().rev()) {
                         assert!(
-                            (a.from() - b.to()).length() <= 1e-10 * scale
-                                && (a.to() - b.from()).length() <= 1e-10 * scale,
+                            (a.start() - b.end()).length() <= 1e-10 * scale
+                                && (a.end() - b.start()).length() <= 1e-10 * scale,
                             "symmetric ellipse reversal mismatch: fwd={a:?}, rev={b:?}"
                         );
                     }
                     // Mirror symmetry across y = 0: `fwd[i]` mirrors `rev[i]` via `(x, y) <-> (x, -y)`.
                     for (a, m) in fwd.iter().zip(rev.iter()) {
                         assert!(
-                            (a.from().x - m.from().x).abs() <= 1e-10 * scale
-                                && (a.from().y + m.from().y).abs() <= 1e-10 * scale
-                                && (a.to().x - m.to().x).abs() <= 1e-10 * scale
-                                && (a.to().y + m.to().y).abs() <= 1e-10 * scale,
+                            (a.start().x - m.start().x).abs() <= 1e-10 * scale
+                                && (a.start().y + m.start().y).abs() <= 1e-10 * scale
+                                && (a.end().x - m.end().x).abs() <= 1e-10 * scale
+                                && (a.end().y + m.end().y).abs() <= 1e-10 * scale,
                             "symmetric ellipse mirror mismatch: fwd={a:?}, mirror={m:?}"
                         );
                     }
                 }
+            }
+            // Strongly asymmetric quarter-ellipse (major-axis sharp tip to minor-axis flat side)
+            // and extreme-scale `1e160` cubic (exercises asymmetric outside-in steps & overflow-safe
+            // `points_within_baseline_limit`).
+            _ => {
+                tc.event("arcs_edge/asymmetric_and_huge_scale");
+                let rx = tc.draw(coord(5.0, 50.0));
+                let ry = rx / 10.0_f64.powf(tc.draw(coord(2.5, 4.0)));
+                let flip = tc.draw(hegel::generators::booleans());
+                let arc = Arc {
+                    center: Point::new(0.0, 0.0),
+                    radii: vector(rx, ry),
+                    start_angle: Angle::radians(if flip { consts::FRAC_PI_2 } else { 0.0 }),
+                    sweep_angle: Angle::radians(if flip {
+                        -consts::FRAC_PI_2
+                    } else {
+                        consts::FRAC_PI_2
+                    }),
+                    x_rotation: Angle::zero(),
+                };
+                let tight_tol = tolerance.min(1e-5);
+                let segs = FlattenWithArcs::flattened(&arc, tight_tol);
+                assert_segments_sane(&segs);
+                assert!(segs.len() < 10_000);
+                let eff_tol = tight_tol.max(crate::geom::SQRT_EPSILON * rx);
+                let err = approx_max_deviation_with_ts(&arc, &segs, &arc_axis_ts(&arc));
+                assert!(
+                    err <= eff_tol + crate::geom::PAIR_ROUNDOFF_EPSILON * rx,
+                    "asymmetric ellipse err={err} > eff_tol={eff_tol}"
+                );
+                // Extreme `1e160` scale where `delta.square_length()` overflows `f64::MAX`,
+                // near-`f64::MAX` tolerance overflowing `tolerance * 2.0`, closed zero-chord
+                // hairpin quadratic within tolerance, and extreme `1e9:1` eccentric ellipse.
+                let huge = Transform::scale(1e160, 1e160);
+                let c_huge = tc.draw(cubic_bezier(BOUNDS)).transformed(&huge);
+                let hsegs = FlattenWithArcs::flattened(&c_huge, 1e158);
+                assert_segments_sane(&hsegs);
+                let q_any = tc.draw(quadratic_bezier(BOUNDS));
+                let max_tol_segs = FlattenWithArcs::flattened(&q_any, f64::MAX * 0.75);
+                assert_segments_sane(&max_tol_segs);
+                let hairpin_q = crate::geom::curves::QuadraticBezierSegment {
+                    from: q_any.from,
+                    ctrl: q_any.from + vector(tolerance * 0.25, -tolerance * 0.25),
+                    to: q_any.from,
+                };
+                assert_eq!(
+                    FlattenWithArcs::flattened(&hairpin_q, tolerance),
+                    Vec::new()
+                );
+                let needle_arc = Arc {
+                    center: Point::new(0.0, 0.0),
+                    radii: vector(rx, rx * 1e-9),
+                    start_angle: Angle::radians(0.0),
+                    sweep_angle: Angle::radians(consts::FRAC_PI_2),
+                    x_rotation: Angle::zero(),
+                };
+                let nsegs = FlattenWithArcs::flattened(&needle_arc, 1e-5 * rx);
+                assert_segments_sane(&nsegs);
+                // Far-offset sub-ULP chord collapse on a curved arc (`center ~ 1e15`, tiny sweep
+                // sub-spans where `chord.from == chord.to`), subnormal `1e-308` quadratic
+                // (`inv_r` overflow in `normalize_bezier_to_circular_arc`), and `±1e308`
+                // chord-overflow arc (`!scale.is_finite()` in `from_three_points`).
+                let far_arc = Arc {
+                    center: Point::new(1e15, -1e15),
+                    radii: vector(rx * 100.0, rx * 25.0),
+                    start_angle: Angle::radians(0.2),
+                    sweep_angle: Angle::radians(1.0),
+                    x_rotation: Angle::zero(),
+                };
+                let fsegs = FlattenWithArcs::flattened(&far_arc, 1e-4);
+                assert_segments_sane(&fsegs);
+                let tiny_q = crate::geom::curves::QuadraticBezierSegment {
+                    from: Point::new(0.0, 0.0),
+                    ctrl: Point::new(rx * 1e-309, rx * 1e-309),
+                    to: Point::new(2.0 * rx * 1e-309, 0.0),
+                };
+                let tsegs = FlattenWithArcs::flattened(&tiny_q, 1e-312);
+                assert_segments_sane(&tsegs);
+                let chord_ovf_arc = Arc {
+                    center: Point::new(0.0, 0.0),
+                    radii: vector(1e308, 0.5e308),
+                    start_angle: Angle::radians(-1.25),
+                    sweep_angle: Angle::radians(2.5),
+                    x_rotation: Angle::zero(),
+                };
+                let covf_segs = FlattenWithArcs::flattened(&chord_ovf_arc, 1e306);
+                assert!(covf_segs.len() < 10_000);
+                assert!(covf_segs.iter().all(|s| match s {
+                    ArcOrLineSegment::Arc(a) =>
+                        a.from.x.is_finite() && a.to.x.is_finite() && a.radii.x.is_finite(),
+                    ArcOrLineSegment::Line(l) => l.from.x.is_finite() && l.to.x.is_finite(),
+                }));
+            }
+        }
+    }
+
+    /// Direct contract test on `outside_in_flatten` under arbitrary/adversarial `try_fit` oracles
+    /// (always-fail ULP fallback, left-only/right-only asymmetric progress, non-monotone fitters
+    /// where Case 1 midpoint split fails, and zero-length snapped endpoints): verifies bounded
+    /// termination, exact endpoint preservation, continuity, and zero-length suppression.
+    #[hegel::test]
+    fn outside_in_flatten_terminates_and_preserves_continuity_under_arbitrary_fitters(
+        tc: TestCase,
+    ) {
+        let q = tc.draw(quadratic_bezier(BOUNDS));
+        let regime = tc.draw(
+            hegel::generators::integers::<u8>()
+                .min_value(0)
+                .max_value(4),
+        );
+        let chord_len = (q.to - q.from).length();
+        tc.assume(chord_len >= 1e-2);
+
+        let mut acc = Vec::new();
+        match regime {
+            // 0: Always-fail fitter -> exercises Phase A ULP stops and ULP direct-chord fallback.
+            0 => {
+                tc.event("outside_in/always_fail_ulp");
+                super::outside_in_flatten(&q, 1e-3, |_, _| super::FitResult::NeedsSplit, &mut acc);
+                assert_eq!(acc.len(), 1);
+                assert_eq!(acc.first().map(ArcOrLineSegment::start), Some(q.from));
+                assert_eq!(acc.first().map(ArcOrLineSegment::end), Some(q.to));
+            }
+            // 1: Left-only asymmetric fitter (only fits spans anchored at `q.from` up to threshold,
+            //    failing on the right side) -> exercises Case 3 `best_left` & Phase B ULP refine.
+            1 => {
+                tc.event("outside_in/left_only_asymmetric");
+                let cap = if tc.draw(hegel::generators::booleans()) {
+                    chord_len * 0.4
+                } else {
+                    chord_len * 1e-13
+                };
+                super::outside_in_flatten(
+                    &q,
+                    cap,
+                    |sub, limit| {
+                        let span_len = (sub.to - sub.from).length();
+                        if sub.from == q.from && span_len <= limit && span_len > 0.0 {
+                            super::FitResult::Emit(ArcOrLineSegment::Line(sub.baseline()))
+                        } else {
+                            super::FitResult::NeedsSplit
+                        }
+                    },
+                    &mut acc,
+                );
+                assert_segments_sane(&acc);
+                assert_eq!(acc.first().map(ArcOrLineSegment::start), Some(q.from));
+                assert_eq!(acc.last().map(ArcOrLineSegment::end), Some(q.to));
+            }
+            // 2: Right-only asymmetric fitter -> mirror of regime 1 exercising Case 3 `best_right`
+            //    and backward Phase B ULP refinement.
+            2 => {
+                tc.event("outside_in/right_only_asymmetric");
+                let cap = if tc.draw(hegel::generators::booleans()) {
+                    chord_len * 0.4
+                } else {
+                    chord_len * 1e-13
+                };
+                super::outside_in_flatten(
+                    &q,
+                    cap,
+                    |sub, limit| {
+                        let span_len = (sub.to - sub.from).length();
+                        if sub.to == q.to && span_len <= limit && span_len > 0.0 {
+                            super::FitResult::Emit(ArcOrLineSegment::Line(sub.baseline()))
+                        } else {
+                            super::FitResult::NeedsSplit
+                        }
+                    },
+                    &mut acc,
+                );
+                assert_segments_sane(&acc);
+                assert_eq!(acc.first().map(ArcOrLineSegment::start), Some(q.from));
+                assert_eq!(acc.last().map(ArcOrLineSegment::end), Some(q.to));
+            }
+            // 3: Non-monotone length-band fitter where `[0.55, 0.80] * chord` fits on both sides
+            //    (`l_ok >= r_ok`), while the midpoint split (`~0.50 * chord`) fails Case 1 -> falls
+            //    through to Case 3 advancing `best_left`.
+            3 => {
+                tc.event("outside_in/non_monotone_case1_fallback");
+                super::outside_in_flatten(
+                    &q,
+                    chord_len,
+                    |sub, total| {
+                        let len = (sub.to - sub.from).length();
+                        if (0.55 * total..=0.80 * total).contains(&len) || len <= 0.25 * total {
+                            super::FitResult::Emit(ArcOrLineSegment::Line(sub.baseline()))
+                        } else {
+                            super::FitResult::NeedsSplit
+                        }
+                    },
+                    &mut acc,
+                );
+                assert_segments_sane(&acc);
+                assert_eq!(acc.first().map(ArcOrLineSegment::start), Some(q.from));
+                assert_eq!(acc.last().map(ArcOrLineSegment::end), Some(q.to));
+            }
+            // 4: Closed curve (`from == to`) with `Emit` returning a line -> exercises
+            //    `FitResult::push_snapped_into` dropping zero-length snapped segments.
+            _ => {
+                tc.event("outside_in/closed_snap_zero_length");
+                let closed = crate::geom::curves::QuadraticBezierSegment {
+                    from: q.from,
+                    ctrl: q.ctrl,
+                    to: q.from,
+                };
+                super::outside_in_flatten(
+                    &closed,
+                    1.0,
+                    |sub, _| super::FitResult::Emit(ArcOrLineSegment::Line(sub.baseline())),
+                    &mut acc,
+                );
+                assert_eq!(acc, Vec::new());
             }
         }
     }

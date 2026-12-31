@@ -155,6 +155,9 @@ mod tests {
 
         let cmd1 = tc.draw(draw_command(LEFT));
         let cmd2 = tc.draw(draw_command(RIGHT));
+        // An upscaled rotated `SvgArc` can bulge outside its endpoint box (`LEFT`/`RIGHT`);
+        // ensure the actual command bounding boxes are genuinely disjoint.
+        tc.assume(!cmd1.bounding_box().intersects(&cmd2.bounding_box()));
         assert!(cmd1.intersections(&cmd2).is_empty());
     }
 

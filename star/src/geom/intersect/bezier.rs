@@ -15,14 +15,16 @@
 
 use smallvec::{SmallVec, smallvec};
 
-use super::{Intersections, clean_intersections};
+use super::{Intersections, clean_intersections, cmp_points};
 use crate::geom::{
     EPS_POW_1_4, EPS_POW_2_3, EPS_POW_3_4, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{
         CubicBezierSegment, LineSegment, QuadraticBezierSegment, polish_curve_pair,
+        polish_curve_pair_with_deriv,
         roots::{
             bernstein_add, bernstein_elevate, bernstein_mul, bernstein_scale, bernstein_sub,
-            solve_bernstein_on_unit_interval, solve_cubic_on, solve_quadratic,
+            solve_bernstein_non_crossing_extrema, solve_bernstein_on_unit_interval, solve_cubic_on,
+            solve_quadratic,
         },
     },
     primitives::{Box2D, DoubleDouble, Point, Scalar, Vec2, Vector},
@@ -54,12 +56,33 @@ pub(super) enum CurveShape {
 
 /// Returns `true` when `rhs` should be the implicitized/collinear curve instead of `lhs`:
 /// collinear curves always take the exact line-curve fast path; otherwise the better-conditioned
-/// (more strongly curved) segment is implicitized.
-fn prefer_rhs_for_implicitization(lhs: CurveShape, rhs: CurveShape) -> bool {
+/// (more strongly curved) segment is implicitized, breaking exact conditioning ties canonically
+/// by control points so `a ∩ b == swap(b ∩ a)` holds identically.
+fn prefer_rhs_for_implicitization<C1: BezierCurve, C2: BezierCurve>(
+    lhs: CurveShape,
+    rhs: CurveShape,
+    raw1: &C1,
+    raw2: &C2,
+) -> bool {
     match (lhs, rhs) {
+        (CurveShape::Collinear(d1), CurveShape::Collinear(d2)) => {
+            match d2.square_length().total_cmp(&d1.square_length()) {
+                core::cmp::Ordering::Greater => true,
+                core::cmp::Ordering::Less => false,
+                core::cmp::Ordering::Equal => {
+                    cmp_points(&raw1.control_points(), &raw2.control_points()).is_lt()
+                }
+            }
+        }
         (CurveShape::Collinear(_), _) => false,
         (_, CurveShape::Collinear(_)) => true,
-        (CurveShape::Curved(k1), CurveShape::Curved(k2)) => k2 > k1,
+        (CurveShape::Curved(k1), CurveShape::Curved(k2)) => match k2.total_cmp(&k1) {
+            core::cmp::Ordering::Greater => true,
+            core::cmp::Ordering::Less => false,
+            core::cmp::Ordering::Equal => {
+                cmp_points(&raw1.control_points(), &raw2.control_points()).is_lt()
+            }
+        },
     }
 }
 
@@ -94,15 +117,40 @@ impl<S: Scalar, const N: usize> MonomialCurve<S, N> {
         let hi = S::from_f64(1.0 + CANDIDATE_PARAM_MARGIN);
         let mut raw = SmallVec::<[S; 6]>::new();
         let mut solve_axis = |extract: fn(Vec2<S>) -> S| match higher {
-            [c1, c2] => raw.extend(solve_quadratic(extract(*c2), extract(*c1), extract(c0))),
-            [c1, c2, c3] => raw.extend(solve_cubic_on(
-                extract(*c3),
-                extract(*c2),
-                extract(*c1),
-                extract(c0),
-                lo,
-                hi,
-            )),
+            [c1, c2] => {
+                let a = extract(*c2);
+                let b = extract(*c1);
+                let c = extract(c0);
+                raw.extend(solve_quadratic(a, b, c));
+                // Also include the parabola vertex when it nearly hits zero so a 1-ULP
+                // perturbation pushing `disc < 0` on a double-root apex never drops the seed.
+                if a.abs() > thresh {
+                    let v = -b / a.mul_pow2(2.0);
+                    if v >= lo && v <= hi {
+                        let val = a.mul_add(v, b).mul_add(v, c).abs();
+                        if val <= S::from_f64(CANDIDATE_PARAM_MARGIN) * max_norm {
+                            raw.push(v);
+                        }
+                    }
+                }
+            }
+            [c1, c2, c3] => {
+                let a = extract(*c3);
+                let b = extract(*c2);
+                let c = extract(*c1);
+                let d = extract(c0);
+                raw.extend(solve_cubic_on(a, b, c, d, lo, hi));
+                // Also include near-zero coordinate extrema so `f64`-perturbed cusps or
+                // tangential extrema never drop seeds due to negative local discriminants.
+                for ext in solve_quadratic(a.mul_f64(3.0), b.mul_pow2(2.0), c) {
+                    if ext >= lo && ext <= hi {
+                        let val = a.mul_add(ext, b).mul_add(ext, c).mul_add(ext, d).abs();
+                        if val <= S::from_f64(CANDIDATE_PARAM_MARGIN) * max_norm {
+                            raw.push(ext);
+                        }
+                    }
+                }
+            }
             _ => {}
         };
         if x_norm > thresh {
@@ -148,7 +196,7 @@ impl<S: Scalar> MonomialCurve<S, 3> {
         let p0 = ctrl.first().copied().unwrap_or_default();
         let p1 = ctrl.get(1).copied().unwrap_or(p0);
         let p2 = ctrl.get(2).copied().unwrap_or(p1);
-        Self([p0, (p1 - p0).scale(S::TWO), (p0 - p1) + (p2 - p1)])
+        Self([p0, (p1 - p0).mul_pow2(2.0), (p0 - p1) + (p2 - p1)])
     }
 
     #[inline]
@@ -156,7 +204,7 @@ impl<S: Scalar> MonomialCurve<S, 3> {
         let p0 = Vec2::from_point(q.from);
         let p1 = Vec2::from_point(q.ctrl);
         let p2 = Vec2::from_point(q.to);
-        Self([p0, (p1 - p0).scale(S::TWO), (p0 - p1) + (p2 - p1)])
+        Self([p0, (p1 - p0).mul_pow2(2.0), (p0 - p1) + (p2 - p1)])
     }
 }
 
@@ -166,12 +214,11 @@ impl<S: Scalar> MonomialCurve<S, 4> {
         let p1 = ctrl.get(1).copied().unwrap_or(p0);
         let p2 = ctrl.get(2).copied().unwrap_or(p1);
         let p3 = ctrl.get(3).copied().unwrap_or(p2);
-        let three = S::from_f64(3.0);
         Self([
             p0,
-            (p1 - p0).scale(three),
-            ((p0 - p1) + (p2 - p1)).scale(three),
-            (p3 - p0) + (p1 - p2).scale(three),
+            (p1 - p0).mul_f64(3.0),
+            ((p0 - p1) + (p2 - p1)).mul_f64(3.0),
+            (p3 - p0) + (p1 - p2).mul_f64(3.0),
         ])
     }
 
@@ -181,12 +228,11 @@ impl<S: Scalar> MonomialCurve<S, 4> {
         let p1 = Vec2::from_point(c.ctrl1);
         let p2 = Vec2::from_point(c.ctrl2);
         let p3 = Vec2::from_point(c.to);
-        let three = S::from_f64(3.0);
         Self([
             p0,
-            (p1 - p0).scale(three),
-            ((p0 - p1) + (p2 - p1)).scale(three),
-            (p3 - p0) + (p1 - p2).scale(three),
+            (p1 - p0).mul_f64(3.0),
+            ((p0 - p1) + (p2 - p1)).mul_f64(3.0),
+            (p3 - p0) + (p1 - p2).mul_f64(3.0),
         ])
     }
 
@@ -200,16 +246,13 @@ impl<S: Scalar> MonomialCurve<S, 4> {
 /// Internal abstraction unifying quadratic (degree 2) and cubic (degree 3) Bézier segments
 /// across line, arc, and Bézier–Bézier intersection routines.
 pub(super) trait BezierCurve:
-    ParamCurve + Transformable + BoundingBox + Intersections<LineSegment> + Sized
+    ParamCurve + Transformable + BoundingBox + Intersections<LineSegment> + Copy
 {
     /// Polynomial degree (`2` for quadratic, `3` for cubic).
     const DEGREE: usize;
 
     /// Control polygon points in Bernstein order (`len == DEGREE + 1`).
     fn control_points(&self) -> SmallVec<[Point; 4]>;
-
-    /// Fast (control-polygon or exact) bounding box for quick intersection rejection.
-    fn fast_bounds(&self) -> Box2D;
 
     /// Applies `f` to every control point (preserving exact subtraction-before-scale order).
     fn map_points(&self, f: impl Fn(Point) -> Point) -> Self;
@@ -231,10 +274,6 @@ impl BezierCurve for QuadraticBezierSegment {
         smallvec![self.from, self.ctrl, self.to]
     }
 
-    fn fast_bounds(&self) -> Box2D {
-        self.bounding_box()
-    }
-
     fn map_points(&self, f: impl Fn(Point) -> Point) -> Self {
         Self {
             from: f(self.from),
@@ -250,9 +289,19 @@ impl BezierCurve for QuadraticBezierSegment {
         // d(t) = ((d2 - d1) - (d1 - d0))*t^2 + 2*(d1 - d0)*t + d0
         let dd0 = d1 - d0;
         let dd1 = d2 - d1;
-        solve_quadratic(dd1 - dd0, 2.0 * dd0, d0)
-            .into_iter()
-            .collect()
+        let a = dd1 - dd0;
+        let mut roots: SmallVec<[f64; 3]> = solve_quadratic(a, 2.0 * dd0, d0).into_iter().collect();
+        // When `disc < 0` due to O(ULP · coord_scale) input quantization at a near-tangency
+        // far from the origin (`coord_scale >> extent`), `solve_quadratic` returns no roots;
+        // seed the parabola vertex `t_v = -b / (2a) = -dd0 / a` so `filter_line_segment_roots`
+        // tests its true Euclidean distance against `residual_tol`.
+        if roots.is_empty() && a != 0.0 {
+            let t_v = -dd0 / a;
+            if (-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&t_v) {
+                roots.push(t_v);
+            }
+        }
+        roots
     }
 
     fn params_at_point(&self, target: Point) -> SmallVec<[f64; 6]> {
@@ -269,10 +318,6 @@ impl BezierCurve for CubicBezierSegment {
 
     fn control_points(&self) -> SmallVec<[Point; 4]> {
         smallvec![self.from, self.ctrl1, self.ctrl2, self.to]
-    }
-
-    fn fast_bounds(&self) -> Box2D {
-        self.control_polygon_bounds()
     }
 
     fn map_points(&self, f: impl Fn(Point) -> Point) -> Self {
@@ -295,14 +340,28 @@ impl BezierCurve for CubicBezierSegment {
         let a = (dd2 - dd1) - (dd1 - dd0);
         let b = 3.0 * (dd1 - dd0);
         let c = 3.0 * dd0;
-        solve_cubic_on(
+        let mut roots = solve_cubic_on(
             a,
             b,
             c,
             d0,
             -CANDIDATE_PARAM_MARGIN,
             1.0 + CANDIDATE_PARAM_MARGIN,
-        )
+        );
+        // Include non-crossing local extrema (`d(t)` and `d''(t)` sharing sign, where `d(t)`
+        // approaches the line and turns back without crossing) so a near-tangency pushed off
+        // zero by O(ULP · coord_scale) input quantization at `coord_scale >> extent` is still
+        // verified against `residual_tol` by `filter_line_segment_roots`.
+        for t_ext in solve_quadratic(3.0 * a, 2.0 * b, c) {
+            if (-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&t_ext) {
+                let d_val = a.mul_add(t_ext, b).mul_add(t_ext, c).mul_add(t_ext, d0);
+                let d_dd = (6.0 * a).mul_add(t_ext, 2.0 * b);
+                if (d_val > 0.0 && d_dd > 0.0) || (d_val < 0.0 && d_dd < 0.0) {
+                    roots.push(t_ext);
+                }
+            }
+        }
+        roots
     }
 
     fn params_at_point(&self, target: Point) -> SmallVec<[f64; 6]> {
@@ -314,8 +373,16 @@ impl BezierCurve for CubicBezierSegment {
     }
 }
 
-/// Evaluates a degree-2 or degree-3 Bézier curve given by `ctrl` at `t` in ~106-bit [`DoubleDouble`].
+/// Evaluates a degree-2 or degree-3 Bézier curve given by `ctrl` at `t` in ~106-bit
+/// [`DoubleDouble`], hoisting `1 - t` once across all de Casteljau levels.
 pub(super) fn eval_bezier(ctrl: &[Vec2<DoubleDouble>], t: DoubleDouble) -> Vec2<DoubleDouble> {
+    if t == DoubleDouble::ZERO {
+        return ctrl.first().copied().unwrap_or_default();
+    }
+    if t == DoubleDouble::ONE {
+        return ctrl.last().copied().unwrap_or_default();
+    }
+    let one_minus_t = DoubleDouble::ONE - t;
     let mut work: SmallVec<[Vec2<DoubleDouble>; 4]> = SmallVec::from_slice(ctrl);
     let n = work.len();
     for level in 1..n {
@@ -323,30 +390,52 @@ pub(super) fn eval_bezier(ctrl: &[Vec2<DoubleDouble>], t: DoubleDouble) -> Vec2<
             if let (Some(&a), Some(&b)) = (work.get(i), work.get(i + 1))
                 && let Some(slot) = work.get_mut(i)
             {
-                *slot = a.lerp(b, t);
+                *slot = a.lerp_with_complement(b, t, one_minus_t);
             }
         }
     }
     work.first().copied().unwrap_or_default()
 }
 
-/// Evaluates the derivative of a degree-2 or degree-3 Bézier curve `ctrl` at `t` in ~106-bit [`DoubleDouble`].
-pub(super) fn eval_bezier_deriv(
+/// Evaluates both position `B(t)` and parametric derivative `B'(t)` of a degree-2 or degree-3
+/// Bézier curve `ctrl` in ~106-bit [`DoubleDouble`] in a single de Casteljau triangle.
+pub(super) fn eval_bezier_and_deriv(
     ctrl: &[Vec2<DoubleDouble>],
     t: DoubleDouble,
-) -> Vec2<DoubleDouble> {
+) -> (Vec2<DoubleDouble>, Vec2<DoubleDouble>) {
     let n = ctrl.len();
-    if n <= 1 {
-        return Vec2::default();
+    debug_assert!(
+        n >= 2,
+        "eval_bezier_and_deriv expects degree >= 1, got len {n}"
+    );
+    let deg = (n - 1) as f64;
+    if t == DoubleDouble::ZERO {
+        let p0 = ctrl.first().copied().unwrap_or_default();
+        let p1 = ctrl.get(1).copied().unwrap_or(p0);
+        return (p0, (p1 - p0).mul_f64(deg));
     }
-    let deg = DoubleDouble::from_f64((n - 1) as f64);
-    let mut diffs: SmallVec<[Vec2<DoubleDouble>; 3]> = SmallVec::with_capacity(n - 1);
-    for pair in ctrl.windows(2) {
-        if let [a, b] = *pair {
-            diffs.push((b - a).scale(deg));
+    if t == DoubleDouble::ONE {
+        let pn = ctrl.last().copied().unwrap_or_default();
+        let pn_prev = ctrl.get(n - 2).copied().unwrap_or(pn);
+        return (pn, (pn - pn_prev).mul_f64(deg));
+    }
+    let one_minus_t = DoubleDouble::ONE - t;
+    let mut work: SmallVec<[Vec2<DoubleDouble>; 4]> = SmallVec::from_slice(ctrl);
+    for level in 1..(n - 1) {
+        for i in 0..(n - level) {
+            if let (Some(&a), Some(&b)) = (work.get(i), work.get(i + 1))
+                && let Some(slot) = work.get_mut(i)
+            {
+                *slot = a.lerp_with_complement(b, t, one_minus_t);
+            }
         }
     }
-    eval_bezier(&diffs, t)
+    let a = work.first().copied().unwrap_or_default();
+    let b = work.get(1).copied().unwrap_or(a);
+    (
+        a.lerp_with_complement(b, t, one_minus_t),
+        (b - a).mul_f64(deg),
+    )
 }
 
 /// Filters out spurious other-branch roots whose 2D distance to `target` exceeds the pre-polish
@@ -380,6 +469,14 @@ fn filter_and_dedup_params<S: Scalar>(
     out.into_iter().map(S::to_f64).collect()
 }
 
+#[inline]
+fn point_in_box_with_margin(b: Box2D, p: Point, margin: f64) -> bool {
+    p.x >= b.min.x - margin
+        && p.x <= b.max.x + margin
+        && p.y >= b.min.y - margin
+        && p.y <= b.max.y + margin
+}
+
 /// Affine normalization mapping a pair of curves into `[-1, 1]²` (preserving parameter values),
 /// supporting `f64` curve mapping and exact ~106-bit [`DoubleDouble`] control-polygon mapping.
 struct UnitBoxFrame {
@@ -392,20 +489,8 @@ struct UnitBoxFrame {
 }
 
 impl UnitBoxFrame {
-    fn from_boxes(b1: Box2D, b2: Box2D) -> Option<Self> {
-        let coord_scale = b1
-            .min
-            .x
-            .abs()
-            .max(b1.max.x.abs())
-            .max(b1.min.y.abs())
-            .max(b1.max.y.abs())
-            .max(b2.min.x.abs())
-            .max(b2.max.x.abs())
-            .max(b2.min.y.abs())
-            .max(b2.max.y.abs());
-        let pad = PAIR_ROUNDOFF_EPSILON * coord_scale;
-        if !b1.intersects_with_margin(&b2, pad) {
+    fn from_boxes(b1: Box2D, b2: Box2D, world_roundoff: f64) -> Option<Self> {
+        if !b1.intersects_with_margin(&b2, world_roundoff) {
             return None;
         }
         let union = b1.union(&b2);
@@ -423,7 +508,7 @@ impl UnitBoxFrame {
             union_max: union.max,
             origin,
             inv_scale,
-            norm_roundoff: (pad * inv_scale).min(SQRT_EPSILON),
+            norm_roundoff: (world_roundoff * inv_scale).min(SQRT_EPSILON),
         })
     }
 
@@ -457,7 +542,53 @@ fn refine_curve_pair<C1: ParamCurve, C2: ParamCurve>(
     t1: f64,
     t2: f64,
 ) -> (f64, f64) {
-    polish_curve_pair(c1, c2, t1, t2, PAIR_ROUNDOFF_EPSILON, true)
+    polish_curve_pair(c1, c2, t1, t2, PAIR_ROUNDOFF_EPSILON)
+}
+
+/// Refines a candidate intersection `(t_seed, u_seed)` in `f64`, progressively escalating to
+/// ~106-bit [`DoubleDouble`] polishing whenever the Jacobian is near-singular (tangency or
+/// zero-velocity endpoint) so `f64` residual underflow (`O(Δ^2)` or `O(Δ^3) < ULP`) cannot freeze
+/// seeds into unmerged ghosts away from the true contact.
+fn refine_and_escalate_pair<C1: ParamCurve, C2: ParamCurve>(
+    c1: &C1,
+    c2: &C2,
+    ctrl1: &[Vec2<DoubleDouble>],
+    ctrl2: &[Vec2<DoubleDouble>],
+    t_seed: f64,
+    u_seed: f64,
+    eps_sq: f64,
+) -> Option<(f64, f64)> {
+    let (mut t, mut u) = refine_curve_pair(c1, c2, t_seed, u_seed);
+    if (c1.sample(t) - c2.sample(u)).square_length() > eps_sq {
+        return None;
+    }
+    let d1 = c1.derivative(t);
+    let d2 = c2.derivative(u);
+    let l1 = d1.length();
+    let l2 = d2.length();
+    if l1 <= SQRT_EPSILON || l2 <= SQRT_EPSILON || d1.cross(d2).abs() <= SQRT_EPSILON * l1 * l2 {
+        let (t_dd, u_dd, _, _) = polish_curve_pair_with_deriv(
+            |s| eval_bezier_and_deriv(ctrl1, s),
+            |s| eval_bezier_and_deriv(ctrl2, s),
+            DoubleDouble::from_f64(t),
+            DoubleDouble::from_f64(u),
+            DoubleDouble::EPSILON.mul_pow2(8.0),
+        );
+        t = t_dd.to_f64();
+        u = u_dd.to_f64();
+    }
+    ((c1.sample(t) - c2.sample(u)).square_length() <= eps_sq).then_some((t, u))
+}
+
+fn params_on_dd_ctrl(
+    ctrl: &[Vec2<DoubleDouble>],
+    target: Vec2<DoubleDouble>,
+) -> SmallVec<[f64; 6]> {
+    if ctrl.len() == 3 {
+        MonomialCurve::<DoubleDouble, 3>::from_ctrl(ctrl).params_at_point(target)
+    } else {
+        MonomialCurve::<DoubleDouble, 4>::from_ctrl(ctrl).params_at_point(target)
+    }
 }
 
 /// Enforces Bézout's degree bound (`4` for `Quad×Quad`/`Arc×Quad`, `6` for `Quad×Cubic`/`Arc×Cubic`,
@@ -470,6 +601,18 @@ pub(super) fn enforce_bezout_bound<C1: ParamCurve, C2: ParamCurve>(
     mut out: SmallVec<[(f64, f64); 3]>,
     max_roots: usize,
 ) -> SmallVec<[(f64, f64); 3]> {
+    if out.len() <= max_roots {
+        return out;
+    }
+    let is_closed = |s: Point, m: Point, e: Point| {
+        (s - e).square_length() <= PAIR_ROUNDOFF_EPSILON * (m - s).square_length()
+    };
+    let wrap_t = is_closed(c1.start(), c1.sample(0.5), c1.end());
+    let wrap_u = is_closed(c2.start(), c2.sample(0.5), c2.end());
+    let param_diff = |a: f64, b: f64, wrap: bool| {
+        let d = (a - b).abs();
+        if wrap { d.min(1.0 - d) } else { d }
+    };
     while out.len() > max_roots {
         let mut best_pair = (0, 1);
         let mut best_dist_sq = f64::INFINITY;
@@ -481,8 +624,8 @@ pub(super) fn enforce_bezout_bound<C1: ParamCurve, C2: ParamCurve>(
                 let Some(&(tj, uj)) = out.get(j) else {
                     continue;
                 };
-                let dt = ti - tj;
-                let du = ui - uj;
+                let dt = param_diff(ti, tj, wrap_t);
+                let du = param_diff(ui, uj, wrap_u);
                 let d_sq = dt * dt + du * du;
                 if d_sq < best_dist_sq {
                     best_dist_sq = d_sq;
@@ -507,65 +650,141 @@ pub(super) fn enforce_bezout_bound<C1: ParamCurve, C2: ParamCurve>(
     out
 }
 
+/// Outcome of intersecting two normalized Bézier curves, distinguishing isolated/disjoint hits
+/// from a positive-length coincident overlap so zoom halving never leaks a split-boundary contact
+/// from an adjacent non-overlapping subcurve when another subcurve overlaps coincidentally.
+enum PairSolveResult {
+    Isolated(SmallVec<[(f64, f64); 3]>),
+    Coincident,
+}
+
+impl PairSolveResult {
+    fn swap(self) -> Self {
+        match self {
+            Self::Isolated(hits) => Self::Isolated(hits.into_iter().map(|(u, t)| (t, u)).collect()),
+            Self::Coincident => Self::Coincident,
+        }
+    }
+
+    fn into_isolated(self) -> SmallVec<[(f64, f64); 3]> {
+        match self {
+            Self::Isolated(hits) => hits,
+            Self::Coincident => smallvec![],
+        }
+    }
+}
+
+/// Returns strictly interior turning-point parameters `t ∈ (0, 1)` where a collinear Bézier's
+/// projection along `dir` reverses direction (`C'(t) · dir = 0`).
+fn collinear_foldback_params(pts: &[Point], dir: Vector) -> SmallVec<[f64; 2]> {
+    let roots = match pts {
+        [p0, p1, p2] => {
+            let d0 = (*p1 - *p0).dot(dir);
+            let d1 = (*p2 - *p1).dot(dir);
+            solve_quadratic(0.0, d1 - d0, d0)
+        }
+        [p0, p1, p2, p3] => {
+            let d0 = (*p1 - *p0).dot(dir);
+            let d1 = (*p2 - *p1).dot(dir);
+            let d2 = (*p3 - *p2).dot(dir);
+            let dd0 = d1 - d0;
+            let dd1 = d2 - d1;
+            solve_quadratic(dd1 - dd0, 2.0 * dd0, d0)
+        }
+        _ => SmallVec::new(),
+    };
+    roots.into_iter().filter(|&t| t > 0.0 && t < 1.0).collect()
+}
+
 /// Intersects a normalized collinear Bézier curve `norm1` (lying on the line through `origin`
 /// with direction `dir`) with a second normalized Bézier curve `norm2`.
 fn intersect_collinear_with_curve<C1: BezierCurve, C2: BezierCurve>(
     norm1: &C1,
     norm2: &C2,
+    ctrl1: &[Vec2<DoubleDouble>],
+    ctrl2: &[Vec2<DoubleDouble>],
     (line_origin, line_dir): (Point, Vector),
     norm_roundoff: f64,
-) -> SmallVec<[(f64, f64); 3]> {
+) -> PairSolveResult {
     let d_len = line_dir.length();
     if d_len == 0.0 {
-        return smallvec![];
+        return PairSolveResult::Isolated(smallvec![]);
+    }
+    let pts2 = norm2.control_points();
+    if let Some(&first) = pts2.first()
+        && pts2.iter().all(|&p| p == first)
+    {
+        return PairSolveResult::Isolated(smallvec![]);
     }
     let normal = line_dir.perp() / d_len;
-    let max_dist = norm2
-        .control_points()
+    let max_dist = pts2
         .iter()
         .map(|&p| (p - line_origin).dot(normal).abs())
         .fold(0.0_f64, f64::max);
     let eps = EPS_POW_2_3.max(norm_roundoff);
-    if max_dist <= eps {
-        // Both curves lie on the same line within the solver's residual band (`EPS_POW_2_3`
-        // in normalized `[-1, 1]^2` space): reject collinear overlap instead of normalizing noise
-        // into spurious isolated roots.
-        return smallvec![];
-    }
-    // If `norm1` is a nearly-straight subcurve of a slightly curved hairpin `norm2`, `norm2` can
-    // deviate slightly (> `EPS_POW_2_3`) outside `norm1`'s span while `norm1` still lies
-    // wholly on `norm2`. By Bézout's theorem, a line and a non-collinear quadratic/cubic can meet
-    // in at most 3 points, so 4 interior points of `norm1` on `norm2` certify coincidence.
-    if max_dist <= SQRT_EPSILON
-        && is_coincident_overlap(norm2, norm1, eps, |pt| norm2.params_at_point(pt))
+    // When both curves lie on the same line (`max_dist <= eps`), or when a gently curved
+    // `norm2` stays within `√ε` of a zoomed collinear subcurve `norm1`, check for a
+    // positive-length coincident overlap (10 interior samples > 3×3 Bézout bound) so
+    // `intersect_beziers_with_zoom` propagates coincidence across dyadic split boundaries.
+    // Distinct collinear lines with `max_dist > eps` are genuinely transverse and must not be
+    // treated as coincident even if their tiny crossing wedge falls within `eps`.
+    if max_dist <= eps
+        || (max_dist <= SQRT_EPSILON && !matches!(norm2.shape(), CurveShape::Collinear(_)))
     {
-        return smallvec![];
+        let pts1 = norm1.control_points();
+        let folds2 = collinear_foldback_params(&pts2, line_dir);
+        let folds1 = collinear_foldback_params(&pts1, line_dir);
+        if is_coincident_overlap::<f64>(
+            |t| Vec2::from_point(norm2.sample(t)),
+            |u| Vec2::from_point(norm1.sample(u)),
+            eps,
+            |pt| norm2.params_at_point(pt.to_point()),
+            |pt| norm1.params_at_point(pt.to_point()),
+            &folds2,
+            &folds1,
+        ) {
+            return PairSolveResult::Coincident;
+        }
     }
 
-    let u_roots = norm2.solve_signed_distance(line_origin, normal);
     let eps_sq = eps * eps;
     let mut results = SmallVec::<[(f64, f64); 3]>::new();
-    for u_cand in u_roots {
-        if !(-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&u_cand) {
-            continue;
-        }
-        let u_clamped = u_cand.clamp(0.0, 1.0);
-        let pt2 = norm2.sample(u_clamped);
-        for t_cand in norm1.params_at_point(pt2) {
-            if !(-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&t_cand) {
+    if max_dist > eps {
+        let u_roots = norm2.solve_signed_distance(line_origin, normal);
+        for u_cand in u_roots {
+            if !(-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&u_cand) {
                 continue;
             }
-            let (t, u) = refine_curve_pair(norm1, norm2, t_cand, u_clamped);
-            if (norm1.sample(t) - norm2.sample(u)).square_length() <= eps_sq {
-                results.push((t, u));
+            let u_clamped = u_cand.clamp(0.0, 1.0);
+            let pt2 = norm2.sample(u_clamped);
+            for t_cand in norm1.params_at_point(pt2) {
+                if !(-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&t_cand) {
+                    continue;
+                }
+                if let Some(hit) =
+                    refine_and_escalate_pair(norm1, norm2, ctrl1, ctrl2, t_cand, u_clamped, eps_sq)
+                {
+                    results.push(hit);
+                }
             }
         }
     }
-    // Check both curves' endpoints directly without 2D polishing so slow-endpoint or grazing
-    // contacts at `{0, 1}` are never dropped by polynomial root clipping or sliding.
-    for u_end in [0.0, 1.0] {
-        let pt2 = norm2.sample(u_end);
-        for t_cand in norm1.params_at_point(pt2) {
+    // Check both curves' endpoints directly in ~106-bit `DoubleDouble` without 2D polishing so
+    // slow/zero-velocity endpoints (`ctrl == to`) and grazing contacts at `{0, 1}` are resolved
+    // accurately without `f64` double-root splitting or sliding. Gate on each curve's convex-hull
+    // AABB first so distant endpoints never invoke `DoubleDouble` polynomial inversion.
+    let ep_margin = eps + PAIR_ROUNDOFF_EPSILON;
+    let b1_hull = norm1.fast_bounding_box();
+    let b2_hull = norm2.fast_bounding_box();
+    for (u_end, pt2_coords) in [
+        (0.0, ctrl2.first().copied().unwrap_or_default()),
+        (1.0, ctrl2.last().copied().unwrap_or_default()),
+    ] {
+        let pt2 = pt2_coords.to_point();
+        if !point_in_box_with_margin(b1_hull, pt2, ep_margin) {
+            continue;
+        }
+        for t_cand in params_on_dd_ctrl(ctrl1, pt2_coords) {
             if (-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&t_cand) {
                 let t = t_cand.clamp(0.0, 1.0);
                 if (norm1.sample(t) - pt2).square_length() <= eps_sq {
@@ -574,9 +793,15 @@ fn intersect_collinear_with_curve<C1: BezierCurve, C2: BezierCurve>(
             }
         }
     }
-    for t_end in [0.0, 1.0] {
-        let pt1 = norm1.sample(t_end);
-        for u_cand in norm2.params_at_point(pt1) {
+    for (t_end, pt1_coords) in [
+        (0.0, ctrl1.first().copied().unwrap_or_default()),
+        (1.0, ctrl1.last().copied().unwrap_or_default()),
+    ] {
+        let pt1 = pt1_coords.to_point();
+        if !point_in_box_with_margin(b2_hull, pt1, ep_margin) {
+            continue;
+        }
+        for u_cand in params_on_dd_ctrl(ctrl2, pt1_coords) {
             if (-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&u_cand) {
                 let u = u_cand.clamp(0.0, 1.0);
                 if (pt1 - norm2.sample(u)).square_length() <= eps_sq {
@@ -585,49 +810,54 @@ fn intersect_collinear_with_curve<C1: BezierCurve, C2: BezierCurve>(
             }
         }
     }
-    enforce_bezout_bound(
+    PairSolveResult::Isolated(enforce_bezout_bound(
         norm1,
         norm2,
         clean_intersections(results),
         C1::DEGREE * C2::DEGREE,
-    )
+    ))
 }
 
-/// Checks whether `norm1` and `norm2` share a positive-length overlapping coincident sub-interval
-/// inside `[0, 1] × [0, 1]` (covering full coincidence, proper subcurves, and partial overlaps
-/// such as those created by `intersect_beziers_with_zoom`), while preserving single-endpoint
-/// contacts and rejecting distinct curves via 10 interior samples (> the 3×3 = 9 Bézout bound).
-fn is_coincident_overlap<C1: BezierCurve, C2: BezierCurve>(
-    norm1: &C1,
-    norm2: &C2,
+/// Checks whether two normalized curves share a positive-length overlapping coincident
+/// sub-interval inside `[0, 1] × [0, 1]` (covering full coincidence, proper subcurves, and
+/// partial overlaps such as those created by `intersect_beziers_with_zoom`), while preserving
+/// single-endpoint contacts and rejecting distinct curves via 10 interior samples (> the 3×3 = 9
+/// Bézout bound). Parameterized by `S` so both evaluation and inversion stay in the same scalar
+/// precision (`f64` for collinear curves, `DoubleDouble` for Bézout resultants).
+fn is_coincident_overlap<S: Scalar>(
+    eval1: impl Fn(S) -> Vec2<S>,
+    eval2: impl Fn(S) -> Vec2<S>,
     eps: f64,
-    invert_c1: impl Fn(Point) -> SmallVec<[f64; 6]>,
+    invert_c1: impl Fn(Vec2<S>) -> SmallVec<[f64; 6]>,
+    invert_c2: impl Fn(Vec2<S>) -> SmallVec<[f64; 6]>,
+    extra_bounds1: &[f64],
+    extra_bounds2: &[f64],
 ) -> bool {
-    let eps_sq = eps * eps;
-    let point_on_c1 = |p: Point| {
+    let eps_sq = S::from_f64(eps * eps);
+    let point_on_c1 = |p: Vec2<S>| {
         invert_c1(p).into_iter().any(|t| {
             (-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&t)
-                && (norm1.sample(t.clamp(0.0, 1.0)) - p).square_length() <= eps_sq
+                && (eval1(S::from_f64(t.clamp(0.0, 1.0))) - p).square_length() <= eps_sq
         })
     };
 
-    // Collect all matched boundary parameters on `norm2` (from `norm2`'s own endpoints and
-    // `norm1`'s endpoints projected onto `norm2`). Every positive-length coincident overlap
-    // between two smooth curves is bounded by endpoints, so sorting the matched parameters and
-    // checking each consecutive interval `[u_i, u_{i+1}]` handles folded hairpins where the
-    // non-overlapping branch passes back within `eps` of `norm1`.
-    let mut bounds = SmallVec::<[f64; 14]>::new();
-    for u_end in [0.0, 1.0] {
-        if point_on_c1(norm2.sample(u_end)) {
+    // Collect all matched image-boundary parameters on curve 2 (from curve 2's own endpoints
+    // and interior foldback turning points, plus curve 1's endpoints and interior foldback
+    // turning points projected onto curve 2). Sorting the matched parameters and checking each
+    // consecutive interval `[u_i, u_{i+1}]` handles folded hairpins where the non-overlapping
+    // branch or a foldback apex sticks past the other curve.
+    let mut bounds = SmallVec::<[f64; 24]>::new();
+    for u_end in [0.0, 1.0].into_iter().chain(extra_bounds2.iter().copied()) {
+        if point_on_c1(eval2(S::from_f64(u_end))) {
             bounds.push(u_end);
         }
     }
-    for t_end in [0.0, 1.0] {
-        let p = norm1.sample(t_end);
-        for u in norm2.params_at_point(p) {
+    for t_end in [0.0, 1.0].into_iter().chain(extra_bounds1.iter().copied()) {
+        let p = eval1(S::from_f64(t_end));
+        for u in invert_c2(p) {
             if (-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&u) {
                 let uc = u.clamp(0.0, 1.0);
-                if (norm2.sample(uc) - p).square_length() <= eps_sq {
+                if (eval2(S::from_f64(uc)) - p).square_length() <= eps_sq {
                     bounds.push(uc);
                 }
             }
@@ -641,19 +871,61 @@ fn is_coincident_overlap<C1: BezierCurve, C2: BezierCurve>(
 
     // Verify 10 strictly interior samples across any consecutive interval `[u_lo, u_hi]` of
     // length > `SQRT_EPSILON` (strictly exceeding the 3×3 = 9 Bézout bound so two distinct
-    // curves can never pass).
-    bounds.windows(2).any(|pair| {
-        let [u_lo, u_hi] = *pair else {
-            return false;
-        };
+    // curves can never pass) AND non-trivial Euclidean span (`> 4·eps` from `eval2(u_lo)`),
+    // preventing a single slow/zero-velocity cusp contact from collapsing all 10 samples into
+    // one `eps`-ball and falsely triggering coincidence.
+    let min_span_sq = S::from_f64((4.0 * eps) * (4.0 * eps));
+    bounds.array_windows::<2>().any(|&[u_lo, u_hi]| {
         if u_hi - u_lo <= SQRT_EPSILON {
             return false;
         }
-        (1..=10).all(|k| {
+        let p_lo = eval2(S::from_f64(u_lo));
+        let mut has_span = false;
+        for k in 1..=10 {
             let u = u_lo + (f64::from(k) / 11.0) * (u_hi - u_lo);
-            point_on_c1(norm2.sample(u))
-        })
+            let p = eval2(S::from_f64(u));
+            if !point_on_c1(p) {
+                return false;
+            }
+            if (p - p_lo).square_length() > min_span_sq {
+                has_span = true;
+            }
+        }
+        has_span
     })
+}
+
+/// Returns the two real parameters `(s1, s2) ∈ ℝ²` of the unique crunode (double point) of
+/// a planar rational cubic `ctrl` in ~106-bit [`DoubleDouble`] via Loop & Blinn (2005), or
+/// `None` if `ctrl` is not a cubic or has no real self-intersection (serpentine, cusp, or degenerate).
+fn cubic_crunode_params(ctrl: &[Vec2<DoubleDouble>]) -> Option<(f64, f64)> {
+    let [p0, p1, p2, p3] = *ctrl else {
+        return None;
+    };
+    let d0 = p1 - p0;
+    let d1 = p2 - p1;
+    let d2 = p3 - p2;
+    let c0 = d0.cross(d1);
+    let c1 = d0.cross(d2);
+    let c2 = d1.cross(d2);
+    let c_scale = c0.abs().max(c1.abs()).max(c2.abs());
+    let inv_c = DoubleDouble::ONE / c_scale;
+    let u0 = c0 * inv_c;
+    let u1 = c1 * inv_c;
+    let u2 = c2 * inv_c;
+    let u_d = (u0 + u2) - u1;
+    if u_d.abs() <= <DoubleDouble as Scalar>::DEGENERATE_COEFF_TOL {
+        return None;
+    }
+    let disc_num = u0.mul_pow2(4.0) * u2 - u1 * u1;
+    if disc_num <= DoubleDouble::ZERO || !disc_num.is_finite() {
+        return None;
+    }
+    let mid = (u0.mul_pow2(2.0) - u1) / u_d.mul_pow2(2.0);
+    let half_diff = (DoubleDouble::from_f64(3.0) * disc_num).sqrt() / u_d.abs().mul_pow2(2.0);
+    let s1 = (mid - half_diff).to_f64();
+    let s2 = (mid + half_diff).to_f64();
+    (s1.is_finite() && s2.is_finite()).then_some((s1, s2))
 }
 
 /// Bernstein-basis Bézout resultant determinant in ~106-bit [`DoubleDouble`], paired with its
@@ -708,10 +980,11 @@ impl BezoutResultant {
         mut self,
         c1: &C1,
         c2: &C2,
+        ctrl1: &[Vec2<DoubleDouble>],
         ctrl2: &[Vec2<DoubleDouble>],
         norm_roundoff: f64,
         params_c1: impl Fn(Vec2<DoubleDouble>) -> SmallVec<[f64; 6]>,
-    ) -> SmallVec<[(f64, f64); 3]> {
+    ) -> PairSolveResult {
         let cancel_floor = BEZOUT_RESULTANT_ROUNDOFF * self.term_scale;
         let eps = EPS_POW_3_4.max(norm_roundoff);
         let eps_s = DoubleDouble::from_f64(eps);
@@ -726,36 +999,87 @@ impl BezoutResultant {
             .iter()
             .map(|v| v.abs())
             .fold(DoubleDouble::ZERO, DoubleDouble::max);
+        let params_c2 = |pt: Vec2<DoubleDouble>| params_on_dd_ctrl(ctrl2, pt);
+
         let coincident_tol = (eps_s * self.term_scale).max(self.coincident_floor);
-        if det_max <= coincident_tol
-            && is_coincident_overlap(c1, c2, eps, |pt| params_c1(Vec2::from_point(pt)))
-        {
-            return smallvec![];
-        }
-
-        let u_roots = solve_bernstein_on_unit_interval(&self.coeffs);
-
         let eps_sq = eps * eps;
         let mut results = SmallVec::<[(f64, f64); 3]>::new();
-        for u_seed in u_roots {
-            let pt2_coords = eval_bezier(ctrl2, u_seed);
-            let u_seed_f64 = u_seed.to_f64();
-            for t_seed in params_c1(pt2_coords) {
-                if (-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&t_seed) {
-                    let (t, u) = refine_curve_pair(c1, c2, t_seed, u_seed_f64);
-                    if (c1.sample(t) - c2.sample(u)).square_length() <= eps_sq {
-                        results.push((t, u));
+        if det_max <= coincident_tol {
+            if is_coincident_overlap::<DoubleDouble>(
+                |t| eval_bezier(ctrl1, t),
+                |u| eval_bezier(ctrl2, u),
+                eps,
+                &params_c1,
+                &params_c2,
+                &[],
+                &[],
+            ) {
+                return PairSolveResult::Coincident;
+            }
+            // Non-overlapping subcurves of the same algebraic curve have identically vanishing
+            // Bézout resultant. By the degree-genus formula, a smooth conic (deg 2) has no double
+            // points (only endpoint contacts, checked below), while a rational cubic (deg 3) has
+            // at most one real crunode — recovered in closed form via Loop–Blinn on each cubic.
+            if let (Some((t_a, t_b)), Some((u_a, u_b))) =
+                (cubic_crunode_params(ctrl1), cubic_crunode_params(ctrl2))
+            {
+                for t_seed in [t_a, t_b] {
+                    if !(-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&t_seed) {
+                        continue;
+                    }
+                    for u_seed in [u_a, u_b] {
+                        if !(-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN)
+                            .contains(&u_seed)
+                        {
+                            continue;
+                        }
+                        let (t, u) = refine_curve_pair(c1, c2, t_seed, u_seed);
+                        if (c1.sample(t) - c2.sample(u)).square_length() <= eps_sq {
+                            results.push((t, u));
+                        }
                     }
                 }
             }
         }
-        // Check both curves' endpoints directly without running 2D polishing (which could slide a
-        // parameter off the endpoint into the interior along a near-coincident curve).
+
+        // Still solve `self.coeffs` whenever non-zero: in ~106-bit `DoubleDouble`, flat or
+        // near-quadratic pairs can have `cancel_floor < det_max <= coincident_tol` while still
+        // preserving full resultant roots. Also seed non-crossing local extrema within
+        // `coincident_tol` so `f64`-quantized grazing contacts pushed off zero at
+        // `coord_scale >> extent` are still refined and checked against `eps`.
+        let u_seeds = solve_bernstein_on_unit_interval(&self.coeffs)
+            .into_iter()
+            .chain(solve_bernstein_non_crossing_extrema(
+                &self.coeffs,
+                coincident_tol,
+            ));
+        for u_seed in u_seeds {
+            let pt2_coords = eval_bezier(ctrl2, u_seed);
+            let u_seed_f64 = u_seed.to_f64();
+            for t_seed in params_c1(pt2_coords) {
+                if (-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&t_seed)
+                    && let Some(hit) =
+                        refine_and_escalate_pair(c1, c2, ctrl1, ctrl2, t_seed, u_seed_f64, eps_sq)
+                {
+                    results.push(hit);
+                }
+            }
+        }
+        // Check both curves' endpoints directly in `DoubleDouble` without running 2D polishing
+        // (which could slide a parameter off the endpoint into the interior along a near-coincident
+        // curve), gated on the opposite curve's convex-hull AABB so distant endpoints skip
+        // `DoubleDouble` polynomial inversion.
+        let ep_margin = eps + PAIR_ROUNDOFF_EPSILON;
+        let b1_hull = c1.fast_bounding_box();
+        let b2_hull = c2.fast_bounding_box();
         for (u_end, pt2_coords) in [
             (0.0, ctrl2.first().copied().unwrap_or_default()),
             (1.0, ctrl2.last().copied().unwrap_or_default()),
         ] {
             let pt2 = pt2_coords.to_point();
+            if !point_in_box_with_margin(b1_hull, pt2, ep_margin) {
+                continue;
+            }
             for t_seed in params_c1(pt2_coords) {
                 if (-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&t_seed) {
                     let t = t_seed.clamp(0.0, 1.0);
@@ -765,9 +1089,15 @@ impl BezoutResultant {
                 }
             }
         }
-        for t_end in [0.0, 1.0] {
-            let pt1 = c1.sample(t_end);
-            for u_seed in c2.params_at_point(pt1) {
+        for (t_end, pt1_coords) in [
+            (0.0, ctrl1.first().copied().unwrap_or_default()),
+            (1.0, ctrl1.last().copied().unwrap_or_default()),
+        ] {
+            let pt1 = pt1_coords.to_point();
+            if !point_in_box_with_margin(b2_hull, pt1, ep_margin) {
+                continue;
+            }
+            for u_seed in params_c2(pt1_coords) {
                 if (-CANDIDATE_PARAM_MARGIN..=1.0 + CANDIDATE_PARAM_MARGIN).contains(&u_seed) {
                     let u = u_seed.clamp(0.0, 1.0);
                     if (pt1 - c2.sample(u)).square_length() <= eps_sq {
@@ -776,12 +1106,12 @@ impl BezoutResultant {
                 }
             }
         }
-        enforce_bezout_bound(
+        PairSolveResult::Isolated(enforce_bezout_bound(
             c1,
             c2,
             clean_intersections(results),
             C1::DEGREE * C2::DEGREE,
-        )
+        ))
     }
 }
 
@@ -793,71 +1123,194 @@ fn implicit_qbs_intersections<C2: BezierCurve>(
     ctrl1: &[Vec2<DoubleDouble>],
     ctrl2: &[Vec2<DoubleDouble>],
     norm_roundoff: f64,
-) -> SmallVec<[(f64, f64); 3]> {
+) -> PairSolveResult {
     if let CurveShape::Collinear(dir) = qbs.shape() {
-        return intersect_collinear_with_curve(qbs, norm2, (qbs.from, dir), norm_roundoff);
+        return intersect_collinear_with_curve(
+            qbs,
+            norm2,
+            ctrl1,
+            ctrl2,
+            (qbs.from, dir),
+            norm_roundoff,
+        );
     }
     let p = MonomialCurve::<DoubleDouble, 3>::from_ctrl(ctrl1);
     BezoutResultant::from_qbs(&p, ctrl2, 2 * C2::DEGREE, norm_roundoff).solve(
         qbs,
         norm2,
+        ctrl1,
         ctrl2,
         norm_roundoff,
         |pt| p.params_at_point(pt),
     )
 }
 
+/// Per-control-point coordinate quantization error (`1 ULP` per control point, propagated
+/// through de Casteljau halving so zooming into a small endpoint of a huge curve shrinks the
+/// roundoff bound accurately while preserving interior cancellation and large-offset roundoff).
+fn initial_ctrl_errors<C: BezierCurve>(curve: &C) -> SmallVec<[f64; 4]> {
+    curve
+        .control_points()
+        .into_iter()
+        .map(|p| f64::EPSILON * p.x.abs().max(p.y.abs()))
+        .collect()
+}
+
+fn split_ctrl_errors<C: BezierCurve>(
+    parent: &C,
+    left: &C,
+    right: &C,
+    err: &[f64],
+) -> (SmallVec<[f64; 4]>, SmallVec<[f64; 4]>) {
+    let mag = |p: Point| p.x.abs().max(p.y.abs());
+    let pl = left.control_points();
+    let pr = right.control_points();
+    match (err, pl.as_slice(), pr.as_slice()) {
+        (&[e0, e1, e2], &[_, l1, l2], &[_, r1, _]) => {
+            let m01 = f64::midpoint(e0, e1) + f64::EPSILON * mag(l1);
+            let m12 = f64::midpoint(e1, e2) + f64::EPSILON * mag(r1);
+            let m012 = f64::midpoint(m01, m12) + f64::EPSILON * mag(l2);
+            (smallvec![e0, m01, m012], smallvec![m012, m12, e2])
+        }
+        (&[e0, e1, e2, e3], &[_, l1, l2, l3], &[_, r1, r2, _]) => {
+            let pc = parent.control_points();
+            let mid12_mag = match pc.as_slice() {
+                [_, p1, p2, _] => f64::midpoint(mag(*p1), mag(*p2)),
+                _ => mag(l2).max(mag(r1)),
+            };
+            let m01 = f64::midpoint(e0, e1) + f64::EPSILON * mag(l1);
+            let m12 = f64::midpoint(e1, e2) + f64::EPSILON * mid12_mag;
+            let m23 = f64::midpoint(e2, e3) + f64::EPSILON * mag(r2);
+            let m012 = f64::midpoint(m01, m12) + f64::EPSILON * mag(l2);
+            let m123 = f64::midpoint(m12, m23) + f64::EPSILON * mag(r1);
+            let m0123 = f64::midpoint(m012, m123) + f64::EPSILON * mag(l3);
+            (
+                smallvec![e0, m01, m012, m0123],
+                smallvec![m0123, m123, m23, e3],
+            )
+        }
+        _ => (SmallVec::from_slice(err), SmallVec::from_slice(err)),
+    }
+}
+
 /// Shared scale-ratio zoom-in and `[-1, 1]²` normalization driver for all Bézier–Bézier pairs
 /// (`QBS×QBS`, `QBS×CBS`, `CBS×CBS`): when one segment's bounding extent exceeds `16×` the
 /// other's, de Casteljau halving zooms into the overlapping half so normalizing into the union
 /// box does not compress the smaller curve and degrade Bézout conditioning.
-type NormalizedPairSolver<C1, C2> =
-    fn(&C1, &C2, &C1, &C2, &UnitBoxFrame) -> SmallVec<[(f64, f64); 3]>;
+type NormalizedPairSolver<C1, C2> = fn(&C1, &C2, &C1, &C2, &UnitBoxFrame) -> PairSolveResult;
 
 fn intersect_beziers_with_zoom<C1: BezierCurve, C2: BezierCurve>(
     a: &C1,
     b: &C2,
     depth: u8,
+    zoom_budget: &mut usize,
+    err_a: &[f64],
+    err_b: &[f64],
     solve_normalized: NormalizedPairSolver<C1, C2>,
-) -> SmallVec<[(f64, f64); 3]> {
-    let b1 = a.fast_bounds();
-    let b2 = b.fast_bounds();
-    let Some(norm) = UnitBoxFrame::from_boxes(b1, b2) else {
-        return smallvec![];
+) -> PairSolveResult {
+    if depth == 0
+        && (!a
+            .control_points()
+            .iter()
+            .all(|p| p.x.is_finite() && p.y.is_finite())
+            || !b
+                .control_points()
+                .iter()
+                .all(|p| p.x.is_finite() && p.y.is_finite()))
+    {
+        return PairSolveResult::Isolated(smallvec![]);
+    }
+    let b1 = a.fast_bounding_box();
+    let b2 = b.fast_bounding_box();
+    let max_ulp_err = err_a.iter().chain(err_b).copied().fold(0.0_f64, f64::max);
+    let world_roundoff = 8.0 * max_ulp_err;
+    let Some(norm) = UnitBoxFrame::from_boxes(b1, b2, world_roundoff) else {
+        return PairSolveResult::Isolated(smallvec![]);
     };
 
-    const MAX_ZOOM_DEPTH: u8 = 16;
+    const MAX_ZOOM_DEPTH: u8 = 52;
+    const MAX_EXTENT_RATIO: f64 = 16.0;
     let e1 = b1.width().max(b1.height());
     let e2 = b2.width().max(b2.height());
-    if depth < MAX_ZOOM_DEPTH && e2 > 0.0 && e1 > 16.0 * e2 {
+    if depth < MAX_ZOOM_DEPTH
+        && *zoom_budget > 0
+        && e2 > 0.0
+        && e1 > MAX_EXTENT_RATIO * e2.max(world_roundoff)
+    {
+        *zoom_budget -= 1;
         let (left, right) = a.split(0.5);
+        let (left_err, right_err) = split_ctrl_errors(a, &left, &right, err_a);
+        let PairSolveResult::Isolated(left_hits) = intersect_beziers_with_zoom(
+            &left,
+            b,
+            depth + 1,
+            zoom_budget,
+            &left_err,
+            err_b,
+            solve_normalized,
+        ) else {
+            return PairSolveResult::Coincident;
+        };
+        let PairSolveResult::Isolated(right_hits) = intersect_beziers_with_zoom(
+            &right,
+            b,
+            depth + 1,
+            zoom_budget,
+            &right_err,
+            err_b,
+            solve_normalized,
+        ) else {
+            return PairSolveResult::Coincident;
+        };
         let mut out = SmallVec::<[(f64, f64); 3]>::new();
-        out.extend(
-            intersect_beziers_with_zoom(&left, b, depth + 1, solve_normalized)
-                .into_iter()
-                .map(|(t, u)| (0.5 * t, u)),
-        );
-        out.extend(
-            intersect_beziers_with_zoom(&right, b, depth + 1, solve_normalized)
-                .into_iter()
-                .map(|(t, u)| (0.5 + 0.5 * t, u)),
-        );
-        return enforce_bezout_bound(a, b, clean_intersections(out), C1::DEGREE * C2::DEGREE);
+        out.extend(left_hits.into_iter().map(|(t, u)| (0.5 * t, u)));
+        out.extend(right_hits.into_iter().map(|(t, u)| (0.5 + 0.5 * t, u)));
+        return PairSolveResult::Isolated(enforce_bezout_bound(
+            a,
+            b,
+            clean_intersections(out),
+            C1::DEGREE * C2::DEGREE,
+        ));
     }
-    if depth < MAX_ZOOM_DEPTH && e1 > 0.0 && e2 > 16.0 * e1 {
+    if depth < MAX_ZOOM_DEPTH
+        && *zoom_budget > 0
+        && e1 > 0.0
+        && e2 > MAX_EXTENT_RATIO * e1.max(world_roundoff)
+    {
+        *zoom_budget -= 1;
         let (left, right) = b.split(0.5);
+        let (left_err, right_err) = split_ctrl_errors(b, &left, &right, err_b);
+        let PairSolveResult::Isolated(left_hits) = intersect_beziers_with_zoom(
+            a,
+            &left,
+            depth + 1,
+            zoom_budget,
+            err_a,
+            &left_err,
+            solve_normalized,
+        ) else {
+            return PairSolveResult::Coincident;
+        };
+        let PairSolveResult::Isolated(right_hits) = intersect_beziers_with_zoom(
+            a,
+            &right,
+            depth + 1,
+            zoom_budget,
+            err_a,
+            &right_err,
+            solve_normalized,
+        ) else {
+            return PairSolveResult::Coincident;
+        };
         let mut out = SmallVec::<[(f64, f64); 3]>::new();
-        out.extend(
-            intersect_beziers_with_zoom(a, &left, depth + 1, solve_normalized)
-                .into_iter()
-                .map(|(t, u)| (t, 0.5 * u)),
-        );
-        out.extend(
-            intersect_beziers_with_zoom(a, &right, depth + 1, solve_normalized)
-                .into_iter()
-                .map(|(t, u)| (t, 0.5 + 0.5 * u)),
-        );
-        return enforce_bezout_bound(a, b, clean_intersections(out), C1::DEGREE * C2::DEGREE);
+        out.extend(left_hits.into_iter().map(|(t, u)| (t, 0.5 * u)));
+        out.extend(right_hits.into_iter().map(|(t, u)| (t, 0.5 + 0.5 * u)));
+        return PairSolveResult::Isolated(enforce_bezout_bound(
+            a,
+            b,
+            clean_intersections(out),
+            C1::DEGREE * C2::DEGREE,
+        ));
     }
 
     let n1 = norm.map_curve(a);
@@ -865,38 +1318,75 @@ fn intersect_beziers_with_zoom<C1: BezierCurve, C2: BezierCurve>(
     solve_normalized(a, b, &n1, &n2, &norm)
 }
 
+/// Hard cap on total de Casteljau zoom splits per Bézier–Bézier pair (covers up to ~4 distinct
+/// 52-level deep crossings while bounding worst-case runtime strictly to `O(1)`).
+const MAX_ZOOM_SPLITS: usize = 256;
+
 impl Intersections<QuadraticBezierSegment> for QuadraticBezierSegment {
     fn intersections(&self, rhs: &QuadraticBezierSegment) -> SmallVec<[(f64, f64); 3]> {
-        intersect_beziers_with_zoom(self, rhs, 0, |raw1, raw2, n1, n2, norm| {
-            let c1 = norm.map_ctrl(raw1);
-            let c2 = norm.map_ctrl(raw2);
-            if prefer_rhs_for_implicitization(n1.shape(), n2.shape()) {
-                implicit_qbs_intersections(n2, n1, &c2, &c1, norm.norm_roundoff)
-                    .into_iter()
-                    .map(|(u, t)| (t, u))
-                    .collect()
-            } else {
-                implicit_qbs_intersections(n1, n2, &c1, &c2, norm.norm_roundoff)
-            }
-        })
+        let err_a = initial_ctrl_errors(self);
+        let err_b = initial_ctrl_errors(rhs);
+        let mut budget = MAX_ZOOM_SPLITS;
+        intersect_beziers_with_zoom(
+            self,
+            rhs,
+            0,
+            &mut budget,
+            &err_a,
+            &err_b,
+            |raw1, raw2, n1, n2, norm| {
+                let c1 = norm.map_ctrl(raw1);
+                let c2 = norm.map_ctrl(raw2);
+                if prefer_rhs_for_implicitization(n1.shape(), n2.shape(), raw1, raw2) {
+                    implicit_qbs_intersections(n2, n1, &c2, &c1, norm.norm_roundoff).swap()
+                } else {
+                    implicit_qbs_intersections(n1, n2, &c1, &c2, norm.norm_roundoff)
+                }
+            },
+        )
+        .into_isolated()
     }
 }
 
 impl Intersections<CubicBezierSegment> for QuadraticBezierSegment {
     fn intersections(&self, rhs: &CubicBezierSegment) -> SmallVec<[(f64, f64); 3]> {
-        intersect_beziers_with_zoom(self, rhs, 0, |raw1, raw2, n1, n2, norm| {
-            // If the CBS is collinear (lies on a single line), intersect the QBS with that
-            // line directly (exact degree-2 solve instead of degree-6 Bézout implicitization).
-            if let CurveShape::Collinear(dir) = n2.shape() {
-                return intersect_collinear_with_curve(n2, n1, (n2.from, dir), norm.norm_roundoff)
-                    .into_iter()
-                    .map(|(u, t)| (t, u))
-                    .collect();
-            }
-            let c1 = norm.map_ctrl(raw1);
-            let c2 = norm.map_ctrl(raw2);
-            implicit_qbs_intersections(n1, n2, &c1, &c2, norm.norm_roundoff)
-        })
+        let err_a = initial_ctrl_errors(self);
+        let err_b = initial_ctrl_errors(rhs);
+        let mut budget = MAX_ZOOM_SPLITS;
+        intersect_beziers_with_zoom(
+            self,
+            rhs,
+            0,
+            &mut budget,
+            &err_a,
+            &err_b,
+            |raw1, raw2, n1, n2, norm| {
+                let c1 = norm.map_ctrl(raw1);
+                let c2 = norm.map_ctrl(raw2);
+                // If the CBS is collinear (and longer than the QBS if both are collinear), intersect
+                // the QBS with that line directly instead of degree-6 Bézout implicitization.
+                if let CurveShape::Collinear(dir) = n2.shape()
+                    && prefer_rhs_for_implicitization(
+                        n1.shape(),
+                        CurveShape::Collinear(dir),
+                        raw1,
+                        raw2,
+                    )
+                {
+                    return intersect_collinear_with_curve(
+                        n2,
+                        n1,
+                        &c2,
+                        &c1,
+                        (n2.from, dir),
+                        norm.norm_roundoff,
+                    )
+                    .swap();
+                }
+                implicit_qbs_intersections(n1, n2, &c1, &c2, norm.norm_roundoff)
+            },
+        )
+        .into_isolated()
     }
 }
 
@@ -917,10 +1407,10 @@ fn implicit_cbs_intersections(
     ctrl1: &[Vec2<DoubleDouble>],
     ctrl2: &[Vec2<DoubleDouble>],
     norm_roundoff: f64,
-) -> SmallVec<[(f64, f64); 3]> {
+) -> PairSolveResult {
     // Degenerate case 1: collinear CBS (all control points lie on one straight line).
     if let CurveShape::Collinear(dir) = n1.shape() {
-        return intersect_collinear_with_curve(n1, n2, (n1.from, dir), norm_roundoff);
+        return intersect_collinear_with_curve(n1, n2, ctrl1, ctrl2, (n1.from, dir), norm_roundoff);
     }
 
     let p = MonomialCurve::<DoubleDouble, 4>::from_ctrl(ctrl1);
@@ -941,6 +1431,7 @@ fn implicit_cbs_intersections(
         return BezoutResultant::from_qbs(&qbs_power, ctrl2, 6, norm_roundoff).solve(
             n1,
             n2,
+            ctrl1,
             ctrl2,
             norm_roundoff,
             |pt| qbs_power.params_at_point(pt),
@@ -982,22 +1473,33 @@ fn implicit_cbs_intersections(
         term_scale,
         coincident_floor,
     }
-    .solve(n1, n2, ctrl2, norm_roundoff, |pt| p.params_at_point(pt))
+    .solve(n1, n2, ctrl1, ctrl2, norm_roundoff, |pt| {
+        p.params_at_point(pt)
+    })
 }
 
 impl Intersections<CubicBezierSegment> for CubicBezierSegment {
     fn intersections(&self, rhs: &CubicBezierSegment) -> SmallVec<[(f64, f64); 3]> {
-        intersect_beziers_with_zoom(self, rhs, 0, |raw1, raw2, n1, n2, norm| {
-            let c1 = norm.map_ctrl(raw1);
-            let c2 = norm.map_ctrl(raw2);
-            if prefer_rhs_for_implicitization(n1.shape(), n2.shape()) {
-                implicit_cbs_intersections(n2, n1, &c2, &c1, norm.norm_roundoff)
-                    .into_iter()
-                    .map(|(u, t)| (t, u))
-                    .collect()
-            } else {
-                implicit_cbs_intersections(n1, n2, &c1, &c2, norm.norm_roundoff)
-            }
-        })
+        let err_a = initial_ctrl_errors(self);
+        let err_b = initial_ctrl_errors(rhs);
+        let mut budget = MAX_ZOOM_SPLITS;
+        intersect_beziers_with_zoom(
+            self,
+            rhs,
+            0,
+            &mut budget,
+            &err_a,
+            &err_b,
+            |raw1, raw2, n1, n2, norm| {
+                let c1 = norm.map_ctrl(raw1);
+                let c2 = norm.map_ctrl(raw2);
+                if prefer_rhs_for_implicitization(n1.shape(), n2.shape(), raw1, raw2) {
+                    implicit_cbs_intersections(n2, n1, &c2, &c1, norm.norm_roundoff).swap()
+                } else {
+                    implicit_cbs_intersections(n1, n2, &c1, &c2, norm.norm_roundoff)
+                }
+            },
+        )
+        .into_isolated()
     }
 }

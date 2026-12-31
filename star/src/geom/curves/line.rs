@@ -15,13 +15,64 @@ pub struct Line {
 
 impl Line {
     /// Intersects two infinite lines; returns `None` if parallel or degenerate.
+    /// Anchors from whichever line's reference point is closer to the intersection (avoiding
+    /// large-step cancellation) and breaks distance ties symmetrically via midpoint.
     pub fn intersection(&self, other: &Self) -> Option<Point> {
-        let det = self.vector.cross(other.vector);
-        if det.abs() <= CROSS_ROUNDOFF_EPSILON * self.vector.length() * other.vector.length() {
+        let len1 = self.vector.length();
+        let len2 = other.vector.length();
+        if len1 == 0.0 || len2 == 0.0 || !len1.is_finite() || !len2.is_finite() {
             return None;
         }
-        let t = (other.point - self.point).cross(other.vector) / det;
-        Some(self.point + self.vector * t)
+        let det = self.vector.cross(other.vector);
+        let len_prod = len1 * len2;
+        let diff = other.point - self.point;
+        let fast_t_u = if det.is_finite() && len_prod > 0.0 && len_prod.is_finite() {
+            if det.abs() <= CROSS_ROUNDOFF_EPSILON * len_prod {
+                return None;
+            }
+            let t = diff.cross(other.vector) / det;
+            let u = diff.cross(self.vector) / det;
+            (t.is_finite() && u.is_finite()).then_some((t, u))
+        } else {
+            None
+        };
+
+        let eval = |origin: Point, dir: Vector, step: f64| {
+            Point::new(dir.x.mul_add(step, origin.x), dir.y.mul_add(step, origin.y))
+        };
+        let pt = if let Some((t, u)) = fast_t_u {
+            match (t.abs() * len1).total_cmp(&(u.abs() * len2)) {
+                core::cmp::Ordering::Less => eval(self.point, self.vector, t),
+                core::cmp::Ordering::Greater => eval(other.point, other.vector, u),
+                core::cmp::Ordering::Equal => {
+                    let p1 = eval(self.point, self.vector, t);
+                    let p2 = eval(other.point, other.vector, u);
+                    Point::new(f64::midpoint(p1.x, p2.x), f64::midpoint(p1.y, p2.y))
+                }
+            }
+        } else {
+            let v1 = self.vector / len1;
+            let v2 = other.vector / len2;
+            let unit_det = v1.cross(v2);
+            if !unit_det.is_finite() || unit_det.abs() <= CROSS_ROUNDOFF_EPSILON {
+                return None;
+            }
+            let d1 = diff.cross(v2) / unit_det;
+            let d2 = diff.cross(v1) / unit_det;
+            if !d1.is_finite() || !d2.is_finite() {
+                return None;
+            }
+            match d1.abs().total_cmp(&d2.abs()) {
+                core::cmp::Ordering::Less => eval(self.point, v1, d1),
+                core::cmp::Ordering::Greater => eval(other.point, v2, d2),
+                core::cmp::Ordering::Equal => {
+                    let p1 = eval(self.point, v1, d1);
+                    let p2 = eval(other.point, v2, d2);
+                    Point::new(f64::midpoint(p1.x, p2.x), f64::midpoint(p1.y, p2.y))
+                }
+            }
+        };
+        (pt.x.is_finite() && pt.y.is_finite()).then_some(pt)
     }
 
     /// Signed perpendicular distance from this line to `pt` (positive on the left of `vector`),
@@ -73,26 +124,73 @@ impl LineSegment {
         self.to_vector().length()
     }
 
-    /// Closest point on this finite segment to `pt` (overflow- and underflow-safe).
+    /// Closest point on this finite segment to `pt` (overflow-, underflow-, and
+    /// cancellation-safe, anchoring symmetrically at `self.from` or `self.to`).
     pub fn closest_point(&self, pt: Point) -> Point {
         let v = self.to_vector();
         let len_sq = v.square_length();
-        let dot = (pt - self.from).dot(v);
-        if len_sq > 0.0 && len_sq.is_finite() && dot.is_finite() {
-            let t = (dot / len_sq).clamp(0.0, 1.0);
-            return self.from + v * t;
+        let d_from = pt - self.from;
+        let d_to = pt - self.to;
+        let dot_from = d_from.dot(v);
+        let dot_to = d_to.dot(v);
+        if len_sq > 0.0 && len_sq.is_finite() && dot_from.is_finite() && dot_to.is_finite() {
+            if dot_from <= 0.0 {
+                return self.from;
+            }
+            if dot_to >= 0.0 {
+                return self.to;
+            }
+            return if dot_from <= -dot_to {
+                let t = dot_from / len_sq;
+                Point::new(v.x.mul_add(t, self.from.x), v.y.mul_add(t, self.from.y))
+            } else {
+                let s = dot_to / len_sq;
+                Point::new(v.x.mul_add(s, self.to.x), v.y.mul_add(s, self.to.y))
+            };
         }
         let len = v.length();
         if len == 0.0 || !len.is_finite() {
             return self.from;
         }
         let dir = v / len;
-        let proj = (pt - self.from).dot(dir).clamp(0.0, len);
-        self.from + dir * proj
+        let p_from = d_from.dot(dir);
+        let p_to = d_to.dot(dir);
+        if p_from <= 0.0 {
+            return self.from;
+        }
+        if p_to >= 0.0 {
+            return self.to;
+        }
+        if p_from <= -p_to {
+            Point::new(
+                dir.x.mul_add(p_from, self.from.x),
+                dir.y.mul_add(p_from, self.from.y),
+            )
+        } else {
+            Point::new(
+                dir.x.mul_add(p_to, self.to.x),
+                dir.y.mul_add(p_to, self.to.y),
+            )
+        }
     }
 }
 
 impl ParamCurve for LineSegment {
+    #[inline]
+    fn start(&self) -> Point {
+        self.from
+    }
+
+    #[inline]
+    fn end(&self) -> Point {
+        self.to
+    }
+
+    #[inline]
+    fn baseline(&self) -> Self {
+        *self
+    }
+
     #[inline]
     fn sample(&self, t: f64) -> Point {
         self.from.lerp(self.to, t)
@@ -185,6 +283,20 @@ mod tests {
             assert!((p12 - p21).length() <= 1e-8 * scale / sin_angle);
             assert!(l1.distance_to_point(p12) <= 1e-8 * scale);
             assert!(l2.distance_to_point(p12) <= 1e-8 * scale);
+
+            // Anchoring at the closer line avoids large-step cancellation when one line's
+            // reference point is shifted far along its direction (`1e8 * unit_dir`).
+            let l1_far = Line {
+                point: l1.point + l1.vector.normalize() * 1e8,
+                vector: l1.vector,
+            };
+            let p_far = l1_far
+                .intersection(&l2)
+                .expect("shifted non-parallel lines must intersect");
+            assert!(
+                (p_far - p12).length() <= 1e-6 * scale / sin_angle,
+                "far-anchor Line::intersection drift: far={p_far:?}, orig={p12:?}"
+            );
         }
 
         // Signed distance laws
@@ -261,8 +373,9 @@ mod tests {
             );
         }
 
-        // Idempotence on points already on the segment
+        // Idempotence on points already on the segment & reversal symmetry
         assert!((seg.closest_point(sample) - sample).length() <= 1e-10 * scale);
+        assert!((seg.reversed().closest_point(pt) - closest).length() <= 1e-13 * scale);
     }
 
     #[test]

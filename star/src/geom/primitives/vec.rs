@@ -19,28 +19,6 @@ pub(in crate::geom) fn sum_of_products(a: f64, b: f64, c: f64, d: f64) -> f64 {
     diff_of_products(a, b, -c, d)
 }
 
-/// Computes `v.x² + v.y² - 1.0` without catastrophic cancellation near the unit circle.
-///
-/// Orders `a = max(|v.x|, |v.y|)` and `b = min(|v.x|, |v.y|)` so `a² ∈ [0.5, 1.0]` on the unit
-/// circle (making `aa - 1.0` bit-exact by Sterbenz's lemma) and retains both FMA squaring
-/// remainders `ea, eb` via `TwoProd`.
-#[inline]
-pub(in crate::geom) fn unit_circle_residual(v: Vector) -> f64 {
-    let (a, b) = if v.x.abs() >= v.y.abs() {
-        (v.x, v.y)
-    } else {
-        (v.y, v.x)
-    };
-    let aa = a * a;
-    if !aa.is_finite() {
-        return aa;
-    }
-    let ea = a.mul_add(a, -aa);
-    let bb = b * b;
-    let eb = b.mul_add(b, -bb);
-    ((aa - 1.0) + bb) + (ea + eb)
-}
-
 /// Exact, monotonic linear interpolation (C++20 P0811R3): exact at `t ∈ {0, 1}` and when `a == b`,
 /// monotonic in `t`, and NaN-preserving.
 #[inline]
@@ -194,12 +172,25 @@ impl Vector {
     }
 
     /// Unit vector in the direction of `self` (`NaN` if `self` is zero).
+    ///
+    /// Exact power-of-two rescaling preserves full 53-bit unit-length accuracy for subnormal
+    /// vectors (where raw `hypot` rounds to subnormal mantissa width) and avoids `+∞` overflow
+    /// near `f64::MAX`.
     #[inline]
     pub fn normalize(self) -> Self {
-        let len = self.length();
+        const SUBNORMAL_SCALE: f64 = 18_014_398_509_481_984.0; // 2^54 (exact exponent shift)
+        let max = self.x.abs().max(self.y.abs());
+        let (x, y) = if max < f64::MIN_POSITIVE {
+            (self.x * SUBNORMAL_SCALE, self.y * SUBNORMAL_SCALE)
+        } else if max > f64::MAX * 0.5 {
+            (self.x * 0.5, self.y * 0.5)
+        } else {
+            (self.x, self.y)
+        };
+        let len = x.hypot(y);
         Self {
-            x: self.x / len,
-            y: self.y / len,
+            x: x / len,
+            y: y / len,
         }
     }
 
@@ -432,7 +423,7 @@ mod tests {
 
     use hegel::TestCase;
 
-    use super::{Angle, diff_of_products, point, unit_circle_residual, vector};
+    use super::{Angle, diff_of_products, point, vector};
     use crate::geom::test_generators::coord;
 
     #[hegel::test]
@@ -454,26 +445,34 @@ mod tests {
             "antisymmetry failed: fwd={fwd}, rev={rev}"
         );
 
-        // unit_circle_residual: exact axis/symmetry/sign invariance, near-circle accuracy, overflow-safe
+        // Vec2<DoubleDouble>::unit_circle_residual: exact axis/symmetry/sign invariance and near-circle accuracy
+        use crate::geom::primitives::{DoubleDouble, Vec2};
         let theta = tc.draw(coord(0.0, TAU));
         let delta = tc.draw(coord(-1e-6, 1e-6));
         let (s, c) = theta.sin_cos();
         let r = 1.0 + delta;
-        let v = vector(r * c, r * s);
-        let res = unit_circle_residual(v);
-        assert_eq!(res, unit_circle_residual(vector(v.y, v.x)));
-        assert_eq!(res, unit_circle_residual(vector(-v.x, v.y)));
-        assert_eq!(res, unit_circle_residual(vector(v.x, -v.y)));
+        let v = Vec2::<DoubleDouble>::from_point(point(r * c, r * s));
+        let res = v.unit_circle_residual();
+        assert_eq!(res, Vec2::new(v.y, v.x).unit_circle_residual());
+        assert_eq!(res, Vec2::new(-v.x, v.y).unit_circle_residual());
+        assert_eq!(res, Vec2::new(v.x, -v.y).unit_circle_residual());
         let expected = delta * (2.0 + delta);
         assert!(
-            (res - expected).abs() <= 8.0 * f64::EPSILON,
-            "unit_circle_residual drift: res={res:e}, expected={expected:e}, v={v:?}"
+            (res.to_f64() - expected).abs() <= 8.0 * f64::EPSILON,
+            "unit_circle_residual drift: res={res:?}, expected={expected:e}"
         );
-        // Even below `√ε` where naive `square_length() - 1.0` cancels completely to `0.0`,
-        // `unit_circle_residual` recovers the exact `b²` term.
         let tiny = 2.0_f64.powi(-30);
-        assert_eq!(unit_circle_residual(vector(1.0, tiny)), tiny * tiny);
-        assert!(unit_circle_residual(vector(1e200, 1.0)).is_infinite());
+        assert_eq!(
+            Vec2::<DoubleDouble>::from_point(point(1.0, tiny))
+                .unit_circle_residual()
+                .to_f64(),
+            tiny * tiny
+        );
+        assert!(
+            !Vec2::<DoubleDouble>::from_point(point(1e200, 1.0))
+                .unit_circle_residual()
+                .is_finite()
+        );
     }
 
     #[hegel::test]
@@ -516,14 +515,44 @@ mod tests {
         let p_t = p0.lerp(p1, t);
         assert!((p_t - p1.lerp(p0, 1.0 - t)).length() <= 1e-11 * seg_len);
         assert!(((p_t - p0).length() - t * (p1 - p0).length()).abs() <= 1e-11 * seg_len);
+        // C++20 P0811R3 monotonicity near `t -> 1⁻` with extreme `|b| >> |a| > 0` ratio where
+        // naive `fma(t, b - a, a)` overshoots `b` by 1 ULP.
+        let big = tc.draw(coord(1.0, 1e3));
+        let tiny = big * 10.0_f64.powf(tc.draw(coord(-17.0, -15.0)));
+        let t_near_one = 1.0_f64.next_down();
+        let l_up = super::lerp_f64(tiny, big, t_near_one);
+        let l_dn = super::lerp_f64(-tiny, -big, t_near_one);
+        assert!(
+            l_up >= tiny && l_up <= big && l_dn <= -tiny && l_dn >= -big,
+            "lerp_f64 monotonicity violated: up={l_up} not in [{tiny}, {big}], dn={l_dn}"
+        );
 
-        // Vector normalize & angle_from_x_axis roundtrip for non-zero vectors
+        // Vector normalize & angle_from_x_axis roundtrip for non-zero vectors (including
+        // subnormal and near-`f64::MAX` scales).
         if v.length() >= 1e-3 {
             let n = v.normalize();
             assert!((n.length() - 1.0).abs() <= 1e-12);
             assert!((n * v.length() - v).length() <= 1e-11 * v.length());
             let (s, c) = v.angle_from_x_axis().sin_cos();
             assert!((vector(c, s) * v.length() - v).length() <= 1e-11 * v.length());
+
+            let dir = v.normalize();
+            let sub = dir * (f64::MIN_POSITIVE * tc.draw(coord(1e-12, 0.5)));
+            if sub.x != 0.0 || sub.y != 0.0 {
+                let ns = sub.normalize();
+                assert!(
+                    (ns.length() - 1.0).abs() <= 1e-12,
+                    "subnormal normalize drift: {sub:?} -> {ns:?} (len={})",
+                    ns.length()
+                );
+            }
+            let huge = dir * (f64::MAX * tc.draw(coord(0.6, 0.99)));
+            let nh = huge.normalize();
+            assert!(
+                (nh.length() - 1.0).abs() <= 1e-12,
+                "near-MAX normalize drift: {huge:?} -> {nh:?} (len={})",
+                nh.length()
+            );
         }
 
         // Angle degrees <-> radians roundtrip & constants

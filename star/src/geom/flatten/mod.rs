@@ -2,6 +2,8 @@
 
 mod arcs;
 
+#[cfg(test)]
+pub(in crate::geom) use self::arcs::tests::approx_max_deviation_with_ts;
 pub use self::arcs::{ArcOrLineSegment, FlattenWithArcs};
 use crate::geom::{
     CROSS_ROUNDOFF_EPSILON, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
@@ -51,16 +53,11 @@ fn approx_parabola_inv_integral(x: f64) -> f64 {
     x * (1.0 - B + (B * B + 0.25 * x * x).sqrt())
 }
 
-/// Exact Hausdorff distance from the scaled parabola `(S*x, S*x²)` on `[a, b]` to its chord,
-/// or `f64::INFINITY` if the curve overhangs an endpoint of the finite chord.
+/// Exact Hausdorff distance from the scaled parabola `(S*x, S*x²)` on a non-overhanging
+/// span `[a, b]` to its chord (caller checks `overhangs_apex` first).
 #[inline]
 fn parabola_chord_error(scale: f64, a: f64, b: f64) -> f64 {
     let sum = a + b;
-    // Check that both endpoint tangents make acute angles with the chord so every point
-    // projects onto the finite chord segment (can only fail when a and b have opposite signs).
-    if a * b < 0.0 && (1.0 + 2.0 * a * sum < 0.0 || 1.0 + 2.0 * b * sum < 0.0) {
-        return f64::INFINITY;
-    }
     let dx = (b - a).abs();
     // Factor `dx` across both operands so large `|a|, |b|` cannot overflow `dx * dx`.
     (scale * dx) * (dx / (4.0 * 1.0_f64.hypot(sum)))
@@ -238,8 +235,9 @@ impl Flatten for CubicBezierSegment {
 
         // Exact max deviation of a CBS from its midpoint QBS is |D| / (12 * sqrt(3)).
         const INV_12_SQRT_3: f64 = 1.0 / (12.0 * 1.732_050_807_568_877_2);
+        const CUBIC_TO_QUAD_TOL_FRACTION: f64 = 0.1;
         let base_qbs_err = cbs_err * INV_12_SQRT_3;
-        let qbs_tol = 0.1 * tol;
+        let qbs_tol = CUBIC_TO_QUAD_TOL_FRACTION * tol;
         let num_qbs = finite_step_count((base_qbs_err / qbs_tol).cbrt());
         // Reclaim all unused tolerance budget from `ceil(num_qbs)` for QBS flattening.
         let k = num_qbs as f64;
@@ -364,7 +362,7 @@ impl Flatten for Arc {
             || !self.radii.x.is_finite()
             || !self.radii.y.is_finite()
         {
-            return vec![self.to()];
+            return vec![self.end()];
         }
         let arc = self.with_normalized_angles();
         let sweep = arc.sweep_angle.radians;
@@ -381,7 +379,7 @@ impl Flatten for Arc {
             || !max_radius.is_finite()
             || max_radius <= 0.5 * tol
         {
-            return vec![arc.to()];
+            return vec![arc.end()];
         }
 
         // Chord error of a circle of radius R with step angle dθ is
@@ -390,20 +388,20 @@ impl Flatten for Arc {
         // Half-angle form avoids catastrophic cancellation in `1 - tol/R` as `tol/R -> 0`,
         // and `0.5 * (tol / max_radius)` avoids `2.0 * max_radius` overflow near `f64::MAX`.
         let min_step = 4.0 * (0.5 * (tol / max_radius)).sqrt().clamp(0.0, 1.0).asin();
-        if min_step <= 0.0 {
-            return vec![arc.to()];
-        }
 
         // Hoist `x_rotation.sin_cos()` out of the vertex loop.
         let (sin_phi, cos_phi) = arc.x_rotation.sin_cos();
-        let sample_angle = |angle: f64| {
-            let (sin_a, cos_a) = angle.sin_cos();
+        let point_from_sc = |sin_a: f64, cos_a: f64| {
             let x = arc.radii.x * cos_a;
             let y = arc.radii.y * sin_a;
             Point::new(
                 arc.center.x + cos_phi * x - sin_phi * y,
                 arc.center.y + sin_phi * x + cos_phi * y,
             )
+        };
+        let sample_angle = |angle: f64| {
+            let (sin_a, cos_a) = angle.sin_cos();
+            point_from_sc(sin_a, cos_a)
         };
 
         if arc.is_circular() {
@@ -414,7 +412,7 @@ impl Flatten for Arc {
                 let angle = arc.start_angle.radians + sweep * (i as f64) * inv_steps;
                 points.push(sample_angle(angle));
             }
-            points.push(arc.to());
+            points.push(arc.end());
             return points;
         }
 
@@ -428,13 +426,13 @@ impl Flatten for Arc {
         let min_step = min_step.min(max_single_step);
         let mut points = Vec::new();
         let mut walked = 0.0;
+        let mut theta = arc.start_angle.radians;
+        let (mut sin_t, mut cos_t) = theta.sin_cos();
         while walked < total_sweep {
             let remaining = total_sweep - walked;
             if remaining <= min_step {
                 break;
             }
-            let theta = arc.start_angle.radians + dir * walked;
-            let (sin_t, cos_t) = theta.sin_cos();
             let v_len = (rx * sin_t).hypot(ry * cos_t);
             let r_eff = if v_len > 0.0 {
                 (min_radius / v_len) * max_radius
@@ -466,27 +464,25 @@ impl Flatten for Arc {
                 break;
             }
             walked = next_walked;
-            points.push(sample_angle(arc.start_angle.radians + dir * walked));
+            theta = arc.start_angle.radians + dir * walked;
+            (sin_t, cos_t) = theta.sin_cos();
+            points.push(point_from_sc(sin_t, cos_t));
         }
-        points.push(arc.to());
+        points.push(arc.end());
         points
     }
 }
 
 impl Flatten for SvgArc {
     fn flattened(&self, tolerance: f64) -> Vec<Point> {
-        if self.is_straight_line() {
-            return vec![self.to];
-        }
-        let arc = self.to_arc();
-        if arc.sweep_angle.radians == 0.0 || !arc.sweep_angle.radians.is_finite() {
-            vec![self.to]
-        } else {
-            let mut pts = Flatten::flattened(&arc, tolerance);
+        if let Some(exact) = self.to_curved_double_double_arc() {
+            let mut pts = Flatten::flattened(&exact.to_arc(), tolerance);
             if let Some(last) = pts.last_mut() {
                 *last = self.to;
             }
             pts
+        } else {
+            vec![self.to]
         }
     }
 }
@@ -512,31 +508,29 @@ pub(in crate::geom) mod tests {
         query: Point,
     ) -> f64 {
         let mut chord_dists: Vec<f64> = Vec::with_capacity(ref_pts.len().saturating_sub(1));
-        let mut best_sq = f64::INFINITY;
+        let mut best = f64::INFINITY;
+        let mut ref_span = 0.0_f64;
         for pair in ref_pts.array_windows::<2>() {
             let [(_, p0), (_, p1)] = *pair;
+            ref_span = ref_span.max((p1 - p0).length());
             let seg = LineSegment { from: p0, to: p1 };
-            let d_sq = (seg.closest_point(query) - query).square_length();
-            best_sq = best_sq.min(d_sq);
-            chord_dists.push(d_sq);
+            let d = (seg.closest_point(query) - query).length();
+            best = best.min(d);
+            chord_dists.push(d);
         }
         const INV_PHI: f64 = 0.618_033_988_749_894_9;
-        let threshold = best_sq * 2.0 + 1e-12;
-        let mut min_sq = f64::INFINITY;
+        let threshold = best * 2.0 + 1e-6 * ref_span;
+        let mut min_dist = f64::INFINITY;
         let last_idx = ref_pts.len().saturating_sub(2);
-        for (best_idx, &d_sq) in chord_dists.iter().enumerate() {
+        for (best_idx, &d) in chord_dists.iter().enumerate() {
             // Refine every local minimum of chord distance in addition to global near-best
             // chords so a straighter branch of a self-intersecting curve cannot prune a
             // higher-sagitta reference chord on the true branch.
             let is_local_min = (best_idx == 0
-                || chord_dists
-                    .get(best_idx - 1)
-                    .is_none_or(|&prev| d_sq <= prev))
+                || chord_dists.get(best_idx - 1).is_none_or(|&prev| d <= prev))
                 && (best_idx == last_idx
-                    || chord_dists
-                        .get(best_idx + 1)
-                        .is_none_or(|&next| d_sq <= next));
-            if d_sq > threshold && !is_local_min {
+                    || chord_dists.get(best_idx + 1).is_none_or(|&next| d <= next));
+            if d > threshold && !is_local_min {
                 continue;
             }
             let start = best_idx.saturating_sub(1);
@@ -547,28 +541,28 @@ pub(in crate::geom) mod tests {
                 };
                 let mut left = hi - INV_PHI * (hi - lo);
                 let mut right = lo + INV_PHI * (hi - lo);
-                let mut f_left = (curve.sample(left) - query).square_length();
-                let mut f_right = (curve.sample(right) - query).square_length();
+                let mut f_left = (curve.sample(left) - query).length();
+                let mut f_right = (curve.sample(right) - query).length();
                 for _ in 0..40 {
                     if f_left < f_right {
                         hi = right;
                         right = left;
                         f_right = f_left;
                         left = hi - INV_PHI * (hi - lo);
-                        f_left = (curve.sample(left) - query).square_length();
+                        f_left = (curve.sample(left) - query).length();
                     } else {
                         lo = left;
                         left = right;
                         f_left = f_right;
                         right = lo + INV_PHI * (hi - lo);
-                        f_right = (curve.sample(right) - query).square_length();
+                        f_right = (curve.sample(right) - query).length();
                     }
                 }
-                let mid_sq = (curve.sample(f64::midpoint(lo, hi)) - query).square_length();
-                min_sq = min_sq.min(f_left).min(f_right).min(mid_sq);
+                let mid_d = (curve.sample(f64::midpoint(lo, hi)) - query).length();
+                min_dist = min_dist.min(f_left).min(f_right).min(mid_d);
             }
         }
-        min_sq.sqrt()
+        min_dist
     }
 
     /// Two-sided Hausdorff distance between `curve` and the flattened polyline `pts`,
@@ -735,13 +729,61 @@ pub(in crate::geom) mod tests {
         };
         assert_eq!(svg_last, svg_a.to);
         assert_eq!(svg_init, a_init);
+        assert!(a_pts.len() < 50_000 && q_pts.len() < 50_000 && c_pts.len() < 50_000);
         tc.event_value("flatten/arc_pts", a_pts.len() as f64);
-        assert_eq!(a_pts.last().copied(), Some(arc.to()));
+        assert_eq!(a_pts.last().copied(), Some(arc.end()));
         let axis_ts = arc_axis_ts(&arc);
         let a_err = max_polyline_deviation_with_ts(&arc, &a_pts, &axis_ts);
         assert!(
             a_err <= tolerance + 1e-12,
             "arc flattened error {a_err} > tolerance {tolerance} for {arc:?}"
+        );
+        // Hoist `SvgArc::to_curved_double_double_arc` outside the dense Hausdorff oracle loop
+        // while still evaluating the exact same `DoubleDoubleArc::sample` path.
+        struct ResolvedSvgArc {
+            svg: super::SvgArc,
+            exact: Option<crate::geom::curves::DoubleDoubleArc>,
+        }
+        impl ParamCurve for ResolvedSvgArc {
+            fn start(&self) -> Point {
+                self.svg.from
+            }
+            fn end(&self) -> Point {
+                self.svg.to
+            }
+            #[allow(clippy::float_cmp)]
+            fn sample(&self, t: f64) -> Point {
+                if t == 0.0 {
+                    self.svg.from
+                } else if t == 1.0 {
+                    self.svg.to
+                } else if let Some(exact) = self.exact {
+                    exact
+                        .sample(crate::geom::primitives::DoubleDouble::from_f64(t))
+                        .to_point()
+                } else {
+                    self.svg.baseline().sample(t)
+                }
+            }
+            fn derivative(&self, t: f64) -> crate::geom::primitives::Vector {
+                self.svg.derivative(t)
+            }
+            fn split_range(&self, _t_range: std::ops::Range<f64>) -> Self {
+                unreachable!()
+            }
+            fn reversed(&self) -> Self {
+                unreachable!()
+            }
+        }
+        let resolved_svg = ResolvedSvgArc {
+            svg: svg_a,
+            exact: svg_a.to_curved_double_double_arc(),
+        };
+        assert_eq!(svg_a.sample(0.5), resolved_svg.sample(0.5));
+        let svg_err = max_polyline_deviation_with_ts(&resolved_svg, &svg_pts, &axis_ts);
+        assert!(
+            svg_err <= tolerance + 1e-10,
+            "svg_arc flattened error {svg_err} > tolerance {tolerance} for {svg_a:?}"
         );
     }
 
@@ -831,7 +873,7 @@ pub(in crate::geom) mod tests {
                 assert!(pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
 
                 let norm = arc.with_normalized_angles();
-                assert_eq!(pts.last().copied(), Some(norm.to()));
+                assert_eq!(pts.last().copied(), Some(norm.end()));
                 let max_r = rx.abs().max(ry.abs());
                 let min_r = rx.abs().min(ry.abs());
                 let coord_scale = center.x.abs().max(center.y.abs()).max(max_r);
@@ -945,10 +987,38 @@ pub(in crate::geom) mod tests {
                 }
             }
             _ => {
-                tc.event("flatten_edge/straight_svg_arc");
+                tc.event("flatten_edge/straight_and_extreme_degenerate");
                 let arc = tc.draw(straight_line_svg_arc(BOUNDS));
                 let tol = 10.0_f64.powf(tc.draw(coord(-4.0, 1.0)));
                 assert_eq!(Flatten::flattened(&arc, tol), vec![arc.to]);
+                // Zero-minor-axis elliptical `Arc` (`ry = 0`, both starting at `theta = 0` where
+                // `v_len == 0` in `Arc::flattened` and symmetric across `0` where `mid_angle = 0`
+                // has `v_len == 0` inside `ellipse_chord_error_bound`), plus a finite-`d2_sq`
+                // quadratic whose `perp * perp` overflows `f64::MAX`.
+                let flat_rx = tc.draw(coord(2.0, 40.0));
+                let flat_sw = tc.draw(coord(0.3, 2.5));
+                for start_rad in [0.0, -0.5 * flat_sw] {
+                    let flat_arc = crate::geom::curves::Arc {
+                        center: Point::new(0.0, 0.0),
+                        radii: crate::geom::primitives::vector(flat_rx, 0.0),
+                        start_angle: crate::geom::primitives::Angle::radians(start_rad),
+                        sweep_angle: crate::geom::primitives::Angle::radians(flat_sw),
+                        x_rotation: crate::geom::primitives::Angle::zero(),
+                    };
+                    let flat_pts = Flatten::flattened(&flat_arc, tol);
+                    assert_eq!(flat_pts.last().copied(), Some(flat_arc.end()));
+                    assert!(flat_pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+                }
+                let big_x = flat_rx * 1e153;
+                let big_y = flat_rx * 1e149;
+                let q_scale_overflow = super::QuadraticBezierSegment {
+                    from: Point::new(0.0, 0.0),
+                    ctrl: Point::new(big_x, 0.0),
+                    to: Point::new(2.0 * big_x, big_y),
+                };
+                let hpts = Flatten::flattened(&q_scale_overflow, big_y * 1e-10);
+                assert_eq!(hpts.last().copied(), Some(q_scale_overflow.to));
+                assert!(hpts.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
             }
         }
     }

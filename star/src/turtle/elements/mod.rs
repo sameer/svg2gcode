@@ -121,26 +121,26 @@ pub enum DrawCommand {
 impl DrawCommand {
     pub fn start_point(&self) -> Point {
         match self {
-            Self::LineTo(line) => line.from,
-            Self::Arc(arc) => arc.from,
-            Self::CubicBezier(cbs) => cbs.from,
-            Self::QuadraticBezier(qbs) => qbs.from,
+            Self::LineTo(line) => line.start(),
+            Self::Arc(arc) => arc.start(),
+            Self::CubicBezier(cbs) => cbs.start(),
+            Self::QuadraticBezier(qbs) => qbs.start(),
         }
     }
 
     pub fn end_point(&self) -> Point {
         match self {
-            Self::LineTo(line) => line.to,
-            Self::Arc(arc) => arc.to,
-            Self::CubicBezier(cbs) => cbs.to,
-            Self::QuadraticBezier(qbs) => qbs.to,
+            Self::LineTo(line) => line.end(),
+            Self::Arc(arc) => arc.end(),
+            Self::CubicBezier(cbs) => cbs.end(),
+            Self::QuadraticBezier(qbs) => qbs.end(),
         }
     }
 
     pub fn bounding_box(&self) -> Box2D {
         match self {
             Self::LineTo(line) => line.bounding_box(),
-            Self::Arc(arc) => arc.to_arc().bounding_box(),
+            Self::Arc(arc) => arc.bounding_box(),
             Self::CubicBezier(cbs) => cbs.bounding_box(),
             Self::QuadraticBezier(qbs) => qbs.bounding_box(),
         }
@@ -150,7 +150,7 @@ impl DrawCommand {
     pub fn sample(&self, t: f64) -> Point {
         match self {
             Self::LineTo(line) => line.sample(t),
-            Self::Arc(arc) => arc.to_arc().sample(t),
+            Self::Arc(arc) => arc.sample(t),
             Self::CubicBezier(cbs) => cbs.sample(t),
             Self::QuadraticBezier(qbs) => qbs.sample(t),
         }
@@ -161,12 +161,9 @@ impl DrawCommand {
         match self {
             Self::LineTo(line) => Self::LineTo(line.split_range(range)),
             Self::Arc(svg_arc) => {
-                let svg_sub_arc = svg_arc.to_arc().split_range(range).to_svg_arc();
+                let svg_sub_arc = svg_arc.split_range(range);
                 if svg_sub_arc.is_straight_line() {
-                    Self::LineTo(LineSegment {
-                        from: svg_sub_arc.from,
-                        to: svg_sub_arc.to,
-                    })
+                    Self::LineTo(svg_sub_arc.baseline())
                 } else {
                     Self::Arc(svg_sub_arc)
                 }
@@ -179,16 +176,21 @@ impl DrawCommand {
     /// Returns the unit tangent vector at `t`.
     pub fn tangent(&self, t: f64) -> Vector {
         match self {
-            Self::LineTo(line) => line.to_vector().normalize(),
-            Self::Arc(svg_arc) => svg_arc.to_arc().derivative(t).normalize(),
-            Self::QuadraticBezier(qbs) => qbs.derivative(t).normalize(),
-            Self::CubicBezier(cbs) => cbs.derivative(t).normalize(),
+            Self::LineTo(line) => line.tangent(t),
+            Self::Arc(svg_arc) => svg_arc.tangent(t),
+            Self::QuadraticBezier(qbs) => qbs.tangent(t),
+            Self::CubicBezier(cbs) => cbs.tangent(t),
         }
     }
 
     /// Returns the unit normal vector at `t`, perpendicular to the tangent vector.
     pub fn normal(&self, t: f64) -> Vector {
-        self.tangent(t).perp()
+        match self {
+            Self::LineTo(line) => line.normal(t),
+            Self::Arc(svg_arc) => svg_arc.normal(t),
+            Self::QuadraticBezier(qbs) => qbs.normal(t),
+            Self::CubicBezier(cbs) => cbs.normal(t),
+        }
     }
 
     /// Reverses the command so it runs from [`Self::end_point`] to [`Self::start_point`].
@@ -204,32 +206,17 @@ impl DrawCommand {
     /// Transforms the command in-place.
     pub fn transform(&mut self, transform: &Transform) {
         match self {
-            Self::LineTo(line) => {
-                line.from = transform.transform_point(line.from);
-                line.to = transform.transform_point(line.to);
-            }
+            Self::LineTo(line) => *line = line.transformed(transform),
             Self::Arc(arc) => {
                 let transformed = arc.transformed(transform);
                 if transformed.is_straight_line() {
-                    *self = Self::LineTo(LineSegment {
-                        from: transformed.from,
-                        to: transformed.to,
-                    });
+                    *self = Self::LineTo(transformed.baseline());
                 } else {
                     *arc = transformed;
                 }
             }
-            Self::CubicBezier(cbs) => {
-                cbs.from = transform.transform_point(cbs.from);
-                cbs.ctrl1 = transform.transform_point(cbs.ctrl1);
-                cbs.ctrl2 = transform.transform_point(cbs.ctrl2);
-                cbs.to = transform.transform_point(cbs.to);
-            }
-            Self::QuadraticBezier(qbs) => {
-                qbs.from = transform.transform_point(qbs.from);
-                qbs.ctrl = transform.transform_point(qbs.ctrl);
-                qbs.to = transform.transform_point(qbs.to);
-            }
+            Self::CubicBezier(cbs) => *cbs = cbs.transformed(transform),
+            Self::QuadraticBezier(qbs) => *qbs = qbs.transformed(transform),
         }
     }
 }

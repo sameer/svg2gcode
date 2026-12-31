@@ -32,7 +32,6 @@ pub(in crate::geom) trait Scalar:
     const TWO: Self;
     const INFINITY: Self;
     const NAN: Self;
-    const MIN_POSITIVE: Self;
     const MANTISSA_BITS: u32;
     /// Leading-coefficient degree-drop threshold for normalized `O(1)` polynomials.
     const DEGENERATE_COEFF_TOL: Self;
@@ -61,10 +60,13 @@ pub(in crate::geom) trait Scalar:
     fn copysign(self, sign: Self) -> Self;
     fn midpoint(self, other: Self) -> Self;
     fn lerp(self, other: Self, t: Self) -> Self;
+    fn lerp_with_complement(self, other: Self, t: Self, one_minus_t: Self) -> Self;
+    fn mul_pow2(self, scale: f64) -> Self;
+    fn mul_f64(self, rhs: f64) -> Self;
+    fn div_small_u32(self, n: u32) -> Self;
     fn mul_add(self, a: Self, b: Self) -> Self;
     fn sum_of_products(a: Self, b: Self, c: Self, d: Self) -> Self;
     fn diff_of_products(a: Self, b: Self, c: Self, d: Self) -> Self;
-    fn powi(self, n: i32) -> Self;
     fn total_cmp(&self, other: &Self) -> Ordering;
     fn scale_pow2_for_quadratic(
         a: Self,
@@ -80,7 +82,6 @@ impl Scalar for f64 {
     const TWO: Self = 2.0;
     const INFINITY: Self = Self::INFINITY;
     const NAN: Self = Self::NAN;
-    const MIN_POSITIVE: Self = Self::MIN_POSITIVE;
     const MANTISSA_BITS: u32 = Self::MANTISSA_DIGITS;
     const DEGENERATE_COEFF_TOL: Self = DEGENERATE_COEFF_TOL;
     const NORMALIZED_ZERO_TOL: Self = EPS_POW_2_3;
@@ -139,6 +140,22 @@ impl Scalar for f64 {
         lerp_f64(self, other, t)
     }
     #[inline]
+    fn lerp_with_complement(self, other: Self, t: Self, _one_minus_t: Self) -> Self {
+        lerp_f64(self, other, t)
+    }
+    #[inline]
+    fn mul_pow2(self, scale: f64) -> Self {
+        self * scale
+    }
+    #[inline]
+    fn mul_f64(self, rhs: f64) -> Self {
+        self * rhs
+    }
+    #[inline]
+    fn div_small_u32(self, n: u32) -> Self {
+        self / Self::from(n)
+    }
+    #[inline]
     fn mul_add(self, a: Self, b: Self) -> Self {
         Self::mul_add(self, a, b)
     }
@@ -149,10 +166,6 @@ impl Scalar for f64 {
     #[inline]
     fn diff_of_products(a: Self, b: Self, c: Self, d: Self) -> Self {
         diff_of_products(a, b, c, d)
-    }
-    #[inline]
-    fn powi(self, n: i32) -> Self {
-        Self::powi(self, n)
     }
     #[inline]
     fn total_cmp(&self, other: &Self) -> Ordering {
@@ -181,15 +194,14 @@ impl Scalar for DoubleDouble {
     const TWO: Self = Self::TWO;
     const INFINITY: Self = Self::from_f64(f64::INFINITY);
     const NAN: Self = Self::from_f64(f64::NAN);
-    const MIN_POSITIVE: Self = Self::from_f64(f64::MIN_POSITIVE);
     const MANTISSA_BITS: u32 = 106;
     /// Leading-coefficient drop threshold for ~106-bit normalized polynomials (`256·ε_dd ≈ 1.26e-29`).
     const DEGENERATE_COEFF_TOL: Self = Self::EPSILON.mul_pow2(256.0);
     /// Residual floor for accepting tangential (non-sign-changing extremum) roots on polynomials
     /// built from `f64`-quantized curve inputs (`ε_64^(3/4) ≈ 1.82e-12`).
     const NORMALIZED_ZERO_TOL: Self = Self::from_f64(EPS_POW_3_4);
-    /// Worst-case degree-9 de Casteljau evaluation roundoff in `DoubleDouble` (`32·ε_dd ≈ 1.58e-30`).
-    const BERNSTEIN_EVAL_TOL: Self = Self::EPSILON.mul_pow2(32.0);
+    /// Worst-case degree-9 de Casteljau evaluation roundoff in `DoubleDouble` (`64·ε_dd ≈ 3.16e-30`).
+    const BERNSTEIN_EVAL_TOL: Self = Self::EPSILON.mul_pow2(64.0);
     /// Relative root deduplication tolerance (`2^-69 ≈ 1.69e-21`).
     const ROOT_DEDUP_TOL: Self = Self::from_f64(1.0 / (2_u128.pow(69) as f64));
     /// Bracket convergence tolerance (`4·ε_dd = 2^-102 ≈ 1.97e-31`, mirroring `f64::BRACKET_REL_TOL`).
@@ -248,6 +260,22 @@ impl Scalar for DoubleDouble {
         Self::lerp(self, other, t)
     }
     #[inline]
+    fn lerp_with_complement(self, other: Self, t: Self, one_minus_t: Self) -> Self {
+        one_minus_t * self + t * other
+    }
+    #[inline]
+    fn mul_pow2(self, scale: f64) -> Self {
+        Self::mul_pow2(self, scale)
+    }
+    #[inline]
+    fn mul_f64(self, rhs: f64) -> Self {
+        Self::mul_f64(self, rhs)
+    }
+    #[inline]
+    fn div_small_u32(self, n: u32) -> Self {
+        Self::div_small_u32(self, n)
+    }
+    #[inline]
     fn mul_add(self, a: Self, b: Self) -> Self {
         self * a + b
     }
@@ -258,10 +286,6 @@ impl Scalar for DoubleDouble {
     #[inline]
     fn diff_of_products(a: Self, b: Self, c: Self, d: Self) -> Self {
         a * b - c * d
-    }
-    #[inline]
-    fn powi(self, n: i32) -> Self {
-        Self::powi(self, n)
     }
     #[inline]
     fn total_cmp(&self, other: &Self) -> Ordering {
@@ -351,6 +375,22 @@ impl<S: Scalar> Vec2<S> {
     }
 
     #[inline]
+    pub fn mul_pow2(self, scale: f64) -> Self {
+        Self {
+            x: self.x.mul_pow2(scale),
+            y: self.y.mul_pow2(scale),
+        }
+    }
+
+    #[inline]
+    pub fn mul_f64(self, rhs: f64) -> Self {
+        Self {
+            x: self.x.mul_f64(rhs),
+            y: self.y.mul_f64(rhs),
+        }
+    }
+
+    #[inline]
     pub fn midpoint(self, other: Self) -> Self {
         Self {
             x: self.x.midpoint(other.x),
@@ -365,24 +405,24 @@ impl<S: Scalar> Vec2<S> {
             y: self.y.lerp(other.y, t),
         }
     }
+
+    #[inline]
+    pub fn lerp_with_complement(self, other: Self, t: S, one_minus_t: S) -> Self {
+        Self {
+            x: self.x.lerp_with_complement(other.x, t, one_minus_t),
+            y: self.y.lerp_with_complement(other.y, t, one_minus_t),
+        }
+    }
 }
 
 impl Vec2<DoubleDouble> {
-    #[inline]
-    pub fn mul_pow2(self, scale: f64) -> Self {
-        Self {
-            x: self.x.mul_pow2(scale),
-            y: self.y.mul_pow2(scale),
-        }
-    }
-
     /// Computes `x² + y² - 1` without cancellation near the unit circle.
     #[inline]
     pub fn unit_circle_residual(self) -> DoubleDouble {
         let ax = self.x.abs();
         let ay = self.y.abs();
         let (big, small) = if ax >= ay { (ax, ay) } else { (ay, ax) };
-        (big - DoubleDouble::ONE) * (big + DoubleDouble::ONE) + small * small
+        big.add_f64(-1.0) * big.add_f64(1.0) + small * small
     }
 }
 

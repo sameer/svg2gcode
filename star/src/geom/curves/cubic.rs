@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use smallvec::SmallVec;
 
-use super::{LineSegment, polish_curve_pair, roots::solve_quadratic};
+use super::roots::solve_quadratic;
 use crate::geom::{
     CROSS_ROUNDOFF_EPSILON, EPS_POW_2_3, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
     primitives::{Box2D, Point, Transform, Vector, diff_of_products, point},
@@ -22,15 +22,6 @@ pub struct CubicBezierSegment {
 }
 
 impl CubicBezierSegment {
-    /// Straight chord connecting `from` to `to`.
-    #[must_use]
-    pub const fn baseline(&self) -> LineSegment {
-        LineSegment {
-            from: self.from,
-            to: self.to,
-        }
-    }
-
     /// Conservative axis-aligned bounding box of the control polygon.
     pub const fn control_polygon_bounds(&self) -> Box2D {
         let min_x = self
@@ -147,15 +138,20 @@ impl CubicBezierSegment {
         let half_diff = (3.0 * disc_num).sqrt() / (2.0 * u_d.abs());
         let t1 = mid - half_diff;
         let t2 = mid + half_diff;
-        if !t1.is_finite()
-            || !t2.is_finite()
-            || t1 < -SQRT_EPSILON
-            || t2 > 1.0 + SQRT_EPSILON
-            || t2 - t1 <= SQRT_EPSILON
-        {
+        if !t1.is_finite() || !t2.is_finite() || t1 < -SQRT_EPSILON || t2 > 1.0 + SQRT_EPSILON {
             return None;
         }
 
+        let t1 = t1.clamp(0.0, 1.0);
+        let t2 = t2.clamp(0.0, 1.0);
+        // Reject cusps (`t1 ≈ t2`) and simple closed teardrop endpoint closure `(0.0, 1.0)`.
+        if t2 - t1 <= SQRT_EPSILON || (t1 <= SQRT_EPSILON && t2 >= 1.0 - SQRT_EPSILON) {
+            return None;
+        }
+
+        // With Kahan 2-FMA `edge_cross_products` and `diff_of_products(4·u0, u2, u1, u1)` plus
+        // the `[0, 1]²` algebraic bound `|u_d| >= 12/13`, the closed-form Loop–Blinn roots are
+        // already within `PAIR_ROUNDOFF_EPSILON · coord_scale`; keep a final residual sanity check.
         let coord_scale = self
             .from
             .x
@@ -167,27 +163,6 @@ impl CubicBezierSegment {
             .max(self.ctrl2.y.abs())
             .max(self.to.x.abs())
             .max(self.to.y.abs());
-        // Polish `B(t1) - B(t2) = 0` via scale-invariant Levenberg–Marquardt to recover
-        // full machine accuracy on thin loops where edge cross products cancel digits.
-        let (t1, t2) = polish_curve_pair(
-            self,
-            self,
-            t1,
-            t2,
-            PAIR_ROUNDOFF_EPSILON * coord_scale,
-            false,
-        );
-
-        if t1 < -SQRT_EPSILON || t2 > 1.0 + SQRT_EPSILON {
-            return None;
-        }
-        let t1 = t1.clamp(0.0, 1.0);
-        let t2 = t2.clamp(0.0, 1.0);
-        // Reject cusps (`t1 ≈ t2`) and simple closed teardrop endpoint closure `(0.0, 1.0)`.
-        if t2 - t1 <= SQRT_EPSILON || (t1 <= SQRT_EPSILON && t2 >= 1.0 - SQRT_EPSILON) {
-            return None;
-        }
-
         let residual_tol = (EPS_POW_2_3 * extent).max(PAIR_ROUNDOFF_EPSILON * coord_scale);
         if (self.sample(t1) - self.sample(t2)).length() <= residual_tol {
             Some((t1, t2))
@@ -198,6 +173,16 @@ impl CubicBezierSegment {
 }
 
 impl ParamCurve for CubicBezierSegment {
+    #[inline]
+    fn start(&self) -> Point {
+        self.from
+    }
+
+    #[inline]
+    fn end(&self) -> Point {
+        self.to
+    }
+
     fn sample(&self, t: f64) -> Point {
         // De Casteljau via P0811 monotonic `lerp`: guarantees exact endpoint interpolation
         // and convex-hull containment even far from the origin.
@@ -317,6 +302,11 @@ impl BoundingBox for CubicBezierSegment {
         }
 
         Box2D::new(point(min_x, min_y), point(max_x, max_y))
+    }
+
+    #[inline]
+    fn fast_bounding_box(&self) -> Box2D {
+        self.control_polygon_bounds()
     }
 }
 

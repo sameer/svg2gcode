@@ -3,7 +3,7 @@
 //! <https://en.wikipedia.org/wiki/Green%27s_theorem#Area_calculation>
 
 use super::{Arc, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc};
-use crate::geom::primitives::Point;
+use crate::geom::{primitives::Point, traits::ParamCurve};
 
 /// Computes the signed area contribution of a directed 2D curve segment under Green's theorem
 /// (`½ ∫ (x dy − y dx)`), generalizing the shoelace formula to curved segments.
@@ -32,47 +32,71 @@ impl SignedArea for LineSegment {
     }
 }
 
+/// Evaluates `θ − sin(θ)` accurately across the entire real line without small-angle
+/// catastrophic cancellation (odd 9-term Horner Taylor polynomial on `|θ| ≤ 1`, max relative
+/// error `< 1.4 ε`, bit-exact odd symmetry).
+#[inline]
+fn theta_minus_sin(theta: f64) -> f64 {
+    if theta.abs() <= 1.0 {
+        let t2 = theta * theta;
+        let c = (1.0 / 121_645_100_408_832_000.0_f64)
+            .mul_add(t2, -1.0 / 355_687_428_096_000.0)
+            .mul_add(t2, 1.0 / 1_307_674_368_000.0)
+            .mul_add(t2, -1.0 / 6_227_020_800.0)
+            .mul_add(t2, 1.0 / 39_916_800.0)
+            .mul_add(t2, -1.0 / 362_880.0)
+            .mul_add(t2, 1.0 / 5_040.0)
+            .mul_add(t2, -1.0 / 120.0)
+            .mul_add(t2, 1.0 / 6.0);
+        (theta * t2) * c
+    } else {
+        theta - theta.sin()
+    }
+}
+
 impl SignedArea for QuadraticBezierSegment {
     fn signed_area_relative_to(&self, origin: Point) -> f64 {
-        let p0 = self.from - origin;
-        let p1 = self.ctrl - origin;
-        let p2 = self.to - origin;
-        0.5 * ((2.0 / 3.0) * p0.cross(p1) + (1.0 / 3.0) * p0.cross(p2) + (2.0 / 3.0) * p1.cross(p2))
+        // Decompose into chord triangle `½ (P0 − O) × (P2 − O)` plus translation-invariant
+        // quadratic bulge `(1/3) (P1 − P0) × (P2 − P1)` to avoid cancellation when far from `origin`.
+        let chord = 0.5 * (self.from - origin).cross(self.to - origin);
+        let d0 = self.ctrl - self.from;
+        let d1 = self.to - self.ctrl;
+        chord + d0.cross(d1) / 3.0
     }
 }
 
 impl SignedArea for CubicBezierSegment {
     fn signed_area_relative_to(&self, origin: Point) -> f64 {
-        let p0 = self.from - origin;
-        let p1 = self.ctrl1 - origin;
-        let p2 = self.ctrl2 - origin;
-        let p3 = self.to - origin;
-        0.5 * (6.0 * p0.cross(p1)
-            + 3.0 * p0.cross(p2)
-            + p0.cross(p3)
-            + 3.0 * p1.cross(p2)
-            + 3.0 * p1.cross(p3)
-            + 6.0 * p2.cross(p3))
-            / 10.0
+        // Decompose into chord triangle `½ (P0 − O) × (P3 − O)` plus translation-invariant
+        // cubic bulge `(3/20)(2(d0 × d1 + d1 × d2) + 3(d0 × d2))` (antisymmetric under reversal).
+        let chord = 0.5 * (self.from - origin).cross(self.to - origin);
+        let d0 = self.ctrl1 - self.from;
+        let d1 = self.ctrl2 - self.ctrl1;
+        let d2 = self.to - self.ctrl2;
+        chord + (3.0 / 20.0) * (2.0 * (d0.cross(d1) + d1.cross(d2)) + 3.0 * d0.cross(d2))
     }
 }
 
 impl SignedArea for Arc {
     fn signed_area_relative_to(&self, origin: Point) -> f64 {
-        f64::midpoint(
-            self.radii.x * self.radii.y * self.sweep_angle.radians,
-            (self.center - origin).cross(self.to() - self.from()),
-        )
+        // Exact chord triangle + translation-invariant elliptical cap `½ rx ry (Δθ − sin Δθ)`,
+        // avoiding catastrophic cancellation between sector and center triangles on small sweeps.
+        let chord = 0.5 * (self.start() - origin).cross(self.end() - origin);
+        chord + 0.5 * self.radii.x * self.radii.y * theta_minus_sin(self.sweep_angle.radians)
     }
 }
 
 impl SignedArea for SvgArc {
     fn signed_area_relative_to(&self, origin: Point) -> f64 {
-        let arc = self.to_arc();
-        f64::midpoint(
-            arc.radii.x * arc.radii.y * arc.sweep_angle.radians,
-            (arc.center - origin).cross(self.to - self.from),
-        )
+        let chord = self.baseline().signed_area_relative_to(origin);
+        if let Some(exact) = self.to_curved_double_double_arc() {
+            let rx = exact.radii.x.to_f64();
+            let ry = exact.radii.y.to_f64();
+            let sweep = exact.sweep_angle.to_f64();
+            chord + 0.5 * rx * ry * theta_minus_sin(sweep)
+        } else {
+            chord
+        }
     }
 }
 
@@ -135,7 +159,7 @@ mod tests {
                 Self::Line(s) => s.sample(t),
                 Self::Quad(s) => s.sample(t),
                 Self::Cubic(s) => s.sample(t),
-                Self::Arc(s) => s.to_arc().sample(t),
+                Self::Arc(s) => s.sample(t),
             }
         }
     }
@@ -312,5 +336,52 @@ mod tests {
         check_flatten_shoelace(&quad);
         check_flatten_shoelace(&cubic);
         check_flatten_shoelace(&arc);
+
+        // Full-turn `±2π` ellipse exact area: `±π · rx · ry` (independent of center & rotation).
+        let sign = if tc.draw(gs::booleans()) { 1.0 } else { -1.0 };
+        let full = crate::geom::curves::Arc {
+            sweep_angle: Angle::radians(sign * core::f64::consts::TAU),
+            ..arc
+        };
+        let expected_full = sign * core::f64::consts::PI * full.radii.x * full.radii.y;
+        let full_area = full.signed_area();
+        assert!(
+            (full_area - expected_full).abs() <= 1e-10 * expected_full.abs().max(1.0),
+            "full-turn Arc signed_area mismatch: got={full_area}, expected={expected_full}"
+        );
+
+        // Straight-line `SvgArc` signed area equals its baseline segment's signed area.
+        let straight = tc.draw(crate::geom::test_generators::straight_line_svg_arc(BOUNDS));
+        let origin = tc.draw(point_in(BOUNDS));
+        assert!(
+            (straight.signed_area_relative_to(origin)
+                - straight.baseline().signed_area_relative_to(origin))
+            .abs()
+                <= 1e-12
+        );
+
+        // Large-radius small-sweep arc cap accuracy: closing an arc with its chord must retain
+        // full relative accuracy (`½ rx ry (θ − sin θ) ≈ (1/12) rx ry θ³`) without sector/chord
+        // cancellation even when `|sweep| ∈ [1e-7, 1e-3]` and `R ∈ [1e3, 1e6]`.
+        let big_r = 10.0_f64.powf(tc.draw(coord(3.0, 6.0)));
+        let small_sweep = sign * 10.0_f64.powf(tc.draw(coord(-7.0, -3.0)));
+        let flat_arc = crate::geom::curves::Arc {
+            center: tc.draw(point_in(BOUNDS)),
+            radii: vector(big_r, big_r * tc.draw(coord(0.5, 2.0))),
+            start_angle: Angle::radians(tc.draw(coord(0.0, core::f64::consts::TAU))),
+            sweep_angle: Angle::radians(small_sweep),
+            x_rotation: Angle::radians(tc.draw(coord(0.0, core::f64::consts::TAU))),
+        };
+        let cap_origin = flat_arc.start();
+        let cap_area = flat_arc.signed_area_relative_to(cap_origin);
+        let expected_cap = 0.5
+            * flat_arc.radii.x
+            * flat_arc.radii.y
+            * (small_sweep.powi(3) / 6.0)
+            * (1.0 - small_sweep * small_sweep / 20.0);
+        assert!(
+            (cap_area - expected_cap).abs() <= 1e-11 * expected_cap.abs(),
+            "small-sweep cap cancellation (R={big_r:e}, sweep={small_sweep:e}): got={cap_area:e}, expected={expected_cap:e}"
+        );
     }
 }

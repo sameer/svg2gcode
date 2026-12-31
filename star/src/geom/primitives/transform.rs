@@ -114,19 +114,87 @@ impl Transform {
     }
 
     /// Returns the inverse transform, or `None` if `self` is singular or non-finite.
+    /// Falls back to exact power-of-two exponent rescaling when the linear determinant or
+    /// translation products would overflow or underflow outside `[1e-154, 1e154]`.
     pub fn inverse(&self) -> Option<Self> {
-        let det = self.determinant();
-        if det == 0.0 || !det.is_finite() || !self.m31.is_finite() || !self.m32.is_finite() {
+        if !self.m11.is_finite()
+            || !self.m12.is_finite()
+            || !self.m21.is_finite()
+            || !self.m22.is_finite()
+            || !self.m31.is_finite()
+            || !self.m32.is_finite()
+        {
             return None;
         }
-        let inv_det = 1.0 / det;
+        let lin_max = self
+            .m11
+            .abs()
+            .max(self.m12.abs())
+            .max(self.m21.abs())
+            .max(self.m22.abs());
+        if lin_max == 0.0 {
+            return None;
+        }
+
+        // Fast path for normal-range linear entries (zero overhead on typical transforms).
+        let det = self.determinant();
+        if det != 0.0 && det.is_finite() {
+            let inv_det = 1.0 / det;
+            let inv = Self {
+                m11: self.m22 * inv_det,
+                m12: -self.m12 * inv_det,
+                m21: -self.m21 * inv_det,
+                m22: self.m11 * inv_det,
+                m31: diff_of_products(self.m21, self.m32, self.m22, self.m31) * inv_det,
+                m32: diff_of_products(self.m12, self.m31, self.m11, self.m32) * inv_det,
+            };
+            if inv.m11.is_finite()
+                && inv.m12.is_finite()
+                && inv.m21.is_finite()
+                && inv.m22.is_finite()
+                && inv.m31.is_finite()
+                && inv.m32.is_finite()
+            {
+                return Some(inv);
+            }
+        }
+
+        // Fallback: exact power-of-two exponent rescaling (0 ULP mantissa change) so extreme
+        // linear scales (`1e-300..1e300`) and translations invert without intermediate overflow.
+        let e_lin = extract_pow2_exp(lin_max);
+        let a11 = scale_pow2(self.m11, -e_lin);
+        let a12 = scale_pow2(self.m12, -e_lin);
+        let a21 = scale_pow2(self.m21, -e_lin);
+        let a22 = scale_pow2(self.m22, -e_lin);
+        let det_s = diff_of_products(a11, a22, a12, a21);
+        if det_s == 0.0 || !det_s.is_finite() {
+            return None;
+        }
+        let m11 = scale_pow2(a22 / det_s, -e_lin);
+        let m12 = scale_pow2(-a12 / det_s, -e_lin);
+        let m21 = scale_pow2(-a21 / det_s, -e_lin);
+        let m22 = scale_pow2(a11 / det_s, -e_lin);
+
+        let t_max = self.m31.abs().max(self.m32.abs());
+        let (m31, m32) = if t_max == 0.0 {
+            (0.0, 0.0)
+        } else {
+            let e_t = extract_pow2_exp(t_max);
+            let tx = scale_pow2(self.m31, -e_t);
+            let ty = scale_pow2(self.m32, -e_t);
+            let shift = e_t - e_lin;
+            (
+                scale_pow2(diff_of_products(a21, ty, a22, tx) / det_s, shift),
+                scale_pow2(diff_of_products(a12, tx, a11, ty) / det_s, shift),
+            )
+        };
         let inv = Self {
-            m11: self.m22 * inv_det,
-            m12: -self.m12 * inv_det,
-            m21: -self.m21 * inv_det,
-            m22: self.m11 * inv_det,
-            m31: diff_of_products(self.m21, self.m32, self.m22, self.m31) * inv_det,
-            m32: diff_of_products(self.m12, self.m31, self.m11, self.m32) * inv_det,
+            m11,
+            m12,
+            m21,
+            m22,
+            m31,
+            m32,
         };
         if inv.m11.is_finite()
             && inv.m12.is_finite()
@@ -186,6 +254,44 @@ impl Transformable for Box2D {
     fn transformed(&self, transform: &Transform) -> Self {
         transform.outer_transformed_box(self)
     }
+}
+
+/// Extracts the unbiased IEEE-754 binary exponent of a strictly positive finite `f64`
+/// (normal or subnormal) so `scale_pow2(v, -exp) ∈ [1.0, 2.0)`.
+#[inline]
+fn extract_pow2_exp(v: f64) -> i32 {
+    const SUBNORMAL_SCALE: f64 = 18_014_398_509_481_984.0; // 2^54
+    let (norm, bias) = if v < f64::MIN_POSITIVE {
+        (v * SUBNORMAL_SCALE, 1023 + 54)
+    } else {
+        (v, 1023)
+    };
+    (((norm.to_bits() >> 52) & 0x7ff) as i32) - bias
+}
+
+/// Multiplies `x` by `2^exp` via exact power-of-two IEEE-754 exponent shifts (0 ULP rounding
+/// whenever the result stays in normal range).
+#[inline]
+fn scale_pow2(mut x: f64, mut exp: i32) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let pow2 = |e: i32| f64::from_bits(((e + 1023) as u64) << 52);
+    while exp > 1023 {
+        x *= pow2(1023);
+        exp -= 1023;
+        if !x.is_finite() {
+            return x;
+        }
+    }
+    while exp < -1022 {
+        x *= pow2(-1022);
+        exp += 1022;
+        if x == 0.0 {
+            return x;
+        }
+    }
+    x * pow2(exp)
 }
 
 #[cfg(test)]
@@ -273,6 +379,57 @@ mod tests {
             "a^-1 * a = {:?}",
             inv.then(&a)
         );
+
+        // Extreme-scale inverse (`2^±664 ≈ 10^±200`, where raw `det` overflows/underflows in
+        // `f64`, using exact powers of two so constructing `scaled` adds zero rounding error).
+        let extreme_s = if tc.draw(hegel::generators::booleans()) {
+            f64::from_bits(((1023 + 664) as u64) << 52)
+        } else {
+            f64::from_bits(((1023 - 664) as u64) << 52)
+        };
+        let scaled = Transform::new(
+            a.m11 * extreme_s,
+            a.m12 * extreme_s,
+            a.m21 * extreme_s,
+            a.m22 * extreme_s,
+            a.m31 * extreme_s,
+            a.m32 * extreme_s,
+        );
+        let scaled_inv = scaled
+            .inverse()
+            .expect("extreme-scale non-singular transform must invert");
+        assert!(
+            approx_transform(scaled.then(&scaled_inv), Transform::identity(), 1e-9),
+            "scaled * scaled^-1 = {:?}",
+            scaled.then(&scaled_inv)
+        );
+        // Only compare entrywise against `inv / extreme_s` when constructing `scaled` did not
+        // lose mantissa bits to IEEE-754 subnormal/zero underflow on any non-zero entry of `a`.
+        let all_entries_normal = a
+            .to_array()
+            .into_iter()
+            .zip(scaled.to_array())
+            .all(|(orig, sc)| orig == 0.0 || sc.abs() >= f64::MIN_POSITIVE);
+        if all_entries_normal {
+            let expected_scaled_inv = Transform::new(
+                inv.m11 / extreme_s,
+                inv.m12 / extreme_s,
+                inv.m21 / extreme_s,
+                inv.m22 / extreme_s,
+                inv.m31,
+                inv.m32,
+            );
+            for (got, exp) in scaled_inv
+                .to_array()
+                .into_iter()
+                .zip(expected_scaled_inv.to_array())
+            {
+                assert!(
+                    (got - exp).abs() <= 1e-11 * exp.abs().max(1e-300),
+                    "extreme-scale inverse entry mismatch: got={got:e}, expected={exp:e}"
+                );
+            }
+        }
 
         // outer_transformed_box soundness: every point in rect maps inside transformed box
         let rect = tc.draw(rect_in(BOUNDS, 0.0));

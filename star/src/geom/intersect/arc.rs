@@ -6,39 +6,34 @@
 //!
 //! <https://en.wikipedia.org/wiki/Tangent_half-angle_substitution>
 
-use core::f64::consts::TAU;
-
 use smallvec::{SmallVec, smallvec};
 
 use super::{
     Intersections,
-    bezier::{BezierCurve, enforce_bezout_bound, eval_bezier, eval_bezier_deriv},
+    bezier::{BezierCurve, enforce_bezout_bound, eval_bezier_and_deriv},
     clean_intersections,
 };
 use crate::geom::{
     EPS_POW_2_3, EPS_POW_3_4, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{
-        Arc, CubicBezierSegment, DoubleDoubleArc, LineSegment, QuadraticBezierSegment, SvgArc,
-        polish_curve_pair,
-        roots::{bernstein_mul, solve_bernstein_on_unit_interval, solve_quartic, solve_quartic_on},
+        Arc, CubicBezierSegment, DoubleDoubleArc, DoubleDoubleArcFrame, LineSegment,
+        QuadraticBezierSegment, SvgArc, polish_curve_pair_with_deriv,
+        roots::{
+            bernstein_mul, solve_bernstein_non_crossing_extrema, solve_bernstein_on_unit_interval,
+            solve_cubic, solve_cubic_on, solve_quartic, solve_quartic_on,
+        },
     },
-    primitives::{
-        Angle, Box2D, DoubleDouble, Point, Scalar, Vec2, Vector, unit_circle_residual, vector,
-    },
+    primitives::{Box2D, DoubleDouble, Point, Scalar, Vec2, Vector},
     traits::{BoundingBox, ParamCurve},
 };
 
-/// Canonical-space position roundoff (`4·ε`) when mapping an `f64` sampled curve point into
-/// the canonical `UnitCircleFrame` (bounded by the `f64` point's own sampling error).
+/// Canonical-space position roundoff (`4·ε`) when mapping `f64` arc or Bézier coordinates
+/// into the canonical `UnitCircleFrame`.
 const UNIT_FRAME_ROUNDOFF: f64 = 4.0 * f64::EPSILON;
 
-/// Radial verification tolerance (`2·ε`) for `|Q(t)| - 1` when checking `f64`-evaluated arc/Bézier
-/// contacts after ~106-bit [`DoubleDouble`] polynomial solving.
-const ARC_BEZIER_POLY_ROUNDOFF: f64 = 2.0 * f64::EPSILON;
-
-/// Upper sanity cap (`0.01%` of radius) on canonical-space roundoff and world-space center drift
-/// so extreme `coord_scale / min_radius` or `1 / sin(sweep)` ratios never inflate tolerances to `O(1)`.
-const MAX_ROUNDOFF_FRACTION: f64 = 1e-4;
+/// Upper sanity cap (`1e-6`, 1 ppm of radius) on canonical-space roundoff and world-space center
+/// drift so extreme `coord_scale / min_radius` or `1 / sin(sweep)` ratios never inflate tolerances.
+const MAX_ROUNDOFF_FRACTION: f64 = 1e-6;
 
 /// Coordinate transformation mapping world space into the canonical unit-circle space of an
 /// ellipse in ~106-bit [`DoubleDouble`], coupled with the angular bounds and analytical roundoff
@@ -49,10 +44,15 @@ struct UnitCircleFrame {
     inv_ry: DoubleDouble,
     sin_phi: DoubleDouble,
     cos_phi: DoubleDouble,
-    start_angle: Angle,
-    sweep_angle: Angle,
-    /// Analytical canonical-space position roundoff:
-    /// `UNIT_FRAME_ROUNDOFF * max(coord_scale / min_radius, 1)` (capped at `MAX_ROUNDOFF_FRACTION`).
+    start_angle: DoubleDouble,
+    sweep_angle: DoubleDouble,
+    from: Point,
+    to: Point,
+    max_radius: f64,
+    /// Analytical canonical-space position roundoff: combines `f64` input quantization of the
+    /// arc's endpoints (`UNIT_FRAME_ROUNDOFF * endpoint_scale / min_radius`) with ~106-bit
+    /// [`DoubleDouble`] evaluation roundoff of `center` and `max_radius`, capped at
+    /// `MAX_ROUNDOFF_FRACTION`.
     unit_roundoff: f64,
 }
 
@@ -62,12 +62,19 @@ impl UnitCircleFrame {
         let ry = arc.radii.y.abs();
         let min_radius = rx.min(ry).to_f64();
         let max_radius = rx.max(ry).to_f64();
-        let coord_scale = arc.center.x.abs().max(arc.center.y.abs()).to_f64() + max_radius;
-        let unit_roundoff = if min_radius > 0.0 {
-            (UNIT_FRAME_ROUNDOFF * (coord_scale / min_radius).max(1.0)).min(MAX_ROUNDOFF_FRACTION)
-        } else {
-            UNIT_FRAME_ROUNDOFF
-        };
+        let endpoint_scale = arc
+            .from
+            .x
+            .abs()
+            .max(arc.from.y.abs())
+            .max(arc.to.x.abs())
+            .max(arc.to.y.abs());
+        let dd_coord_scale = arc.center.x.abs().max(arc.center.y.abs()).to_f64() + max_radius;
+        let ep_roundoff = UNIT_FRAME_ROUNDOFF * (endpoint_scale / min_radius).max(1.0);
+        let dd_roundoff =
+            DoubleDouble::EPSILON.mul_pow2(64.0).to_f64() * (dd_coord_scale / min_radius);
+        // Precondition (`classify_svg_arc`): curved arcs always have strictly positive radii.
+        let unit_roundoff = ep_roundoff.max(dd_roundoff).min(MAX_ROUNDOFF_FRACTION);
         Self {
             center: arc.center,
             inv_rx: DoubleDouble::ONE / rx,
@@ -76,6 +83,9 @@ impl UnitCircleFrame {
             cos_phi: arc.cos_phi,
             start_angle: arc.start_angle,
             sweep_angle: arc.sweep_angle,
+            from: arc.from,
+            to: arc.to,
+            max_radius,
             unit_roundoff,
         }
     }
@@ -92,9 +102,15 @@ impl UnitCircleFrame {
         self.map_vector(pt - self.center)
     }
 
+    /// Analytical canonical-space roundoff for world-space `f64` coordinates of magnitude
+    /// `world_scale`: isotropic `f64` input quantization `O(ε · world_scale)` amplifies by the
+    /// canonical map's operator norm `‖M‖₂ = 1 / min(rx, ry)` along the minor axis.
     #[inline]
-    fn map_point(&self, pt: Point) -> Point {
-        self.map_coords(Vec2::from_point(pt)).to_point()
+    fn world_scale_roundoff(&self, world_scale: f64) -> f64 {
+        let max_inv_r = self.inv_rx.max(self.inv_ry).to_f64();
+        self.unit_roundoff
+            .max(UNIT_FRAME_ROUNDOFF * (world_scale * max_inv_r).max(1.0))
+            .min(MAX_ROUNDOFF_FRACTION)
     }
 
     /// Analytical angular uncertainty on the unit circle for a radial perturbation of
@@ -104,82 +120,91 @@ impl UnitCircleFrame {
         (2.0 * self.unit_roundoff).sqrt()
     }
 
-    /// Converts a canonical-space point into a t-parameterized equivalent on the arc using
-    /// an explicit angular endpoint allowance `snap_radians`.
-    /// Returns `None` if it does not lie on the arc.
-    fn unit_point_to_param_with_snap(
+    /// Converts a canonical-space point in ~106-bit [`DoubleDouble`] into `(t, snapped)` on the
+    /// arc using an explicit angular endpoint allowance `snap_radians`, where `snapped == true`
+    /// indicates `canonical_point` fell outside `[0, |sweep|]` and was clamped to `t = 0` or `1`.
+    fn unit_point_to_param_dd(
         &self,
-        canonical_point: Point,
+        canonical_point: Vec2<DoubleDouble>,
         snap_radians: f64,
-    ) -> Option<f64> {
-        let total_sweep = Angle::radians(self.sweep_angle.radians.abs());
-        if total_sweep.radians == 0.0 || !total_sweep.radians.is_finite() {
-            return None;
-        }
+    ) -> Option<(DoubleDouble, bool)> {
+        // Precondition (`classify_svg_arc`): curved arcs always have finite `|sweep| >= √ε`.
+        let total_sweep = self.sweep_angle.abs();
         // Cap endpoint snap to half the arc's own sweep so tiny arcs cannot absorb hits
         // orders of magnitude past their endpoints.
-        let snap = Angle::radians(snap_radians.min(total_sweep.radians * 0.5));
-        let point_angle = Angle::radians(canonical_point.y.atan2(canonical_point.x));
+        let snap = DoubleDouble::from_f64(snap_radians.min(total_sweep.to_f64() * 0.5));
+        let point_angle = canonical_point.y.atan2(canonical_point.x);
 
-        // Measure the angular offset from start_angle in the direction of sweep:
-        let angular_offset = if self.sweep_angle.radians.is_sign_positive() {
+        // Measure the angular offset from start_angle in the direction of sweep in `[0, 2π)`.
+        let mut angular_offset = if self.sweep_angle >= DoubleDouble::ZERO {
             point_angle - self.start_angle
         } else {
             self.start_angle - point_angle
+        };
+        while angular_offset < DoubleDouble::ZERO {
+            angular_offset = angular_offset + DoubleDouble::TAU;
         }
-        .positive();
+        while angular_offset >= DoubleDouble::TAU {
+            angular_offset = angular_offset - DoubleDouble::TAU;
+        }
 
         // If the point falls in the complementary gap `(total_sweep, 2π)`, snap to `start` (0)
         // only when it is closer to `2π` than to `total_sweep` (preventing `t = 1` on a
         // nearly-full `2π - δ` arc from wrapping back to `t = 0`).
-        let angular_offset = if angular_offset > total_sweep {
+        if angular_offset > total_sweep {
             let dist_to_end = angular_offset - total_sweep;
-            let dist_to_start = Angle::two_pi() - angular_offset;
+            let dist_to_start = DoubleDouble::TAU - angular_offset;
             if dist_to_start <= snap && dist_to_start < dist_to_end {
-                Angle::zero()
+                Some((DoubleDouble::ZERO, true))
+            } else if dist_to_end <= snap {
+                Some((DoubleDouble::ONE, true))
             } else {
-                angular_offset
+                None
             }
         } else {
-            angular_offset
-        };
-
-        if angular_offset <= total_sweep + snap {
-            Some((angular_offset / total_sweep).clamp(0.0, 1.0))
-        } else {
-            None
+            Some(((angular_offset / total_sweep).clamp_unit(), false))
         }
     }
 
-    /// Converts a world-space point into a t-parameterized equivalent on the arc using
-    /// an explicit angular endpoint allowance `snap_radians`.
-    fn world_point_to_param_with_snap(&self, pt: Point, snap_radians: f64) -> Option<f64> {
-        let canonical_point = self.map_point(pt);
-        self.unit_point_to_param_with_snap(canonical_point, snap_radians)
+    fn unit_point_to_param_with_snap(
+        &self,
+        canonical_point: Vec2<DoubleDouble>,
+        snap_radians: f64,
+    ) -> Option<f64> {
+        self.unit_point_to_param_dd(canonical_point, snap_radians)
+            .map(|(t, _)| t.to_f64())
     }
 
-    /// Converts a world-space point into a t-parameterized equivalent on the arc.
-    /// Returns `None` if it does not lie on the arc.
-    fn world_point_to_param(&self, pt: Point) -> Option<f64> {
-        self.world_point_to_param_with_snap(pt, self.angle_snap_radians())
-    }
-
-    /// Verifies that canonical-space point `canon_pt` (with curve tangent `deriv`) lies on this
-    /// unit-circle arc within radial tolerance `radial_tol` and crossing-angle-scaled angular snap
-    /// `<= snap_tol`, returning the arc parameter `t ∈ [0, 1]` on success.
+    /// Verifies that canonical-space point `canon_pt` (corresponding to `world_pt = curve(u_f64)`,
+    /// with canonical tangent `deriv`) lies on this unit-circle arc within radial tolerance
+    /// `radial_tol` and crossing-angle-scaled angular snap `<= snap_tol`, returning `(t_arc, u)`
+    /// on success. When `canon_pt` lies past the arc's sweep and snaps to `from`/`to`, projects
+    /// that arc endpoint onto the other curve via `project_endpoint` (closing `ULP / sin θ`
+    /// grazing overhang along `curve`) and verifies the world-space distance to `from`/`to` so
+    /// extreme-aspect ellipses (`rx >> ry`) cannot snap distant points along the major axis.
+    #[allow(clippy::too_many_arguments)]
     fn verify_unit_contact(
         &self,
-        canon_pt: Point,
+        canon_pt: Vec2<DoubleDouble>,
+        u_f64: f64,
+        world_pt: Point,
+        other_world_scale: f64,
         deriv: Vector,
         radial_tol: f64,
         snap_tol: f64,
-    ) -> Option<f64> {
+        project_endpoint: impl FnOnce(Point, f64) -> (f64, Point),
+    ) -> Option<(f64, f64)> {
+        let radial_err = (canon_pt.length() - DoubleDouble::ONE).abs().to_f64();
+        if radial_err > radial_tol {
+            return None;
+        }
         let deriv_len = deriv.length();
+        let cp_f64 = canon_pt.to_point();
         // Crossing angle `sin(θ)` between the curve tangent and the unit-circle tangent equals
         // `|unit_deriv · radial_normal|`; angular uncertainty is linear (`2·δ / sin θ` for two
         // curves each perturbed by `δ`) for transverse crossings and `√(2δ)` at tangency.
         let sin_theta = if deriv_len > 0.0 {
-            (deriv.dot(canon_pt.to_vector()) / deriv_len).abs().min(1.0)
+            (deriv.dot(cp_f64.to_vector()) / deriv_len).abs().min(1.0)
         } else {
             0.0
         };
@@ -188,121 +213,146 @@ impl UnitCircleFrame {
         } else {
             snap_tol
         };
-        let t = self.unit_point_to_param_with_snap(canon_pt, angle_snap)?;
-        let (sin_a, cos_a) = (self.start_angle.radians + t * self.sweep_angle.radians).sin_cos();
-        let canon_arc_pt = Point::new(cos_a, sin_a);
-        let radial_err = (canon_pt.to_vector().length() - 1.0).abs();
-        if radial_err <= radial_tol
-            && (canon_pt - canon_arc_pt).square_length() <= angle_snap * angle_snap
-        {
-            Some(t)
+        let (t_dd, snapped) = self.unit_point_to_param_dd(canon_pt, angle_snap)?;
+        let (sin_a, cos_a) = (self.start_angle + self.sweep_angle * t_dd).sin_cos();
+        let canon_arc_pt = Vec2::new(cos_a, sin_a);
+        if (canon_pt - canon_arc_pt).square_length().to_f64() > angle_snap * angle_snap {
+            return None;
+        }
+        if snapped {
+            let ep = if t_dd == DoubleDouble::ZERO {
+                self.from
+            } else {
+                self.to
+            };
+            let (u_ep, ep_pt) = project_endpoint(ep, u_f64);
+            let d_world = (world_pt - ep).length();
+            let d_ep = (ep_pt - ep).length();
+            let (u_best, best_pt, best_dist) = if d_ep <= d_world {
+                (u_ep, ep_pt, d_ep)
+            } else {
+                (u_f64, world_pt, d_world)
+            };
+            let local_scale = best_pt
+                .x
+                .abs()
+                .max(best_pt.y.abs())
+                .max(ep.x.abs())
+                .max(ep.y.abs())
+                .max(other_world_scale);
+            let r_eff = self.max_radius.min(local_scale);
+            let world_tol = (angle_snap * r_eff).max(PAIR_ROUNDOFF_EPSILON * local_scale);
+            if best_dist > world_tol {
+                return None;
+            }
+            Some((t_dd.to_f64(), u_best))
         } else {
-            None
+            Some((t_dd.to_f64(), u_f64))
         }
     }
 
     /// Finds the t-parameterized intersections of the given world-space line segment
-    /// with the arc if any, returning pairs `(t_arc, u_segment)`.
+    /// with the arc in ~106-bit [`DoubleDouble`], returning pairs `(t_arc, u_segment)`.
     fn intersect_world_line(&self, segment: &LineSegment) -> SmallVec<[(f64, f64); 2]> {
-        let canonical_segment = LineSegment {
-            from: self.map_point(segment.from),
-            to: self.map_point(segment.to),
-        };
-        // Forward roundoff of `canonical_segment.sample(u)` scales with the canonical endpoint
-        // magnitude `seg_scale` when a long segment crosses a small-radius arc.
-        let seg_scale = canonical_segment
+        let from = self.map_coords(Vec2::from_point(segment.from));
+        let to = self.map_coords(Vec2::from_point(segment.to));
+        let seg_world_scale = segment
             .from
             .x
             .abs()
-            .max(canonical_segment.from.y.abs())
-            .max(canonical_segment.to.x.abs())
-            .max(canonical_segment.to.y.abs())
+            .max(segment.from.y.abs())
+            .max(segment.to.x.abs())
+            .max(segment.to.y.abs());
+        let seg_canon_scale = from
+            .x
+            .abs()
+            .max(from.y.abs())
+            .max(to.x.abs())
+            .max(to.y.abs())
+            .to_f64()
             .max(1.0);
         let radial_tol = self
-            .unit_roundoff
-            .max(PAIR_ROUNDOFF_EPSILON * seg_scale)
+            .world_scale_roundoff(seg_world_scale)
+            .max(UNIT_FRAME_ROUNDOFF * seg_canon_scale)
             .min(MAX_ROUNDOFF_FRACTION);
         let snap_tol = (2.0 * radial_tol).sqrt();
-        let line_dir = canonical_segment.to_vector();
-        Self::intersect_unit_circle_line(&canonical_segment, radial_tol, snap_tol)
+        let line_dir = (to - from).to_vec();
+        Self::intersect_unit_circle_line(from, to, radial_tol, snap_tol)
             .into_iter()
             .filter_map(|u| {
-                let canonical_point = canonical_segment.sample(u);
-                let t =
-                    self.verify_unit_contact(canonical_point, line_dir, radial_tol, snap_tol)?;
-                Some((t, u))
+                let canonical_point = from.lerp(to, u);
+                let u_f64 = u.to_f64();
+                let world_pt = segment.sample(u_f64);
+                self.verify_unit_contact(
+                    canonical_point,
+                    u_f64,
+                    world_pt,
+                    seg_world_scale,
+                    line_dir,
+                    radial_tol,
+                    snap_tol,
+                    |ep, u_init| {
+                        let a = Vec2::<DoubleDouble>::from_point(segment.from);
+                        let b = Vec2::<DoubleDouble>::from_point(segment.to);
+                        let v = b - a;
+                        let len_sq = v.square_length();
+                        let ep_dd = Vec2::<DoubleDouble>::from_point(ep);
+                        let u_ep = if len_sq > DoubleDouble::ZERO && len_sq.is_finite() {
+                            ((ep_dd - a).dot(v) / len_sq).clamp_unit().to_f64()
+                        } else {
+                            let len = v.length();
+                            if len > DoubleDouble::ZERO && len.is_finite() {
+                                let dir = Vec2::new(v.x / len, v.y / len);
+                                ((ep_dd - a).dot(dir) / len).clamp_unit().to_f64()
+                            } else {
+                                u_init
+                            }
+                        };
+                        (u_ep, segment.sample(u_ep))
+                    },
+                )
             })
             .collect()
     }
 
-    /// Find intersections of the unit circle with a line segment in canonical space.
-    /// Returns the parameter values `u` along the line segment where intersections occur.
-    ///
-    /// Does not calculate arc t-values.
+    /// Finds intersections of the unit circle with a canonical-space line segment in ~106-bit
+    /// [`DoubleDouble`], returning segment parameters `u ∈ [0, 1]`.
     fn intersect_unit_circle_line(
-        canonical_seg: &LineSegment,
+        line_start: Vec2<DoubleDouble>,
+        line_end: Vec2<DoubleDouble>,
         radial_tol: f64,
         snap_tol: f64,
-    ) -> SmallVec<[f64; 2]> {
-        let line_start = canonical_seg.from;
-        let line_dir = canonical_seg.to_vector();
-        let seg_len_sq = canonical_seg.square_length();
-        if seg_len_sq == 0.0 || !seg_len_sq.is_finite() {
+    ) -> SmallVec<[DoubleDouble; 2]> {
+        let line_dir = line_end - line_start;
+        let seg_len_sq = line_dir.square_length();
+        if seg_len_sq == DoubleDouble::ZERO || !seg_len_sq.is_finite() {
             return smallvec![];
         }
 
-        // calculate u: the parameterized value where the line through from and to is closest to the origin
-        //
-        // Helpful math:
-        // F = from, T = to, O = origin, M = closest point to the origin
-        // |FM| = u * |FT|                  Closest point is "u" far along the line
-        // |FT||FO| cos(theta) = FT . FO    Angle between line and start to origin is theta
-        // |FM| / |FO| = cos(theta)         FMO is a right triangle
-        //
-        // |FT||FO| * |FM|/|FO| = FT . FO
-        // |FT|*|FM| = FT . FO
-        // |FT||FT|*u = FT . FO
-        // u = (FT . FO) / (|FT|)^2
-        let u_closest = {
-            let to_origin = Point::zero() - line_start;
-            to_origin.dot(line_dir) / seg_len_sq
-        };
-        let closest_pt = canonical_seg.sample(u_closest);
-
-        let closest_res = unit_circle_residual(closest_pt.to_vector());
-        // Unit circle is x^2 + y^2 = 1; `(1 + δ)^2 - 1 ≈ 2δ` for radial roundoff `δ`.
-        if closest_res > 2.0 * radial_tol {
+        let u_closest = -line_start.dot(line_dir) / seg_len_sq;
+        let closest_pt = line_start.lerp(line_end, u_closest);
+        let closest_res = closest_pt.unit_circle_residual();
+        // Unit circle is x² + y² = 1; `(1 + δ)² - 1 ≈ 2δ` for radial roundoff `δ`.
+        let radial_tol_dd = DoubleDouble::from_f64(radial_tol);
+        if closest_res > radial_tol_dd.mul_pow2(2.0) {
             return smallvec![];
         }
 
-        // M lies on or within the unit circle. Draw a chord through M along the line
-        //
-        // Helpful math:
-        // O = origin, M = closest point to the origin, R = one of the two chord points on the circle
-        // |MO|^2 + |MR|^2 = 1^2
-        // |MR| = +/- sqrt(1 - |MO|^2)
-        // |MR| = delta_u_chord * |FT|
-        // delta_u_chord = |MR| / |FT| = +/- sqrt(1 - |MO|^2) / |FT|
-        //
-        // Now we know the u-parameterized distance from M to the chord points, which become:
-        // u +/- delta_u_chord
         let seg_len = seg_len_sq.sqrt();
-        let half_chord_len = (-closest_res).max(0.0).sqrt();
+        let half_chord_len = (-closest_res).max(DoubleDouble::ZERO).sqrt();
         let half_chord_delta_u = half_chord_len / seg_len;
 
-        let u_line_intersections: SmallVec<[f64; 2]> = if half_chord_len <= radial_tol {
-            // No chord, line is tangent
+        let u_line_intersections: SmallVec<[DoubleDouble; 2]> = if half_chord_len <= radial_tol_dd {
+            // Line is tangent to the unit circle.
             smallvec![u_closest]
         } else {
-            // Line is secant. Use Citardauq's formula (u_small = c / (a * u_big)) to avoid
-            // catastrophic cancellation when `|u_closest| ≈ half_chord_delta_u >> 1`
-            // (short segment crossing a large-radius arc).
-            let u_big = if u_closest >= 0.0 {
+            // Line is secant; Citardauq's formula avoids cancellation when `|u_closest| >> 1`.
+            let u_big = if u_closest >= DoubleDouble::ZERO {
                 u_closest + half_chord_delta_u
             } else {
                 u_closest - half_chord_delta_u
             };
-            let c = unit_circle_residual(line_start.to_vector());
+            let c = line_start.unit_circle_residual();
             let u_small = c / (seg_len_sq * u_big);
             if u_small <= u_big {
                 smallvec![u_small, u_big]
@@ -311,37 +361,34 @@ impl UnitCircleFrame {
             }
         };
 
-        // A canonical-space perturbation up to `snap_tol` corresponds to `snap_tol / seg_len`
-        // in segment parameter `u`; post-clamping radial/chord checks reject non-hits.
-        let u_tol = (snap_tol / seg_len).min(0.5);
+        let u_tol = DoubleDouble::from_f64((snap_tol / seg_len.to_f64()).min(0.5));
+        let lo = -u_tol;
+        let hi = DoubleDouble::ONE + u_tol;
         u_line_intersections
             .into_iter()
-            // We parameterized by u on the line segment FT, filter out
-            // intersections on the line but not in the segment.
-            .filter(|&u| (-u_tol..=1.0 + u_tol).contains(&u))
-            .map(|u| u.clamp(0.0, 1.0))
+            .filter(|&u| u >= lo && u <= hi)
+            .map(|u| u.clamp(DoubleDouble::ZERO, DoubleDouble::ONE))
             .collect()
     }
 
     /// Polishes a candidate intersection parameter `u` of a canonical-space Bézier `ctrl`
     /// with the unit circle `f(u) = |b(u)|² - 1 = 0` via strictly monotone damped 1D polishing
-    /// in ~106-bit [`DoubleDouble`].
+    /// in ~106-bit [`DoubleDouble`], returning `(u, b(u), b'(u))` from a single de Casteljau pass.
     fn refine_unit_bezier_intersection(
         ctrl: &[Vec2<DoubleDouble>],
         u_init: DoubleDouble,
-    ) -> DoubleDouble {
+    ) -> (DoubleDouble, Vec2<DoubleDouble>, Vec2<DoubleDouble>) {
         const MAX_ITERS: usize = 16;
         const F_TOL: DoubleDouble = DoubleDouble::EPSILON.mul_pow2(2.0);
         let tight = <DoubleDouble as Scalar>::TIGHT_TOL;
         let mut u = u_init.clamp(DoubleDouble::ZERO, DoubleDouble::ONE);
-        let mut pt = eval_bezier(ctrl, u);
+        let (mut pt, mut derivative) = eval_bezier_and_deriv(ctrl, u);
         let mut f_u = pt.unit_circle_residual();
 
         for _ in 0..MAX_ITERS {
             if f_u.abs() <= F_TOL {
                 break;
             }
-            let derivative = eval_bezier_deriv(ctrl, u);
             let f_u_deriv = pt.dot(derivative).mul_pow2(2.0);
             let deriv_scale = pt.length() * derivative.length();
             if !f_u_deriv.is_finite()
@@ -359,16 +406,17 @@ impl UnitCircleFrame {
             let mut accepted = false;
             for _ in 0..8 {
                 let u_try = (u - step).clamp(DoubleDouble::ZERO, DoubleDouble::ONE);
-                let pt_try = eval_bezier(ctrl, u_try);
+                let (pt_try, deriv_try) = eval_bezier_and_deriv(ctrl, u_try);
                 let f_try = pt_try.unit_circle_residual();
                 if f_try.abs() < f_u.abs() {
                     let moved = (u_try - u).abs();
                     u = u_try;
                     pt = pt_try;
+                    derivative = deriv_try;
                     f_u = f_try;
                     accepted = true;
                     if moved < DoubleDouble::from_f64(f64::EPSILON) {
-                        return u;
+                        return (u, pt, derivative);
                     }
                     break;
                 }
@@ -378,7 +426,7 @@ impl UnitCircleFrame {
                 break;
             }
         }
-        u
+        (u, pt, derivative)
     }
 }
 
@@ -413,23 +461,24 @@ fn split_bezier_half(ctrl: &[Vec2<DoubleDouble>]) -> (BezierControlPolygon, Bezi
 
 /// Recursive unit-circle Bézier solver in ~106-bit [`DoubleDouble`]: zooms into `[-1, 1]²` via
 /// de Casteljau halving when `bezier_scale > 16` so extreme coordinates stay well-conditioned
-/// and overflow-free.
-fn intersect_unit_circle_bezier(
+/// and overflow-free, while retaining the root `radial_tol` (determined by the unsplit input
+/// `f64` control points, since halving in `DoubleDouble` cannot erase input `f64` quantization).
+fn intersect_unit_circle_bezier<C: BezierCurve>(
     to_unit: &UnitCircleFrame,
+    curve: &C,
     ctrl: &[Vec2<DoubleDouble>],
+    curve_world_scale: f64,
+    radial_tol: f64,
     depth: u8,
 ) -> SmallVec<[(f64, f64); 3]> {
     const MAX_ZOOM_DEPTH: u8 = 16;
+    const MAX_ZOOM_SCALE: f64 = 16.0;
     let bx: SmallVec<[DoubleDouble; 4]> = ctrl.iter().map(|p| p.x).collect();
     let by: SmallVec<[DoubleDouble; 4]> = ctrl.iter().map(|p| p.y).collect();
     let bezier_scale = bx
         .iter()
         .chain(&by)
         .fold(1.0_f64, |acc, v| acc.max(v.abs().to_f64()));
-    let radial_tol = to_unit
-        .unit_roundoff
-        .max(ARC_BEZIER_POLY_ROUNDOFF * bezier_scale)
-        .min(MAX_ROUNDOFF_FRACTION);
 
     let mut min_pt = Point::new(f64::INFINITY, f64::INFINITY);
     let mut max_pt = Point::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -442,18 +491,33 @@ fn intersect_unit_circle_bezier(
     if !Box2D::new(min_pt, max_pt).intersects_with_margin(&unit_box, radial_tol) {
         return smallvec![];
     }
-    if depth < MAX_ZOOM_DEPTH && bezier_scale > 16.0 {
+    if depth < MAX_ZOOM_DEPTH && bezier_scale > MAX_ZOOM_SCALE {
+        let (left_curve, right_curve) = curve.split(0.5);
         let (left, right) = split_bezier_half(ctrl);
         let mut out = SmallVec::<[(f64, f64); 3]>::new();
         out.extend(
-            intersect_unit_circle_bezier(to_unit, &left, depth + 1)
-                .into_iter()
-                .map(|(t, u)| (t, 0.5 * u)),
+            intersect_unit_circle_bezier(
+                to_unit,
+                &left_curve,
+                &left,
+                curve_world_scale,
+                radial_tol,
+                depth + 1,
+            )
+            .into_iter()
+            .map(|(t, u)| (t, 0.5 * u)),
         );
         out.extend(
-            intersect_unit_circle_bezier(to_unit, &right, depth + 1)
-                .into_iter()
-                .map(|(t, u)| (t, 0.5 + 0.5 * u)),
+            intersect_unit_circle_bezier(
+                to_unit,
+                &right_curve,
+                &right,
+                curve_world_scale,
+                radial_tol,
+                depth + 1,
+            )
+            .into_iter()
+            .map(|(t, u)| (t, 0.5 + 0.5 * u)),
         );
         return out;
     }
@@ -470,6 +534,10 @@ fn intersect_unit_circle_bezier(
 
     let snap_tol = (2.0 * radial_tol).sqrt();
     let mut seeds = solve_bernstein_on_unit_interval(&coeffs);
+    seeds.extend(solve_bernstein_non_crossing_extrema(
+        &coeffs,
+        DoubleDouble::from_f64(radial_tol).mul_pow2(2.0),
+    ));
     for (end_u, pt) in [
         (
             DoubleDouble::ZERO,
@@ -485,40 +553,277 @@ fn intersect_unit_circle_bezier(
 
     let mut results: SmallVec<[(f64, f64); 3]> = SmallVec::new();
     for u_seed in seeds {
-        let u_refined = UnitCircleFrame::refine_unit_bezier_intersection(ctrl, u_seed);
-        let canon_pt = eval_bezier(ctrl, u_refined).to_point();
-        let deriv = eval_bezier_deriv(ctrl, u_refined).to_vec();
-        if let Some(t_arc) = to_unit.verify_unit_contact(canon_pt, deriv, radial_tol, snap_tol) {
-            results.push((t_arc, u_refined.to_f64()));
+        let (u_refined, canon_pt, deriv_dd) =
+            UnitCircleFrame::refine_unit_bezier_intersection(ctrl, u_seed);
+        let deriv = deriv_dd.to_vec();
+        let u_f64 = u_refined.to_f64();
+        let world_pt = curve.sample(u_f64);
+        if let Some(hit) = to_unit.verify_unit_contact(
+            canon_pt,
+            u_f64,
+            world_pt,
+            curve_world_scale,
+            deriv,
+            radial_tol,
+            snap_tol,
+            |ep, u_init| {
+                let mut u = u_init.clamp(0.0, 1.0);
+                let mut best_u = u;
+                let mut best_pt = curve.sample(u);
+                let mut best_dist = (best_pt - ep).length();
+                for _ in 0..4 {
+                    let d = curve.derivative(u);
+                    let d_scale = d.x.abs().max(d.y.abs());
+                    if d_scale == 0.0 || !d_scale.is_finite() {
+                        break;
+                    }
+                    let diff = ep - best_pt;
+                    let diff_scale = diff.x.abs().max(diff.y.abs());
+                    if diff_scale == 0.0 || !diff_scale.is_finite() {
+                        break;
+                    }
+                    let dn = d / d_scale;
+                    let dt =
+                        ((diff / diff_scale).dot(dn) / dn.square_length()) * (diff_scale / d_scale);
+                    if !dt.is_finite() {
+                        break;
+                    }
+                    let next_u = (u + dt).clamp(0.0, 1.0);
+                    let next_pt = curve.sample(next_u);
+                    let next_dist = (next_pt - ep).length();
+                    if next_dist >= best_dist {
+                        break;
+                    }
+                    best_dist = next_dist;
+                    best_u = next_u;
+                    best_pt = next_pt;
+                    if (next_u - u).abs() <= f64::EPSILON {
+                        break;
+                    }
+                    u = next_u;
+                }
+                (best_u, best_pt)
+            },
+        ) {
+            results.push(hit);
         }
     }
 
     results
 }
 
-/// Shared `SvgArc × QuadraticBezierSegment` (degree 4) and `SvgArc × CubicBezierSegment`
-/// (degree 6) intersection solver in canonical unit-circle Bernstein form in ~106-bit
-/// [`DoubleDouble`].
-fn intersect_arc_bezier<C: BezierCurve>(svg_arc: &SvgArc, curve: &C) -> SmallVec<[(f64, f64); 3]> {
-    if svg_arc.is_straight_line() {
-        return curve
-            .intersections(&LineSegment {
-                from: svg_arc.from,
-                to: svg_arc.to,
-            })
-            .into_iter()
-            .map(|(u, t)| (t, u))
-            .collect();
+/// Classifies an [`SvgArc`] for intersection dispatch without computing `DoubleDouble::atan2`:
+/// - Degenerate (non-finite coordinates/radii or zero chord): no intersections.
+/// - Chord (`is_straight_line()` or zero-sagitta `|sweep| < √ε`, where `1 - cos(sweep/2) < ε/8`
+///   matches `FlattenWithArcs` and the arc is indistinguishable from its chord in `f64`).
+/// - Curved [`DoubleDoubleArcFrame`] ready for trig-free AABB / unit-circle hull pruning before
+///   completing Step 4 (`atan2`) via [`DoubleDoubleArcFrame::into_double_double_arc`].
+enum ArcFrameGeometry {
+    Degenerate,
+    Chord {
+        seg: LineSegment,
+        explicit_line: bool,
+    },
+    Frame(DoubleDoubleArcFrame),
+}
+
+fn classify_svg_arc_frame(arc: &SvgArc) -> ArcFrameGeometry {
+    let seg = arc.baseline();
+    if arc.is_straight_line() {
+        return ArcFrameGeometry::Chord {
+            seg,
+            explicit_line: true,
+        };
     }
-    let exact_arc = svg_arc.to_double_double_arc();
-    let arc = exact_arc.to_arc();
-    if arc.sweep_angle.radians == 0.0 || !arc.sweep_angle.radians.is_finite() {
-        return smallvec![];
+    if let Some(frame) = arc.to_double_double_frame()
+        && frame.center.x.to_f64().is_finite()
+        && frame.center.y.to_f64().is_finite()
+    {
+        if frame.is_zero_sagitta_chord(arc.flags.large_arc) {
+            return ArcFrameGeometry::Chord {
+                seg,
+                explicit_line: false,
+            };
+        }
+        return ArcFrameGeometry::Frame(frame);
+    }
+    if arc.from.x.is_finite()
+        && arc.from.y.is_finite()
+        && arc.to.x.is_finite()
+        && arc.to.y.is_finite()
+        && arc.radii.x.is_finite()
+        && arc.radii.y.is_finite()
+        && arc.x_rotation.radians.is_finite()
+    {
+        ArcFrameGeometry::Chord {
+            seg,
+            explicit_line: false,
+        }
+    } else {
+        ArcFrameGeometry::Degenerate
+    }
+}
+
+/// Trig-free SVG F.6.5 center reconstruction roundoff matching [`svg_arc_center_roundoff`]
+/// via the exact double-angle identity `|sin(sweep)| = 2 · sin(α_minor) · cos(α_minor)`.
+fn frame_center_roundoff(frame: &DoubleDoubleArcFrame, coord_scale: f64) -> f64 {
+    let sin_factor = if frame.cos_half_minor <= 0.5 * SQRT_EPSILON {
+        1.0
+    } else {
+        let s = frame.scale.to_f64().min(1.0);
+        (2.0 * s * frame.cos_half_minor).max(SQRT_EPSILON)
+    };
+    UNIT_FRAME_ROUNDOFF * coord_scale / sin_factor
+}
+
+/// Exact canonical-space convex-hull separation check using the already-computed ~106-bit
+/// [`DoubleDoubleArcFrame`] (before running Step 4 `DoubleDouble::atan2`), returning `true`
+/// only when the line segment (`is_line == true`) or Bézier control polygon (`pts`) is provably
+/// disjoint from the unit-circle arc beyond the solver's own analytical `snap_tol` plus `f64`
+/// projection roundoff.
+fn frame_disjoint_from_hull(
+    frame: &DoubleDoubleArcFrame,
+    svg_arc: &SvgArc,
+    pts: &[Point],
+    is_line: bool,
+) -> bool {
+    let rx = frame.radii.x.to_f64();
+    let ry = frame.radii.y.to_f64();
+    let min_r = rx.min(ry);
+    let max_r = rx.max(ry);
+    let inv_rx = 1.0 / rx;
+    let inv_ry = 1.0 / ry;
+    if !inv_rx.is_finite() || !inv_ry.is_finite() || min_r <= 0.0 {
+        return false;
+    }
+    let center = frame.center.to_point();
+    let center_scale = center.x.abs().max(center.y.abs());
+    let endpoint_scale = svg_arc
+        .from
+        .x
+        .abs()
+        .max(svg_arc.from.y.abs())
+        .max(svg_arc.to.x.abs())
+        .max(svg_arc.to.y.abs());
+    let mut other_scale = 0.0_f64;
+    for &p in pts {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return false;
+        }
+        other_scale = other_scale.max(p.x.abs()).max(p.y.abs());
     }
 
-    // Fast world-space AABB rejection (accounting for SVG F.6.5 near-semicircle center drift).
-    let b1 = arc.bounding_box();
-    let b2 = curve.fast_bounds();
+    let axis_aligned = svg_arc.x_rotation.radians == 0.0;
+    let sin_phi = frame.sin_phi.to_f64();
+    let cos_phi = frame.cos_phi.to_f64();
+
+    let mut u_pts = SmallVec::<[Vector; 4]>::with_capacity(pts.len());
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut canon_scale = 1.0_f64;
+    for &p in pts {
+        let d = p - center;
+        let u = if axis_aligned {
+            Vector::new(d.x * inv_rx, d.y * inv_ry)
+        } else {
+            Vector::new(
+                (cos_phi * d.x + sin_phi * d.y) * inv_rx,
+                (cos_phi * d.y - sin_phi * d.x) * inv_ry,
+            )
+        };
+        if !u.x.is_finite() || !u.y.is_finite() {
+            return false;
+        }
+        min_x = min_x.min(u.x);
+        max_x = max_x.max(u.x);
+        min_y = min_y.min(u.y);
+        max_y = max_y.max(u.y);
+        canon_scale = canon_scale.max(u.x.abs()).max(u.y.abs());
+        u_pts.push(u);
+    }
+
+    // Analytical canonical margin matching `UnitCircleFrame`'s `snap_tol` (`√(2 · radial_tol)`)
+    // plus worst-case `f64` projection error (`p - center_f64` scaled by `1 / min_r`).
+    let ep_roundoff = UNIT_FRAME_ROUNDOFF * (endpoint_scale / min_r).max(1.0);
+    let dd_roundoff =
+        DoubleDouble::EPSILON.mul_pow2(64.0).to_f64() * ((center_scale + max_r) / min_r);
+    let other_roundoff = UNIT_FRAME_ROUNDOFF * (other_scale / min_r).max(1.0);
+    let radial_tol = ep_roundoff
+        .max(dd_roundoff)
+        .max(other_roundoff)
+        .max(UNIT_FRAME_ROUNDOFF * canon_scale)
+        .min(MAX_ROUNDOFF_FRACTION);
+    // Worst-case `f64` canonical projection error: `<= 7.60·ε` per axis (`<= 10.75·ε` in 2D
+    // Euclidean norm, dominated by `3 * UNIT_FRAME_ROUNDOFF = 12·ε`).
+    let f64_map_err =
+        3.0 * UNIT_FRAME_ROUNDOFF * (other_scale.max(center_scale) / min_r).max(canon_scale);
+    let margin = (2.0 * radial_tol).sqrt() + 2.0 * f64_map_err;
+    if !margin.is_finite() || margin >= 0.5 {
+        return false;
+    }
+    let outer_sq = (1.0 + margin) * (1.0 + margin);
+    let inner_sq = (1.0 - margin) * (1.0 - margin);
+
+    // 1. Entire convex hull strictly inside the unit disk, or AABB disjoint from `[-1, 1]²`.
+    if u_pts.iter().all(|u| u.square_length() < inner_sq)
+        || max_x < -(1.0 + margin)
+        || min_x > 1.0 + margin
+        || max_y < -(1.0 + margin)
+        || min_y > 1.0 + margin
+    {
+        return true;
+    }
+
+    // 2. For a line segment, also check exact segment-to-origin distance against `1 + margin`.
+    if is_line && let [u0, u1] = u_pts.as_slice() {
+        let dir = *u1 - *u0;
+        let len_sq = dir.square_length();
+        if len_sq > 0.0 && len_sq.is_finite() {
+            let t = (-u0.dot(dir) / len_sq).clamp(0.0, 1.0);
+            let closest = *u0 + dir * t;
+            if closest.square_length() > outer_sq {
+                return true;
+            }
+        }
+    }
+
+    // 3. For a minor arc (`!large_arc && scale < 1`), every point on the arc lies inside the
+    //    exact oriented box `p · arc_mid ∈ [cos_half_minor, 1]` and `p · c_hat ∈ [-s, s]`.
+    if !svg_arc.flags.large_arc && frame.scale < DoubleDouble::ONE {
+        let s = frame.scale.to_f64();
+        let m = frame.arc_mid;
+        let c = m.perp();
+        let mut min_m = f64::INFINITY;
+        let mut max_m = f64::NEG_INFINITY;
+        let mut min_c = f64::INFINITY;
+        let mut max_c = f64::NEG_INFINITY;
+        for &u in &u_pts {
+            let pm = u.dot(m);
+            let pc = u.dot(c);
+            min_m = min_m.min(pm);
+            max_m = max_m.max(pm);
+            min_c = min_c.min(pc);
+            max_c = max_c.max(pc);
+        }
+        if max_m < frame.cos_half_minor - margin
+            || min_m > 1.0 + margin
+            || max_c < -(s + margin)
+            || min_c > s + margin
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Conservative world-space AABB pre-check using [`SvgArc::fast_bounding_box`] (Thales' theorem
+/// and ellipse operator norm, zero trig / zero `DoubleDouble`) before invoking
+/// [`SvgArc::to_double_double_frame`]. Returns `true` whenever the boxes overlap within the
+/// solver's exact upper-bound tolerance or any bound is non-finite.
+fn fast_arc_boxes_overlap(arc: &SvgArc, b1: Box2D, b2: Box2D) -> bool {
     let coord_scale = b1
         .min
         .x
@@ -530,37 +835,125 @@ fn intersect_arc_bezier<C: BezierCurve>(svg_arc: &SvgArc, curve: &C) -> SmallVec
         .max(b2.max.x.abs())
         .max(b2.min.y.abs())
         .max(b2.max.y.abs());
-    let max_r = arc.radii.x.abs().max(arc.radii.y.abs());
-    let margin = (2.0 * svg_arc_center_roundoff(&arc, coord_scale))
+    let raw_max_r = arc.radii.x.abs().max(arc.radii.y.abs());
+    let r_bound = raw_max_r.max(0.5 * b1.width().max(b1.height()));
+    // `2 * PAIR_ROUNDOFF_EPSILON * coord_scale` (`16ε · coord_scale`) strictly dominates both
+    // `PAIR_ROUNDOFF_EPSILON * coord_scale` and `CROSS_ROUNDOFF_EPSILON * max_len` (`<= 12ε`).
+    let margin = (MAX_ROUNDOFF_FRACTION * r_bound).max(2.0 * PAIR_ROUNDOFF_EPSILON * coord_scale);
+    !margin.is_finite() || b1.intersects_with_margin(&b2, margin)
+}
+
+/// Shared `SvgArc × QuadraticBezierSegment` (degree 4) and `SvgArc × CubicBezierSegment`
+/// (degree 6) intersection solver in canonical unit-circle Bernstein form in ~106-bit
+/// [`DoubleDouble`].
+fn intersect_arc_bezier<C: BezierCurve>(svg_arc: &SvgArc, curve: &C) -> SmallVec<[(f64, f64); 3]> {
+    let b2 = curve.fast_bounding_box();
+    if !svg_arc.is_straight_line()
+        && !fast_arc_boxes_overlap(svg_arc, svg_arc.fast_bounding_box(), b2)
+    {
+        return smallvec![];
+    }
+    let ctrl_pts = curve.control_points();
+    let frame = match classify_svg_arc_frame(svg_arc) {
+        ArcFrameGeometry::Degenerate => return smallvec![],
+        ArcFrameGeometry::Chord { seg, .. } => {
+            return curve
+                .intersections(&seg)
+                .into_iter()
+                .map(|(u, t)| (t, u))
+                .collect();
+        }
+        ArcFrameGeometry::Frame(frame) => frame,
+    };
+    if frame_disjoint_from_hull(&frame, svg_arc, &ctrl_pts, false) {
+        return smallvec![];
+    }
+
+    // Trig-free world-space AABB rejection (padded for SVG F.6.5 near-semicircle center drift)
+    // before paying for `DoubleDouble::atan2`.
+    let b1 = frame.bounding_box(*svg_arc);
+    let coord_scale = b1
+        .min
+        .x
+        .abs()
+        .max(b1.max.x.abs())
+        .max(b1.min.y.abs())
+        .max(b1.max.y.abs())
+        .max(b2.min.x.abs())
+        .max(b2.max.x.abs())
+        .max(b2.min.y.abs())
+        .max(b2.max.y.abs());
+    let max_r = frame.radii.x.abs().max(frame.radii.y.abs()).to_f64();
+    let margin = (2.0 * frame_center_roundoff(&frame, coord_scale))
         .min(MAX_ROUNDOFF_FRACTION * max_r)
         .max(PAIR_ROUNDOFF_EPSILON * coord_scale);
     if !b1.intersects_with_margin(&b2, margin) {
         return smallvec![];
     }
 
+    if !ctrl_pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        return smallvec![];
+    }
+    let exact_arc = frame.into_double_double_arc(*svg_arc);
+    let sweep = exact_arc.sweep_angle.to_f64();
+    if !sweep.is_finite() {
+        return smallvec![];
+    }
+    if sweep.abs() < SQRT_EPSILON {
+        return curve
+            .intersections(&svg_arc.baseline())
+            .into_iter()
+            .map(|(u, t)| (t, u))
+            .collect();
+    }
+    let arc = exact_arc.to_arc();
     let to_unit = UnitCircleFrame::from_arc(&exact_arc);
-    let ctrl: SmallVec<[Vec2<DoubleDouble>; 4]> = curve
-        .control_points()
+    let ctrl: SmallVec<[Vec2<DoubleDouble>; 4]> = ctrl_pts
         .into_iter()
         .map(|pt| to_unit.map_coords(Vec2::from_point(pt)))
         .collect();
-    let raw = intersect_unit_circle_bezier(&to_unit, &ctrl, 0);
+    let initial_bezier_scale = ctrl.iter().fold(1.0_f64, |acc, p| {
+        acc.max(p.x.abs().to_f64()).max(p.y.abs().to_f64())
+    });
+    let curve_world_scale = b2
+        .min
+        .x
+        .abs()
+        .max(b2.max.x.abs())
+        .max(b2.min.y.abs())
+        .max(b2.max.y.abs());
+    let radial_tol = to_unit
+        .world_scale_roundoff(curve_world_scale)
+        .max(UNIT_FRAME_ROUNDOFF * initial_bezier_scale)
+        .min(MAX_ROUNDOFF_FRACTION);
+    let raw =
+        intersect_unit_circle_bezier(&to_unit, curve, &ctrl, curve_world_scale, radial_tol, 0);
     let results = clean_intersections(raw);
     enforce_bezout_bound(&arc, curve, results, 2 * C::DEGREE)
 }
 
 impl Intersections<LineSegment> for SvgArc {
     fn intersections(&self, line_seg: &LineSegment) -> SmallVec<[(f64, f64); 3]> {
-        if self.is_straight_line() {
-            return LineSegment {
-                from: self.from,
-                to: self.to,
-            }
-            .intersections(line_seg);
-        }
-        let exact_arc = self.to_double_double_arc();
-        if exact_arc.sweep_angle.radians == 0.0 || !exact_arc.sweep_angle.radians.is_finite() {
+        if !self.is_straight_line()
+            && !fast_arc_boxes_overlap(self, self.fast_bounding_box(), line_seg.bounding_box())
+        {
             return smallvec![];
+        }
+        let frame = match classify_svg_arc_frame(self) {
+            ArcFrameGeometry::Degenerate => return smallvec![],
+            ArcFrameGeometry::Chord { seg, .. } => return seg.intersections(line_seg),
+            ArcFrameGeometry::Frame(frame) => frame,
+        };
+        if frame_disjoint_from_hull(&frame, self, &[line_seg.from, line_seg.to], true) {
+            return smallvec![];
+        }
+        let exact_arc = frame.into_double_double_arc(*self);
+        let sweep = exact_arc.sweep_angle.to_f64();
+        if !sweep.is_finite() {
+            return smallvec![];
+        }
+        if sweep.abs() < SQRT_EPSILON {
+            return self.baseline().intersections(line_seg);
         }
         let to_unit = UnitCircleFrame::from_arc(&exact_arc);
         clean_intersections(to_unit.intersect_world_line(line_seg))
@@ -641,23 +1034,28 @@ fn intersect_circles(
     //
     // A = M + f * perpendicular(C1C2/|C1C2|)
     // B = M - f * perpendicular(C1C2/|C1C2|)
-    let center1 = circle1.center;
-    let center2 = circle2.center;
-    let r1 = circle1.radii.x.abs();
-    let r2 = circle2.radii.x.abs();
+    let center1 = exact1.center;
+    let center2 = exact2.center;
+    let r1_dd = exact1.radii.x.abs();
+    let r2_dd = exact2.radii.x.abs();
+    let r1 = r1_dd.to_f64();
+    let r2 = r2_dd.to_f64();
 
-    // C1C2 — rescale by `max(r1, r2, |C1C2|)` before squaring to prevent overflow/underflow
-    // outside `[1e-154, 1e154]`.
+    // C1C2 — compute in ~106-bit `DoubleDouble` (already available from `exact1`/`exact2`) so
+    // near-concentric equal circles (`|C2 - C1| << r`) do not suffer catastrophic cancellation
+    // in `center2 - center1`, and rescale by `max(r1, r2, |C1C2|)` to prevent overflow/underflow.
     let baseline = center2 - center1;
-    let center_dist = baseline.x.hypot(baseline.y);
+    let center_dist_dd = baseline.length();
+    let center_dist = center_dist_dd.to_f64();
     let r_scale = r1.max(r2);
     let coord_scale = r_scale
-        .max(center1.x.abs())
-        .max(center1.y.abs())
-        .max(center2.x.abs())
-        .max(center2.y.abs());
-    let scale = r_scale.max(center_dist);
-    if scale == 0.0 || !scale.is_finite() {
+        .max(circle1.center.x.abs())
+        .max(circle1.center.y.abs())
+        .max(circle2.center.x.abs())
+        .max(circle2.center.y.abs());
+    let scale_dd = r1_dd.max(r2_dd).max(center_dist_dd);
+    let scale = scale_dd.to_f64();
+    if !scale.is_finite() {
         return smallvec![];
     }
     let center_roundoff = svg_arc_center_roundoff(circle1, coord_scale)
@@ -667,14 +1065,14 @@ fn intersect_circles(
         // Circles are concentric or identical
         return smallvec![];
     }
-    let inv_scale = 1.0 / scale;
-    let d_s = center_dist * inv_scale;
-    let r1_s = r1 * inv_scale;
-    let r2_s = r2 * inv_scale;
+    let inv_scale = DoubleDouble::ONE / scale_dd;
+    let d_s = center_dist_dd * inv_scale;
+    let r1_s = r1_dd * inv_scale;
+    let r2_s = r2_dd * inv_scale;
 
     // Use `ε^(2/3)` for tangency margin (matching `solve_quartic`), since near-semicircle
     // `SvgArc::to_arc()` center reconstruction has O(sqrt(eps)) drift.
-    let tangent_margin = EPS_POW_2_3 * (r1_s + r2_s);
+    let tangent_margin = DoubleDouble::from_f64(EPS_POW_2_3) * (r1_s + r2_s);
     if
     // |C1C2| = r1 + r2 when externally tangent
     // |C1C2| < r1 + r2 maybe secant
@@ -696,48 +1094,56 @@ fn intersect_circles(
     // Heron's factored altitude formula avoids catastrophic `r1^2 - d^2` cancellation when
     // one circle is orders of magnitude larger than the other (`r1 >> r2`).
     let delta = d_s - r1_s;
-    let r1_minus_d1 = ((r2_s - delta) * (r2_s + delta)) / (2.0 * d_s);
-    let r1_plus_d1 = ((d_s + r1_s - r2_s) * (d_s + r1_s + r2_s)) / (2.0 * d_s);
-    let half_chord_s = (r1_minus_d1 * r1_plus_d1).max(0.0).sqrt();
+    let two_d_s = d_s.mul_pow2(2.0);
+    let r1_minus_d1 = ((r2_s - delta) * (r2_s + delta)) / two_d_s;
+    let r1_plus_d1 = ((d_s + r1_s - r2_s) * (d_s + r1_s + r2_s)) / two_d_s;
+    let half_chord_s = (r1_minus_d1 * r1_plus_d1).max(DoubleDouble::ZERO).sqrt();
     // C1C2 / |C1C2|
-    let baseline_unit_vector = vector(
-        (baseline.x * inv_scale) / d_s,
-        (baseline.y * inv_scale) / d_s,
+    let inv_d_s = DoubleDouble::ONE / d_s;
+    let baseline_unit_vector = Vec2::new(
+        (baseline.x * inv_scale) * inv_d_s,
+        (baseline.y * inv_scale) * inv_d_s,
     );
-    // Anchor M from the smaller circle's center so we step by O(min(r1, r2)) instead of O(max(r1, r2)).
-    let chord_midpoint = if r2_s < r1_s {
+    // Anchor M symmetrically at the midpoint when radii match, or from the smaller circle's
+    // center so we step by O(min(r1, r2)) instead of O(max(r1, r2)).
+    let chord_midpoint = if r1_s == r2_s {
+        center1.midpoint(center2)
+    } else if r2_s < r1_s {
         let d2_s = delta + r1_minus_d1;
-        center2 - baseline_unit_vector * (d2_s * scale)
+        center2 - baseline_unit_vector.scale(d2_s * scale_dd)
     } else {
         let d1_s = r1_s - r1_minus_d1;
-        center1 + baseline_unit_vector * (d1_s * scale)
+        center1 + baseline_unit_vector.scale(d1_s * scale_dd)
     };
-    let half_chord_len = half_chord_s * scale;
-    // AM unit vector
-    let chord_norm_unit_vector = baseline_unit_vector.perp();
+    let half_chord_len = half_chord_s * scale_dd;
+    // AM unit vector (perpendicular to baseline)
+    let chord_norm_unit_vector = Vec2::new(-baseline_unit_vector.y, baseline_unit_vector.x);
 
-    let candidate_points: SmallVec<[Point; 2]> = if half_chord_len == 0.0 {
-        // Tangent when the chord has no length, the intersection points are coincident.
-        smallvec![chord_midpoint]
-    } else {
-        // Circles intersect at two points (secant)
-        smallvec![
-            // A = M + AM
-            chord_midpoint + chord_norm_unit_vector * half_chord_len,
-            // B = M - AM
-            chord_midpoint - chord_norm_unit_vector * half_chord_len,
-        ]
-    };
+    let candidate_points: SmallVec<[Vec2<DoubleDouble>; 2]> =
+        if half_chord_len == DoubleDouble::ZERO {
+            // Tangent when the chord has no length, the intersection points are coincident.
+            smallvec![chord_midpoint]
+        } else {
+            let offset = chord_norm_unit_vector.scale(half_chord_len);
+            // Circles intersect at two points (secant)
+            smallvec![
+                // A = M + AM
+                chord_midpoint + offset,
+                // B = M - AM
+                chord_midpoint - offset,
+            ]
+        };
 
     let to_unit1 = UnitCircleFrame::from_arc(exact1);
     let to_unit2 = UnitCircleFrame::from_arc(exact2);
 
     // Analytical position uncertainty of the circle-circle intersection point `p`:
     // two circles each drifting by `center_roundoff` give `δ_world = 2 · center_roundoff`;
-    // dividing by `sin(θ)` (approximated by `half_chord / min_r`) amplifies transverse
-    // uncertainty linearly, transitioning smoothly to `√(2 · unit_roundoff)` at tangency.
-    let min_r = r1.min(r2);
-    let sin_theta = (half_chord_len / min_r).min(1.0);
+    // dividing by the exact crossing angle `sin(θ) = (d · half_chord) / (r1 · r2)` (from
+    // `2 · Area(ΔC1 P C2) = d · h = r1 · r2 · sin θ`) amplifies transverse uncertainty linearly
+    // (including for near-concentric circles where `d << r` and `h ≈ r`), transitioning smoothly
+    // to `√(2 · unit_roundoff)` at tangency.
+    let sin_theta = ((d_s * half_chord_s) / (r1_s * r2_s)).to_f64().min(1.0);
     let delta_world = 2.0 * center_roundoff;
     let snap_for = |r: f64, to_canon: &UnitCircleFrame| -> f64 {
         let tangent_snap = to_canon.angle_snap_radians();
@@ -750,11 +1156,11 @@ fn intersect_circles(
     let snap1 = snap_for(r1, &to_unit1);
     let snap2 = snap_for(r2, &to_unit2);
 
-    // Validate that the arcs themselves intersect, not just the circles
+    // Validate that the arcs themselves intersect, not just the circles.
     clean_intersections(candidate_points.into_iter().filter_map(|p| {
         if let (Some(t), Some(u)) = (
-            to_unit1.world_point_to_param_with_snap(p, snap1),
-            to_unit2.world_point_to_param_with_snap(p, snap2),
+            to_unit1.unit_point_to_param_with_snap(to_unit1.map_coords(p), snap1),
+            to_unit2.unit_point_to_param_with_snap(to_unit2.map_coords(p), snap2),
         ) {
             Some((t, u))
         } else {
@@ -764,15 +1170,20 @@ fn intersect_circles(
 }
 
 /// Polishes an intersection seed `(t, u)` between two elliptical arcs via scale-invariant
-/// Levenberg–Marquardt on `|arc1(t) - arc2(u)|²` and verifies the residual within tolerance.
-fn refine_arc_arc(arc1: &Arc, arc2: &Arc, t: f64, u: f64) -> Option<(f64, f64)> {
-    let max_radius = arc1
-        .radii
-        .x
-        .abs()
-        .max(arc1.radii.y.abs())
-        .max(arc2.radii.x.abs())
-        .max(arc2.radii.y.abs());
+/// Levenberg–Marquardt in ~106-bit [`DoubleDouble`] so extreme-aspect ellipses (`rx >> ry`) do
+/// not suffer `f64` center/angle cancellation, and accepts if the converged residual lies within
+/// the local analytical tolerance.
+fn refine_arc_arc(
+    exact1: &DoubleDoubleArc,
+    exact2: &DoubleDoubleArc,
+    t: f64,
+    u: f64,
+) -> Option<(f64, f64)> {
+    let arc1 = exact1.to_arc();
+    let arc2 = exact2.to_arc();
+    let max_r1 = arc1.radii.x.abs().max(arc1.radii.y.abs());
+    let max_r2 = arc2.radii.x.abs().max(arc2.radii.y.abs());
+    let min_arc_max_r = max_r1.min(max_r2);
     let min_radius = arc1
         .radii
         .x
@@ -780,39 +1191,87 @@ fn refine_arc_arc(arc1: &Arc, arc2: &Arc, t: f64, u: f64) -> Option<(f64, f64)> 
         .min(arc1.radii.y.abs())
         .min(arc2.radii.x.abs())
         .min(arc2.radii.y.abs());
-    let coord_scale = max_radius
+    let global_coord_scale = max_r1
+        .max(max_r2)
         .max(arc1.center.x.abs())
         .max(arc1.center.y.abs())
         .max(arc2.center.x.abs())
         .max(arc2.center.y.abs());
-    let center_roundoff = svg_arc_center_roundoff(arc1, coord_scale)
-        .max(svg_arc_center_roundoff(arc2, coord_scale))
+    let (t_dd, u_dd, p1, p2) = polish_curve_pair_with_deriv(
+        |s| exact1.sample_and_derivative(s),
+        |s| exact2.sample_and_derivative(s),
+        DoubleDouble::from_f64(t),
+        DoubleDouble::from_f64(u),
+        DoubleDouble::EPSILON
+            .mul_pow2(8.0)
+            .mul_f64(global_coord_scale),
+    );
+    let local_coord_scale =
+        p1.x.abs()
+            .max(p1.y.abs())
+            .max(p2.x.abs())
+            .max(p2.y.abs())
+            .to_f64();
+    let dd_roundoff = DoubleDouble::EPSILON.mul_pow2(64.0).to_f64() * global_coord_scale;
+    let center_roundoff = svg_arc_center_roundoff(&arc1, local_coord_scale.max(max_r1))
+        .max(svg_arc_center_roundoff(
+            &arc2,
+            local_coord_scale.max(max_r2),
+        ))
         .min(MAX_ROUNDOFF_FRACTION * min_radius);
-    let linear_tolerance = (PAIR_ROUNDOFF_EPSILON * coord_scale)
-        .max(EPS_POW_3_4 * max_radius)
+    let linear_tolerance = (PAIR_ROUNDOFF_EPSILON * local_coord_scale)
+        .max(dd_roundoff)
+        .max(EPS_POW_3_4 * min_arc_max_r)
         .max(center_roundoff);
-
-    let (t, u) = polish_curve_pair(arc1, arc2, t, u, linear_tolerance, true);
-
-    let p1 = arc1.sample(t);
-    let p2 = arc2.sample(u);
-    let f1_prime = arc1.derivative(t);
-    let f2_prime = arc2.derivative(u);
-    let deriv_scale_sq = f1_prime.square_length().max(f2_prime.square_length());
-    let is_tangent = f1_prime.cross(f2_prime).abs() < EPS_POW_3_4 * deriv_scale_sq;
-    // Overflow-free tangential uncertainty `sqrt(2 * min_radius * linear_tolerance)` so small
-    // arcs far from the origin never accept near-misses larger than their own radius.
-    let final_tol = if is_tangent {
-        (core::f64::consts::SQRT_2 * min_radius.sqrt() * linear_tolerance.sqrt())
-            .max(linear_tolerance)
-    } else {
-        linear_tolerance
-    };
-    if (p1 - p2).length() <= final_tol {
-        Some((t, u))
+    if (p1 - p2).length().to_f64() <= linear_tolerance {
+        Some((t_dd.to_f64(), u_dd.to_f64()))
     } else {
         None
     }
+}
+
+/// Refines a closest-point seed `t_seed ∈ [0, 1]` on `exact` to fixed endpoint `target` in
+/// ~106-bit [`DoubleDouble`] via up to 4 monotone 1D Gauss–Newton steps and returns `Some(t)` if
+/// `|exact(t) - target| <= tol`.
+///
+/// Keeping `target` pinned (rather than running unconstrained 2D `polish_curve_pair_generic`)
+/// prevents a distant endpoint whose angle happens to lie inside a near-full `2π - δ` arc from
+/// sliding across the ellipse and fabricating an unconverged duplicate crossing.
+fn project_endpoint_onto_arc(
+    exact: &DoubleDoubleArc,
+    target: Vec2<DoubleDouble>,
+    t_seed: f64,
+    tol: f64,
+) -> Option<f64> {
+    let mut t = DoubleDouble::from_f64(t_seed.clamp(0.0, 1.0));
+    let mut best_t = t;
+    let (mut pos, mut deriv) = exact.sample_and_derivative(t);
+    let mut best_err = (pos - target).length();
+    for _ in 0..4 {
+        let deriv_sq = deriv.square_length();
+        if deriv_sq == DoubleDouble::ZERO || !deriv_sq.is_finite() {
+            break;
+        }
+        let dt = (target - pos).dot(deriv) / deriv_sq;
+        if !dt.is_finite() {
+            break;
+        }
+        let next_t = (t + dt).clamp_unit();
+        let (next_pos, next_deriv) = exact.sample_and_derivative(next_t);
+        let next_err = (next_pos - target).length();
+        if next_err >= best_err {
+            break;
+        }
+        best_err = next_err;
+        best_t = next_t;
+        if (next_t - t).abs() <= DoubleDouble::EPSILON {
+            break;
+        }
+        t = next_t;
+        pos = next_pos;
+        deriv = next_deriv;
+    }
+    (best_err.to_f64() <= tol).then_some(best_t.to_f64())
 }
 
 /// Intersects two elliptical arcs by mapping `arc1` to the canonical unit circle and solving
@@ -838,8 +1297,8 @@ fn intersect_elliptical_arcs(
         exact2.radii.y * exact2.cos_phi,
     ));
 
-    let theta_mid = arc2.start_angle.radians + 0.5 * sweep2;
-    let (sin_m, cos_m) = DoubleDouble::unit_sin_cos(theta_mid);
+    let theta_mid = exact2.start_angle + exact2.sweep_angle.mul_pow2(0.5);
+    let (sin_m, cos_m) = theta_mid.sin_cos();
     let u_mid = u_axis.scale(cos_m) + v_axis.scale(sin_m);
     let v_mid = v_axis.scale(cos_m) - u_axis.scale(sin_m);
 
@@ -872,92 +1331,239 @@ fn intersect_elliptical_arcs(
         return smallvec![];
     }
 
-    let t2_margin = (to_unit1.angle_snap_radians() / sweep2.abs()).min(0.5);
+    const WEIERSTRASS_POLE_MARGIN: f64 = 1e-3;
+    let arc2_world_scale =
+        arc2.center.x.abs().max(arc2.center.y.abs()) + arc2.radii.x.abs().max(arc2.radii.y.abs());
+    let pair_angle_snap = (2.0 * to_unit1.world_scale_roundoff(arc2_world_scale)).sqrt();
+    let t2_margin = (pair_angle_snap / sweep2.abs()).min(0.5);
     let half_alpha_max = (0.25 + 0.5 * t2_margin) * sweep2.abs();
-    let s_roots = if half_alpha_max < core::f64::consts::FRAC_PI_2 - 1e-3 {
-        let s_bound = DoubleDouble::from_f64(half_alpha_max.tan() + SQRT_EPSILON);
-        solve_quartic_on(q4, q3, q2, q1, q0, -s_bound, s_bound)
-    } else {
-        solve_quartic(q4, q3, q2, q1, q0)
-    };
+    let (s_roots, s_extrema) =
+        if half_alpha_max < core::f64::consts::FRAC_PI_2 - WEIERSTRASS_POLE_MARGIN {
+            let s_bound = DoubleDouble::from_f64(half_alpha_max.tan() + SQRT_EPSILON);
+            (
+                solve_quartic_on(q4, q3, q2, q1, q0, -s_bound, s_bound),
+                solve_cubic_on(
+                    q4.mul_pow2(4.0),
+                    q3.mul_f64(3.0),
+                    q2.mul_pow2(2.0),
+                    q1,
+                    -s_bound,
+                    s_bound,
+                ),
+            )
+        } else {
+            (
+                solve_quartic(q4, q3, q2, q1, q0),
+                solve_cubic(q4.mul_pow2(4.0), q3.mul_f64(3.0), q2.mul_pow2(2.0), q1),
+            )
+        };
+
+    // Include non-crossing local extrema (`Q(s)` and `Q''(s)` not strictly opposite in sign) so
+    // an `f64`-quantized grazing contact pushed off zero by `O(ULP · coord_scale / min_radius)`
+    // (orders of magnitude above `DoubleDouble::NORMALIZED_ZERO_TOL`) is still verified against
+    // `linear_tolerance` by `refine_arc_arc`.
+    let q4_12 = q4.mul_f64(12.0);
+    let q3_6 = q3.mul_f64(6.0);
+    let q2_2 = q2.mul_pow2(2.0);
+    let non_crossing_extrema = s_extrema.into_iter().filter(|&s| {
+        let q_val = q4
+            .mul_add(s, q3)
+            .mul_add(s, q2)
+            .mul_add(s, q1)
+            .mul_add(s, q0);
+        let q_dd = q4_12.mul_add(s, q3_6).mul_add(s, q2_2);
+        (q_val >= DoubleDouble::ZERO && q_dd >= DoubleDouble::ZERO)
+            || (q_val <= DoubleDouble::ZERO && q_dd <= DoubleDouble::ZERO)
+    });
 
     let mut candidate_t2 = SmallVec::<[f64; 6]>::new();
-    for s in s_roots {
+    for s in s_roots.into_iter().chain(non_crossing_extrema) {
         let alpha = 2.0 * s.to_f64().atan();
         let t2 = 0.5 + alpha / sweep2;
         if (-t2_margin..=1.0 + t2_margin).contains(&t2) {
             candidate_t2.push(t2.clamp(0.0, 1.0));
         }
     }
-    // Check the s = ±∞ Weierstrass pole (alpha = ±π) for full-turn arcs when q4 drops below
-    // `solve_quartic`'s leading-coefficient threshold.
-    if sweep2.abs() >= TAU - SQRT_EPSILON
-        && q4.abs() <= <DoubleDouble as Scalar>::DEGENERATE_COEFF_TOL * q_max
-    {
-        let p0 = to_unit1.map_coords(Vec2::from_point(arc2.sample(0.0)));
-        let p1 = to_unit1.map_coords(Vec2::from_point(arc2.sample(1.0)));
-        let err0 = p0.unit_circle_residual().abs();
-        let err1 = p1.unit_circle_residual().abs();
-        candidate_t2.push(if err0 <= err1 { 0.0 } else { 1.0 });
-    }
-
     let mut hits = SmallVec::<[(f64, f64); 3]>::new();
     for seed_t2 in candidate_t2 {
-        let pt = arc2.sample(seed_t2);
-        if let Some(seed_t1) = to_unit1.world_point_to_param(pt)
-            && let Some(refined) = refine_arc_arc(&arc1, &arc2, seed_t1, seed_t2)
+        let pt = exact2.sample(DoubleDouble::from_f64(seed_t2));
+        if let Some(seed_t1) =
+            to_unit1.unit_point_to_param_with_snap(to_unit1.map_coords(pt), pair_angle_snap)
+            && let Some(refined) = refine_arc_arc(exact1, exact2, seed_t1, seed_t2)
         {
             hits.push(refined);
         }
     }
 
-    clean_intersections(hits)
+    // Also check both arcs' exact endpoints `{0.0, 1.0}` directly (pinning the endpoint fixed)
+    // so grazing contacts or roots near the `s = ±∞` Weierstrass pole (where `(1 + s^2)^2`
+    // amplification hides a tiny negative radial roundoff dip on a nearly-full arc) are never
+    // dropped. Each endpoint is checked against only the *other* arc's center drift so a
+    // near-full arc's own `1 / sin(sweep / 2)` center uncertainty cannot absorb its opposite
+    // endpoint as a false positive.
+    let min_r1 = arc1.radii.x.abs().min(arc1.radii.y.abs());
+    let min_r2 = arc2.radii.x.abs().min(arc2.radii.y.abs());
+    let min_radius = min_r1.min(min_r2);
+    let max_r1 = arc1.radii.x.abs().max(arc1.radii.y.abs());
+    let max_r2 = arc2.radii.x.abs().max(arc2.radii.y.abs());
+    let global_coord_scale = max_r1
+        .max(max_r2)
+        .max(arc1.center.x.abs())
+        .max(arc1.center.y.abs())
+        .max(arc2.center.x.abs())
+        .max(arc2.center.y.abs());
+    let dd_roundoff = DoubleDouble::EPSILON.mul_pow2(64.0).to_f64() * global_coord_scale;
+    for u_end in [0.0, 1.0] {
+        let pt = exact2.sample(DoubleDouble::from_f64(u_end));
+        let mapped = to_unit1.map_coords(pt);
+        let local_scale = pt.x.abs().max(pt.y.abs()).to_f64();
+        let ep_tol = (PAIR_ROUNDOFF_EPSILON * local_scale).max(dd_roundoff).max(
+            svg_arc_center_roundoff(&arc1, local_scale.max(max_r1))
+                .min(MAX_ROUNDOFF_FRACTION * min_radius),
+        );
+        // Exact operator-norm lower bound: for every point `q` on ellipse 1 (`|M(q - c1)| = 1`),
+        // `|pt - q| >= min_r1 * ||M(pt - c1)| - 1|`.
+        if min_r1 * (mapped.length() - DoubleDouble::ONE).abs().to_f64() <= 2.0 * ep_tol
+            && let Some(seed_t1) = to_unit1.unit_point_to_param_with_snap(mapped, pair_angle_snap)
+            && let Some(t1) = project_endpoint_onto_arc(exact1, pt, seed_t1, ep_tol)
+        {
+            hits.push((t1, u_end));
+        }
+    }
+    let to_unit2 = UnitCircleFrame::from_arc(exact2);
+    let arc1_world_scale =
+        arc1.center.x.abs().max(arc1.center.y.abs()) + arc1.radii.x.abs().max(arc1.radii.y.abs());
+    let snap_on_2 = (2.0 * to_unit2.world_scale_roundoff(arc1_world_scale)).sqrt();
+    for t_end in [0.0, 1.0] {
+        let pt = exact1.sample(DoubleDouble::from_f64(t_end));
+        let mapped = to_unit2.map_coords(pt);
+        let local_scale = pt.x.abs().max(pt.y.abs()).to_f64();
+        let ep_tol = (PAIR_ROUNDOFF_EPSILON * local_scale).max(dd_roundoff).max(
+            svg_arc_center_roundoff(&arc2, local_scale.max(max_r2))
+                .min(MAX_ROUNDOFF_FRACTION * min_radius),
+        );
+        if min_r2 * (mapped.length() - DoubleDouble::ONE).abs().to_f64() <= 2.0 * ep_tol
+            && let Some(seed_t2) = to_unit2.unit_point_to_param_with_snap(mapped, snap_on_2)
+            && let Some(t2) = project_endpoint_onto_arc(exact2, pt, seed_t2, ep_tol)
+        {
+            hits.push((t_end, t2));
+        }
+    }
+
+    enforce_bezout_bound(&arc1, &arc2, clean_intersections(hits), 4)
+}
+
+/// Strict total lexicographic order on [`SvgArc`] parameters, used to break exact conditioning
+/// ties canonically so `a.intersections(&b) == swap(b.intersections(&a))`.
+fn cmp_svg_arc(lhs: &SvgArc, rhs: &SvgArc) -> core::cmp::Ordering {
+    lhs.from
+        .x
+        .total_cmp(&rhs.from.x)
+        .then_with(|| lhs.from.y.total_cmp(&rhs.from.y))
+        .then_with(|| lhs.to.x.total_cmp(&rhs.to.x))
+        .then_with(|| lhs.to.y.total_cmp(&rhs.to.y))
+        .then_with(|| lhs.radii.x.total_cmp(&rhs.radii.x))
+        .then_with(|| lhs.radii.y.total_cmp(&rhs.radii.y))
+        .then_with(|| lhs.x_rotation.radians.total_cmp(&rhs.x_rotation.radians))
+        .then_with(|| lhs.flags.large_arc.cmp(&rhs.flags.large_arc))
+        .then_with(|| lhs.flags.sweep.cmp(&rhs.flags.sweep))
 }
 
 impl Intersections<SvgArc> for SvgArc {
     fn intersections(&self, rhs: &SvgArc) -> SmallVec<[(f64, f64); 3]> {
-        match (self.is_straight_line(), rhs.is_straight_line()) {
-            (true, true) => {
-                return LineSegment {
-                    from: self.from,
-                    to: self.to,
-                }
-                .intersections(&LineSegment {
-                    from: rhs.from,
-                    to: rhs.to,
-                });
+        if !self.is_straight_line() && !rhs.is_straight_line() {
+            let b1 = self.fast_bounding_box();
+            let b2 = rhs.fast_bounding_box();
+            let coord_scale = b1
+                .min
+                .x
+                .abs()
+                .max(b1.max.x.abs())
+                .max(b1.min.y.abs())
+                .max(b1.max.y.abs())
+                .max(b2.min.x.abs())
+                .max(b2.max.x.abs())
+                .max(b2.min.y.abs())
+                .max(b2.max.y.abs());
+            let r_bound = self
+                .radii
+                .x
+                .abs()
+                .max(self.radii.y.abs())
+                .max(rhs.radii.x.abs())
+                .max(rhs.radii.y.abs())
+                .max(0.5 * b1.width().max(b1.height()))
+                .max(0.5 * b2.width().max(b2.height()));
+            let margin =
+                (MAX_ROUNDOFF_FRACTION * r_bound).max(2.0 * PAIR_ROUNDOFF_EPSILON * coord_scale);
+            if margin.is_finite() && !b1.intersects_with_margin(&b2, margin) {
+                return smallvec![];
             }
-            (true, false) => {
-                return rhs
-                    .intersections(&LineSegment {
-                        from: self.from,
-                        to: self.to,
-                    })
+        }
+        let (frame1, frame2) = match (classify_svg_arc_frame(self), classify_svg_arc_frame(rhs)) {
+            (ArcFrameGeometry::Degenerate, _) | (_, ArcFrameGeometry::Degenerate) => {
+                return smallvec![];
+            }
+            (
+                ArcFrameGeometry::Chord {
+                    seg: s1,
+                    explicit_line: e1,
+                },
+                ArcFrameGeometry::Chord {
+                    seg: s2,
+                    explicit_line: e2,
+                },
+            ) => {
+                let hits = s1.intersections(&s2);
+                // Two non-explicit zero-sagitta arcs follow the coincident-curve contract (`[]` on
+                // collinear overlap, uniquely indicated by `Line × Line` returning 2 endpoints);
+                // explicit straight-line `SvgArc`s match `SvgArc × LineSegment`.
+                return if !e1 && !e2 && hits.len() == 2 {
+                    smallvec![]
+                } else {
+                    hits
+                };
+            }
+            (ArcFrameGeometry::Chord { seg, .. }, ArcFrameGeometry::Frame(frame2)) => {
+                if frame_disjoint_from_hull(&frame2, rhs, &[seg.from, seg.to], true) {
+                    return smallvec![];
+                }
+                let exact2 = frame2.into_double_double_arc(*rhs);
+                let sweep2 = exact2.sweep_angle.to_f64();
+                if !sweep2.is_finite() {
+                    return smallvec![];
+                }
+                if sweep2.abs() < SQRT_EPSILON {
+                    return seg.intersections(&rhs.baseline());
+                }
+                let to_unit = UnitCircleFrame::from_arc(&exact2);
+                return clean_intersections(to_unit.intersect_world_line(&seg))
                     .into_iter()
                     .map(|(u, t)| (t, u))
                     .collect();
             }
-            (false, true) => {
-                return self.intersections(&LineSegment {
-                    from: rhs.from,
-                    to: rhs.to,
-                });
+            (ArcFrameGeometry::Frame(frame1), ArcFrameGeometry::Chord { seg, .. }) => {
+                if frame_disjoint_from_hull(&frame1, self, &[seg.from, seg.to], true) {
+                    return smallvec![];
+                }
+                let exact1 = frame1.into_double_double_arc(*self);
+                let sweep1 = exact1.sweep_angle.to_f64();
+                if !sweep1.is_finite() {
+                    return smallvec![];
+                }
+                if sweep1.abs() < SQRT_EPSILON {
+                    return self.baseline().intersections(&seg);
+                }
+                let to_unit = UnitCircleFrame::from_arc(&exact1);
+                return clean_intersections(to_unit.intersect_world_line(&seg));
             }
-            (false, false) => {}
-        }
+            (ArcFrameGeometry::Frame(f1), ArcFrameGeometry::Frame(f2)) => (f1, f2),
+        };
 
-        let exact1 = self.to_double_double_arc();
-        let exact2 = rhs.to_double_double_arc();
-        let arc1 = exact1.to_arc();
-        let arc2 = exact2.to_arc();
-
-        if arc1.sweep_angle.radians == 0.0 || arc2.sweep_angle.radians == 0.0 {
-            return smallvec![];
-        }
-
-        // Fast AABB rejection (padded for SVG F.6.5 near-semicircle center drift).
-        let b1 = arc1.bounding_box();
-        let b2 = arc2.bounding_box();
+        // Trig-free AABB rejection (padded for SVG F.6.5 near-semicircle center drift) before
+        // paying for 4 `DoubleDouble::atan2` calls.
+        let b1 = frame1.bounding_box(*self);
+        let b2 = frame2.bounding_box(*rhs);
         let coord_scale = b1
             .min
             .x
@@ -969,15 +1575,16 @@ impl Intersections<SvgArc> for SvgArc {
             .max(b2.max.x.abs())
             .max(b2.min.y.abs())
             .max(b2.max.y.abs());
-        let r_scale = arc1
+        let r_scale = frame1
             .radii
             .x
             .abs()
-            .max(arc1.radii.y.abs())
-            .max(arc2.radii.x.abs())
-            .max(arc2.radii.y.abs());
-        let center_drift = svg_arc_center_roundoff(&arc1, coord_scale)
-            .max(svg_arc_center_roundoff(&arc2, coord_scale));
+            .max(frame1.radii.y.abs())
+            .max(frame2.radii.x.abs())
+            .max(frame2.radii.y.abs())
+            .to_f64();
+        let center_drift = frame_center_roundoff(&frame1, coord_scale)
+            .max(frame_center_roundoff(&frame2, coord_scale));
         let margin = (2.0 * center_drift)
             .min(MAX_ROUNDOFF_FRACTION * r_scale)
             .max(PAIR_ROUNDOFF_EPSILON * coord_scale);
@@ -985,21 +1592,66 @@ impl Intersections<SvgArc> for SvgArc {
             return smallvec![];
         }
 
+        let exact1 = frame1.into_double_double_arc(*self);
+        let exact2 = frame2.into_double_double_arc(*rhs);
+        let sweep1 = exact1.sweep_angle.to_f64();
+        let sweep2 = exact2.sweep_angle.to_f64();
+        if !sweep1.is_finite() || !sweep2.is_finite() {
+            return smallvec![];
+        }
+        let c1_chord = sweep1.abs() < SQRT_EPSILON;
+        let c2_chord = sweep2.abs() < SQRT_EPSILON;
+        match (c1_chord, c2_chord) {
+            (true, true) => {
+                let hits = self.baseline().intersections(&rhs.baseline());
+                return if hits.len() == 2 { smallvec![] } else { hits };
+            }
+            (true, false) => {
+                let to_unit = UnitCircleFrame::from_arc(&exact2);
+                return clean_intersections(to_unit.intersect_world_line(&self.baseline()))
+                    .into_iter()
+                    .map(|(u, t)| (t, u))
+                    .collect();
+            }
+            (false, true) => {
+                let to_unit = UnitCircleFrame::from_arc(&exact1);
+                return clean_intersections(to_unit.intersect_world_line(&rhs.baseline()));
+            }
+            (false, false) => {}
+        }
+        let arc1 = exact1.to_arc();
+        let arc2 = exact2.to_arc();
+
         if arc1.is_circular() && arc2.is_circular() {
-            return intersect_circles(&exact1, &exact2);
+            let rhs_first = match arc1.radii.x.abs().total_cmp(&arc2.radii.x.abs()) {
+                core::cmp::Ordering::Less => true,
+                core::cmp::Ordering::Greater => false,
+                core::cmp::Ordering::Equal => cmp_svg_arc(self, rhs).is_lt(),
+            };
+            return if rhs_first {
+                intersect_circles(&exact2, &exact1)
+                    .into_iter()
+                    .map(|(t2, t1)| (t1, t2))
+                    .collect()
+            } else {
+                intersect_circles(&exact1, &exact2)
+            };
         }
 
         // Map the better-conditioned (less eccentric) ellipse to the canonical unit circle
-        // so high-aspect-ratio ellipses don't stretch the quartic coefficients unnecessarily.
+        // so high-aspect-ratio ellipses don't stretch the quartic coefficients unnecessarily,
+        // breaking exact eccentricity ties canonically so `a ∩ b == swap(b ∩ a)` holds identically.
         let min1 = arc1.radii.x.abs().min(arc1.radii.y.abs());
         let max1 = arc1.radii.x.abs().max(arc1.radii.y.abs());
         let min2 = arc2.radii.x.abs().min(arc2.radii.y.abs());
         let max2 = arc2.radii.x.abs().max(arc2.radii.y.abs());
-        if min1 == 0.0 || min2 == 0.0 {
-            return smallvec![];
-        }
 
-        if max2 / min2 < max1 / min1 {
+        let rhs_first = match (max2 / min2).total_cmp(&(max1 / min1)) {
+            core::cmp::Ordering::Less => true,
+            core::cmp::Ordering::Greater => false,
+            core::cmp::Ordering::Equal => cmp_svg_arc(self, rhs).is_lt(),
+        };
+        if rhs_first {
             intersect_elliptical_arcs(&exact2, &exact1)
                 .into_iter()
                 .map(|(t2, t1)| (t1, t2))
@@ -1012,10 +1664,12 @@ impl Intersections<SvgArc> for SvgArc {
 
 #[cfg(test)]
 mod tests {
+    use core::f64::consts::TAU;
+
     use super::*;
     use crate::geom::{
         curves::ArcFlags,
-        primitives::{Transform, point, vector},
+        primitives::{Angle, Transform, point, vector},
         traits::Transformable,
     };
 

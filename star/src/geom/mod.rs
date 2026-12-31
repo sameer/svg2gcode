@@ -11,6 +11,15 @@
 //!   (Bézier–Bézier), degree-6/Weierstrass polynomial solving (arc–Bézier / arc–arc), and
 //!   closed-form line intersections.
 
+#![warn(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::float_cmp_const,
+    clippy::imprecise_flops,
+    clippy::lossy_float_literal
+)]
+
 pub mod curves;
 pub mod flatten;
 pub mod intersect;
@@ -54,7 +63,10 @@ mod tests {
 
     use crate::geom::{
         curves::SignedArea,
-        flatten::{ArcOrLineSegment, Flatten, FlattenWithArcs, tests::max_polyline_deviation},
+        flatten::{
+            ArcOrLineSegment, Flatten, FlattenWithArcs, approx_max_deviation_with_ts,
+            tests::max_polyline_deviation,
+        },
         primitives::{Box2D, Point, Transform},
         test_generators::{
             coord, cubic_bezier, line_segment, open_cubic_bezier, quadratic_bezier, svg_arc,
@@ -128,7 +140,7 @@ mod tests {
         );
     }
 
-    fn check_arc_flatten_scaling<C: FlattenWithArcs + core::fmt::Debug>(
+    fn check_arc_flatten_scaling<C: FlattenWithArcs + ParamCurve + core::fmt::Debug>(
         orig: &C,
         scaled: &C,
         from_s: Point,
@@ -145,12 +157,12 @@ mod tests {
             "flattened_with_arcs returned empty at s={scale:e} for {orig:?}"
         );
         let seg_from = |seg: &ArcOrLineSegment| match seg {
-            ArcOrLineSegment::Arc(a) => a.from,
-            ArcOrLineSegment::Line(l) => l.from,
+            ArcOrLineSegment::Arc(a) => a.start(),
+            ArcOrLineSegment::Line(l) => l.start(),
         };
         let seg_to = |seg: &ArcOrLineSegment| match seg {
-            ArcOrLineSegment::Arc(a) => a.to,
-            ArcOrLineSegment::Line(l) => l.to,
+            ArcOrLineSegment::Arc(a) => a.end(),
+            ArcOrLineSegment::Line(l) => l.end(),
         };
         let eps = 1e-6 * scale * 30.0;
         let first = segs_s.first().unwrap();
@@ -167,6 +179,12 @@ mod tests {
                 );
             }
         }
+        let dev = approx_max_deviation_with_ts(scaled, &segs_s, &[]);
+        assert!(
+            dev <= scale * tol * (1.0 + 1e-4) + 1e-9 * scale * 30.0,
+            "flattened_with_arcs Hausdorff deviation {dev:e} > {:e} at s={scale:e} for {orig:?}",
+            scale * tol
+        );
         assert!(
             segs_s.len() <= segs0.len().saturating_mul(2) + 8
                 && segs0.len() <= segs_s.len().saturating_mul(2) + 8,
@@ -178,15 +196,33 @@ mod tests {
 
     #[hegel::test]
     fn curve_ops_are_scale_invariant(tc: TestCase) {
-        let exp = tc.draw(coord(-6.0, 6.0));
-        let scale = 10.0_f64.powf(exp);
-        if exp < -2.0 {
-            tc.event("scale/micro");
-        } else if exp > 2.0 {
-            tc.event("scale/macro");
-        } else {
-            tc.event("scale/unit");
-        }
+        use hegel::generators as gs;
+
+        // Mix continuous decimal scales (`10^-6..10^6`) with exact power-of-2 scales spanning
+        // `2^-332..2^332` (`~1e-100..1e100`), testing scale invariance across 200 orders of
+        // magnitude without mantissa rounding.
+        let scale = match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+            0 => {
+                let exp = tc.draw(coord(-6.0, 6.0));
+                tc.event("scale/decimal_mid");
+                10.0_f64.powf(exp)
+            }
+            1 => {
+                tc.event("scale/pow2_extreme_small");
+                let k = tc.draw(gs::integers::<i32>().min_value(-332).max_value(-30));
+                2.0_f64.powi(k)
+            }
+            2 => {
+                tc.event("scale/pow2_extreme_large");
+                let k = tc.draw(gs::integers::<i32>().min_value(30).max_value(332));
+                2.0_f64.powi(k)
+            }
+            _ => {
+                tc.event("scale/pow2_mid");
+                let k = tc.draw(gs::integers::<i32>().min_value(-30).max_value(30));
+                2.0_f64.powi(k)
+            }
+        };
         let scale_tf = Transform::scale(scale, scale);
         let tol = tc.draw(coord(1e-3, 1.0));
 
@@ -256,16 +292,51 @@ mod tests {
         };
         let valid_arc = valid_svg_arc.to_arc();
 
+        let assert_finite_pts = |pts: &[Point], end: Point| {
+            assert!(!pts.is_empty() && pts.len() <= 8, "bad-tol pts={pts:?}");
+            assert!(pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+            assert_eq!(pts.last().copied(), Some(end));
+        };
+        let assert_finite_segs = |segs: &[ArcOrLineSegment]| {
+            assert!(segs.len() <= 8, "bad-tol segs={segs:?}");
+            for s in segs {
+                match s {
+                    ArcOrLineSegment::Arc(a) => {
+                        assert!(
+                            a.from.x.is_finite() && a.to.x.is_finite() && a.radii.x.is_finite()
+                        );
+                    }
+                    ArcOrLineSegment::Line(l) => {
+                        assert!(l.from.x.is_finite() && l.to.x.is_finite());
+                    }
+                }
+            }
+        };
         for tol in bad_tols {
-            let _ = black_box(Flatten::flattened(&valid_quad, tol));
-            let _ = black_box(Flatten::flattened(&valid_cubic, tol));
-            let _ = black_box(Flatten::flattened(&valid_arc, tol));
-            let _ = black_box(Flatten::flattened(&valid_svg_arc, tol));
-            let _ = black_box(FlattenWithArcs::flattened(&valid_quad, tol));
-            let _ = black_box(FlattenWithArcs::flattened(&valid_cubic, tol));
-            let _ = black_box(FlattenWithArcs::flattened(&valid_arc, tol));
-            let _ = black_box(FlattenWithArcs::flattened(&valid_svg_arc, tol));
+            assert_finite_pts(&Flatten::flattened(&valid_quad, tol), valid_quad.end());
+            assert_finite_pts(&Flatten::flattened(&valid_cubic, tol), valid_cubic.end());
+            assert_finite_pts(&Flatten::flattened(&valid_arc, tol), valid_arc.end());
+            assert_finite_pts(
+                &Flatten::flattened(&valid_svg_arc, tol),
+                valid_svg_arc.end(),
+            );
+            assert_finite_segs(&FlattenWithArcs::flattened(&valid_quad, tol));
+            assert_finite_segs(&FlattenWithArcs::flattened(&valid_cubic, tol));
+            assert_finite_segs(&FlattenWithArcs::flattened(&valid_arc, tol));
+            assert_finite_segs(&FlattenWithArcs::flattened(&valid_svg_arc, tol));
         }
+
+        // Non-positive tolerance on a `>= π` full-turn `Arc` falls back cleanly without splitting.
+        let full_arc = Arc {
+            sweep_angle: Angle::radians(core::f64::consts::TAU),
+            ..valid_arc
+        };
+        assert_finite_segs(&FlattenWithArcs::flattened(&full_arc, 0.0));
+        let semi_arc = Arc {
+            sweep_angle: Angle::radians(core::f64::consts::PI),
+            ..valid_arc
+        };
+        assert_finite_segs(&FlattenWithArcs::flattened(&semi_arc, -1.0));
 
         // Sub-ULP tolerances on huge coordinates must terminate cleanly without exploding.
         let huge_quad = valid_quad.transformed(&Transform::scale(1e12, 1e12));
@@ -311,20 +382,20 @@ mod tests {
                 x_rotation: Angle::radians(bad),
             };
 
-            let _ = black_box(Flatten::flattened(&quad, 0.01));
-            let _ = black_box(Flatten::flattened(&cubic, 0.01));
-            let _ = black_box(Flatten::flattened(&arc, 0.01));
-            let _ = black_box(Flatten::flattened(&svg_arc, 0.01));
-            let _ = black_box(FlattenWithArcs::flattened(&quad, 0.01));
-            let _ = black_box(FlattenWithArcs::flattened(&cubic, 0.01));
-            let _ = black_box(FlattenWithArcs::flattened(&arc, 0.01));
-            let _ = black_box(FlattenWithArcs::flattened(&svg_arc, 0.01));
+            assert!(Flatten::flattened(&quad, 0.01).len() <= 4);
+            assert!(Flatten::flattened(&cubic, 0.01).len() <= 4);
+            assert!(Flatten::flattened(&arc, 0.01).len() <= 4);
+            assert!(Flatten::flattened(&svg_arc, 0.01).len() <= 4);
+            assert_eq!(FlattenWithArcs::flattened(&quad, 0.01), Vec::new());
+            assert_eq!(FlattenWithArcs::flattened(&cubic, 0.01), Vec::new());
+            assert_eq!(FlattenWithArcs::flattened(&arc, 0.01), Vec::new());
+            assert_eq!(FlattenWithArcs::flattened(&svg_arc, 0.01), Vec::new());
 
             let _ = black_box(line.bounding_box());
             let _ = black_box(quad.bounding_box());
             let _ = black_box(cubic.bounding_box());
-            let _ = black_box(cubic.inflections());
-            let _ = black_box(cubic.self_intersection());
+            assert!(cubic.inflections().is_empty());
+            assert!(cubic.self_intersection().is_none());
             let _ = black_box(svg_arc.bounding_box());
             let _ = black_box(line.signed_area());
             let _ = black_box(quad.signed_area());
@@ -332,16 +403,86 @@ mod tests {
             let _ = black_box(svg_arc.signed_area());
             let _ = black_box(svg_arc.to_arc());
 
-            let _ = black_box(line.intersections(&line));
-            let _ = black_box(quad.intersections(&quad));
-            let _ = black_box(cubic.intersections(&cubic));
-            let _ = black_box(cubic.intersections(&line));
-            let _ = black_box(svg_arc.intersections(&svg_arc));
-            let _ = black_box(svg_arc.intersections(&cubic));
-            let _ = black_box(svg_arc.intersections(&line));
+            assert!(line.intersections(&line).is_empty());
+            assert!(quad.intersections(&quad).is_empty());
+            assert!(cubic.intersections(&cubic).is_empty());
+            assert!(cubic.intersections(&line).is_empty());
+            assert!(svg_arc.intersections(&svg_arc).is_empty());
+            assert!(svg_arc.intersections(&cubic).is_empty());
+            assert!(svg_arc.intersections(&line).is_empty());
 
             let tf = Transform::new(bad, 0.0, 0.0, 1.0, 0.0, 0.0);
             assert!(tf.inverse().is_none());
         }
+
+        // Extreme-magnitude finite overflow/underflow regimes across `SvgArc`, `Transform`, and flattening.
+        let overflow_arc = SvgArc {
+            from: point(0.0, 0.0),
+            to: point(1e308, 1e308),
+            radii: vector(1e250, 1.0),
+            x_rotation: Angle::zero(),
+            flags: ArcFlags::default(),
+        };
+        assert_eq!(overflow_arc.to_arc().radii, Vector::zero());
+        assert_eq!(
+            FlattenWithArcs::flattened(&overflow_arc, 0.01),
+            vec![ArcOrLineSegment::Line(overflow_arc.baseline())]
+        );
+        let tiny_tf = Transform::scale(1e-310, 1e-310);
+        assert!(tiny_tf.inverse().is_none());
+        let sub_arc = valid_svg_arc.transformed(&tiny_tf);
+        assert!(sub_arc.radii.x.is_finite() && sub_arc.radii.y.is_finite());
+        let huge_tf = Transform::scale(1e200, 1e200);
+        let huge_inv = huge_tf
+            .inverse()
+            .expect("extreme power-of-two rescaled inverse must succeed");
+        assert!((huge_inv.m11 - 1e-200).abs() <= 1e-215 && (huge_inv.m22 - 1e-200).abs() <= 1e-215);
+        // Singular at overflow scale (`det` would overflow before rescaling, still singular after).
+        assert!(
+            Transform::new(1e200, 1e200, 1e200, 1e200, 0.0, 0.0)
+                .inverse()
+                .is_none()
+        );
+        // Finite `det = 1e-200` and `inv_det = 1e200` whose inverted translation overflows `f64::MAX`.
+        let pan_overflow_tf = Transform::new(1e-100, 0.0, 0.0, 1e-100, 1e250, 0.0);
+        assert!(pan_overflow_tf.inverse().is_none());
+        // Finite `-1e308..+1e308` overflow-extent curves and subnormal `1e-160` cubic.
+        let ext_quad = QuadraticBezierSegment {
+            from: point(-1e308, -1e308),
+            ctrl: point(1e308, 1e308),
+            to: point(1e308, -1e308),
+        };
+        assert_eq!(FlattenWithArcs::flattened(&ext_quad, 1.0), Vec::new());
+        let ext_cubic = CubicBezierSegment {
+            from: point(-1e308, -1e308),
+            ctrl1: point(1e308, 1e308),
+            ctrl2: point(-1e308, 1e308),
+            to: point(1e308, -1e308),
+        };
+        assert_eq!(FlattenWithArcs::flattened(&ext_cubic, 1.0), Vec::new());
+        let ext_arc_oob = Arc {
+            center: point(1e308, 0.0),
+            radii: vector(1e308, 1e307),
+            start_angle: Angle::zero(),
+            sweep_angle: Angle::radians(1.0),
+            x_rotation: Angle::zero(),
+        };
+        assert_eq!(FlattenWithArcs::flattened(&ext_arc_oob, 1.0), Vec::new());
+        let ext_arc_chord = Arc {
+            center: point(0.0, 0.0),
+            radii: vector(1e308, 1e307),
+            start_angle: Angle::radians(-1.2),
+            sweep_angle: Angle::radians(2.4),
+            x_rotation: Angle::zero(),
+        };
+        let ext_arc_segs = FlattenWithArcs::flattened(&ext_arc_chord, 1e306);
+        assert!(ext_arc_segs.len() < 10_000);
+        assert!(ext_arc_segs.iter().all(|s| match s {
+            ArcOrLineSegment::Arc(a) =>
+                a.from.x.is_finite() && a.to.x.is_finite() && a.radii.x.is_finite(),
+            ArcOrLineSegment::Line(l) => l.from.x.is_finite() && l.to.x.is_finite(),
+        }));
+        let subnormal_cubic = valid_cubic.transformed(&Transform::scale(1e-160, 1e-160));
+        assert!(subnormal_cubic.self_intersection().is_none());
     }
 }

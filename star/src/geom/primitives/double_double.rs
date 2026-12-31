@@ -14,7 +14,7 @@
 
 use core::{
     cmp::Ordering,
-    ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign},
+    ops::{Add, Div, Mul, MulAssign, Neg, Sub},
 };
 
 /// Error-free transformation `a + b = hi + lo` assuming `|a| >= |b|` (Dekker `FastTwoSum`).
@@ -57,6 +57,21 @@ impl DoubleDouble {
     pub const ZERO: Self = Self { hi: 0.0, lo: 0.0 };
     pub const ONE: Self = Self { hi: 1.0, lo: 0.0 };
     pub const TWO: Self = Self { hi: 2.0, lo: 0.0 };
+    /// `π` to ~106 bits (`|π - (hi + lo)| ≈ 3e-33 < 0.1·ε_dd`).
+    pub const PI: Self = Self {
+        hi: core::f64::consts::PI,
+        lo: 1.224_646_799_147_353_2e-16,
+    };
+    /// `2π` to ~106 bits.
+    pub const TAU: Self = Self {
+        hi: core::f64::consts::TAU,
+        lo: 2.449_293_598_294_706_4e-16,
+    };
+    /// `π/2` to ~106 bits.
+    pub const FRAC_PI_2: Self = Self {
+        hi: core::f64::consts::FRAC_PI_2,
+        lo: 6.123_233_995_736_766e-17,
+    };
     /// Conservative effective unit roundoff scale for double-double (`2^-104 = 4·u² ≈ 4.93e-32`).
     pub const EPSILON: Self = Self::from_f64(f64::EPSILON * f64::EPSILON);
 
@@ -115,23 +130,62 @@ impl DoubleDouble {
         }
     }
 
-    /// Multiplies `self` by an `f64` scalar (Joldeș–Muller–Popescu 2017 Algorithm 9, `<= 2 u²`).
+    /// Adds an `f64` scalar to `self` (Joldeș–Muller–Popescu 2017 Algorithm 4, `<= 2 u²`).
     #[inline]
-    fn mul_f64(self, rhs: f64) -> Self {
-        if !self.is_finite() || !rhs.is_finite() {
-            return Self::from_f64(self.hi * rhs);
+    pub fn add_f64(self, rhs: f64) -> Self {
+        let s_hi = self.hi + rhs;
+        if !s_hi.is_finite() {
+            return Self::from_f64(s_hi);
         }
-        let p = two_prod(self.hi, rhs);
-        if !p.hi.is_finite() {
-            return Self::from_f64(p.hi);
-        }
-        let cl = self.lo.mul_add(rhs, p.lo);
-        let res = fast_two_sum(p.hi, cl);
-        if res.is_finite() {
+        debug_assert!(self.lo.is_finite());
+        let b_virt = s_hi - self.hi;
+        let a_virt = s_hi - b_virt;
+        let s_lo = (self.hi - a_virt) + (rhs - b_virt);
+        let res = fast_two_sum(s_hi, s_lo + self.lo);
+        if res.hi.is_finite() {
             res
         } else {
-            Self::from_f64(self.hi * rhs)
+            Self::from_f64(res.hi)
         }
+    }
+
+    /// Multiplies `self` by an `f64` scalar (Joldeș–Muller–Popescu 2017 Algorithm 9, `<= 2 u²`).
+    #[inline]
+    pub fn mul_f64(self, rhs: f64) -> Self {
+        let p_hi = self.hi * rhs;
+        if !p_hi.is_finite() {
+            return Self::from_f64(p_hi);
+        }
+        debug_assert!(self.lo.is_finite());
+        let p_lo = self.hi.mul_add(rhs, -p_hi);
+        let cl = self.lo.mul_add(rhs, p_lo);
+        let res = fast_two_sum(p_hi, cl);
+        if res.hi.is_finite() {
+            res
+        } else {
+            Self::from_f64(res.hi)
+        }
+    }
+
+    /// Unchecked JMP17 Algorithm 4 (`self + rhs`) for operands provably bounded far from overflow.
+    #[inline]
+    const fn add_f64_bounded(self, rhs: f64) -> Self {
+        let s = two_sum(self.hi, rhs);
+        let res = fast_two_sum(s.hi, s.lo + self.lo);
+        debug_assert!(res.hi.is_finite() && res.lo.is_finite());
+        res
+    }
+
+    /// Unchecked JMP17 Algorithm 12 (`self * rhs`) for operands provably bounded far from overflow.
+    #[inline]
+    fn mul_bounded(self, rhs: Self) -> Self {
+        let p = two_prod(self.hi, rhs.hi);
+        let tl0 = self.lo * rhs.lo;
+        let tl1 = self.hi.mul_add(rhs.lo, tl0);
+        let cl2 = self.lo.mul_add(rhs.hi, tl1);
+        let res = fast_two_sum(p.hi, p.lo + cl2);
+        debug_assert!(res.hi.is_finite() && res.lo.is_finite());
+        res
     }
 
     /// Exact integer-power-of-two scaling (no mantissa rounding unless subnormal/overflow).
@@ -165,15 +219,19 @@ impl DoubleDouble {
         } else if t == Self::ONE {
             other
         } else {
-            (Self::ONE - t) * self + t * other
+            (-t).add_f64(1.0) * self + t * other
         }
     }
 
     /// Double-double square root via one Newton step (`<= 3.33 u²`, `u = 2^-53`),
-    /// exact-scaled near `f64::MAX` to prevent `x * x` overflow.
+    /// exact-scaled near `f64::MAX` (to prevent `x * x` overflow) and below `2^-968`
+    /// (to prevent gradual underflow in `two_prod(x, x).lo`).
     #[inline]
     pub fn sqrt(self) -> Self {
         const QUARTER_MAX: f64 = f64::MAX * 0.25;
+        const TINY_THRESHOLD: f64 = f64::from_bits((1023 - 968) << 52); // 2^-968
+        const LIFT_SQRT: f64 = f64::from_bits((1023 + 128) << 52); // 2^128
+        const UNLIFT_SQRT: f64 = f64::from_bits((1023 - 64) << 52); // 2^-64
         if self.hi < 0.0 || (self.hi == 0.0 && self.lo < 0.0) {
             return Self::from_f64(f64::NAN);
         }
@@ -185,6 +243,9 @@ impl DoubleDouble {
         }
         if self.hi > QUARTER_MAX {
             return self.mul_pow2(0.25).sqrt().mul_pow2(2.0);
+        }
+        if self.hi < TINY_THRESHOLD {
+            return self.mul_pow2(LIFT_SQRT).sqrt().mul_pow2(UNLIFT_SQRT);
         }
         let x = self.hi.sqrt();
         let rem = self - two_prod(x, x);
@@ -201,11 +262,100 @@ impl DoubleDouble {
         if big.hi == 0.0 || !big.is_finite() {
             return big;
         }
+        if small.hi == 0.0 {
+            return big;
+        }
+        // Exact IEEE-754 power-of-two bounds where `big² + small²` cannot overflow `QUARTER_MAX`
+        // (`2^1022`) or underflow `lo` below `TINY_THRESHOLD` (`2^-968`), avoiding a division.
+        const SAFE_MIN: f64 = f64::from_bits((1023 - 480) << 52); // 2^-480
+        const SAFE_MAX: f64 = f64::from_bits((1023 + 500) << 52); // 2^500
+        if big.hi >= SAFE_MIN && big.hi <= SAFE_MAX {
+            return (big * big + small * small).sqrt();
+        }
         let r = small / big;
-        big * (Self::ONE + r * r).sqrt()
+        big * (r * r).add_f64(1.0).sqrt()
+    }
+
+    /// Divides `self` by a small positive integer `n`, using exact power-of-two scaling or
+    /// precomputed 108-bit reciprocals (`<= 5.25 u²`) for binomial denominators `C(d, k)` (`d <= 9`).
+    #[inline]
+    pub fn div_small_u32(self, n: u32) -> Self {
+        let inv = match n {
+            1 => return self,
+            2 => return self.mul_pow2(0.5),
+            4 => return self.mul_pow2(0.25),
+            8 => return self.mul_pow2(0.125),
+            3 => Self {
+                hi: 0.333_333_333_333_333_3,
+                lo: 1.850_371_707_708_594e-17,
+            },
+            5 => Self {
+                hi: 0.2,
+                lo: -1.110_223_024_625_156_6e-17,
+            },
+            6 => Self {
+                hi: 0.166_666_666_666_666_66,
+                lo: 9.251_858_538_542_97e-18,
+            },
+            7 => Self {
+                hi: 0.142_857_142_857_142_85,
+                lo: 7.930_164_461_608_26e-18,
+            },
+            9 => Self {
+                hi: 0.111_111_111_111_111_1,
+                lo: 6.167_905_692_361_980_4e-18,
+            },
+            10 => Self {
+                hi: 0.1,
+                lo: -5.551_115_123_125_783e-18,
+            },
+            15 => Self {
+                hi: 0.066_666_666_666_666_67,
+                lo: 9.251_858_538_542_971e-19,
+            },
+            20 => Self {
+                hi: 0.05,
+                lo: -2.775_557_561_562_891_5e-18,
+            },
+            21 => Self {
+                hi: 0.047_619_047_619_047_616,
+                lo: 2.643_388_153_869_42e-18,
+            },
+            28 => Self {
+                hi: 0.035_714_285_714_285_71,
+                lo: 1.982_541_115_402_065e-18,
+            },
+            35 => Self {
+                hi: 0.028_571_428_571_428_57,
+                lo: 8.921_435_019_309_293e-19,
+            },
+            36 => Self {
+                hi: 0.027_777_777_777_777_776,
+                lo: 1.541_976_423_090_495_1e-18,
+            },
+            56 => Self {
+                hi: 0.017_857_142_857_142_856,
+                lo: 9.912_705_577_010_326e-19,
+            },
+            70 => Self {
+                hi: 0.014_285_714_285_714_285,
+                lo: 4.460_717_509_654_646e-19,
+            },
+            84 => Self {
+                hi: 0.011_904_761_904_761_904,
+                lo: 6.608_470_384_673_55e-19,
+            },
+            126 => Self {
+                hi: 0.007_936_507_936_507_936,
+                lo: 4.405_646_923_115_7e-19,
+            },
+            _ => return self / Self::from_f64(f64::from(n)),
+        };
+        self * inv
     }
 
     /// Integer power via binary exponentiation (matching `f64::powi`, including `0^0 == 1`).
+    #[cfg(test)]
     #[inline]
     pub fn powi(self, exp: i32) -> Self {
         if exp == 0 {
@@ -226,6 +376,140 @@ impl DoubleDouble {
         if exp < 0 { Self::ONE / acc } else { acc }
     }
 
+    /// Exact 106-bit reciprocals `1 / ((2n)(2n + 1))` for `n = 1..=13` used in the Horner
+    /// Taylor evaluation of `sin(r)` on `|r| <= π/4`.
+    const SIN_TAYLOR_INV: [Self; 13] = [
+        // 1 / (2 * 3) = 1 / 6
+        Self {
+            hi: 0.166_666_666_666_666_66,
+            lo: 9.251_858_538_542_97e-18,
+        },
+        // 1 / (4 * 5) = 1 / 20
+        Self {
+            hi: 0.05,
+            lo: -2.775_557_561_562_891_5e-18,
+        },
+        // 1 / (6 * 7) = 1 / 42
+        Self {
+            hi: 0.023_809_523_809_523_808,
+            lo: 1.321_694_076_934_71e-18,
+        },
+        // 1 / (8 * 9) = 1 / 72
+        Self {
+            hi: 0.013_888_888_888_888_888,
+            lo: 7.709_882_115_452_476e-19,
+        },
+        // 1 / (10 * 11) = 1 / 110
+        Self {
+            hi: 0.009_090_909_090_909_09,
+            lo: 4.415_659_757_031_872e-19,
+        },
+        // 1 / (12 * 13) = 1 / 156
+        Self {
+            hi: 0.006_410_256_410_256_41,
+            lo: 2.224_004_456_380_521_7e-19,
+        },
+        // 1 / (14 * 15) = 1 / 210
+        Self {
+            hi: 0.004_761_904_761_904_762,
+            lo: -4.295_505_750_037_808e-19,
+        },
+        // 1 / (16 * 17) = 1 / 272
+        Self {
+            hi: 0.003_676_470_588_235_294,
+            lo: 5.102_127_870_520_021e-20,
+        },
+        // 1 / (18 * 19) = 1 / 342
+        Self {
+            hi: 0.002_923_976_608_187_134_3,
+            lo: 1.623_133_076_937_363_3e-19,
+        },
+        // 1 / (20 * 21) = 1 / 420
+        Self {
+            hi: 0.002_380_952_380_952_381,
+            lo: -2.147_752_875_018_904e-19,
+        },
+        // 1 / (22 * 23) = 1 / 506
+        Self {
+            hi: 0.001_976_284_584_980_237,
+            lo: 1.337_039_833_262_756_4e-19,
+        },
+        // 1 / (24 * 25) = 1 / 600
+        Self {
+            hi: 0.001_666_666_666_666_666_8,
+            lo: -1.069_746_143_519_031_1e-19,
+        },
+        // 1 / (26 * 27) = 1 / 702
+        Self {
+            hi: 0.001_424_501_424_501_424_6,
+            lo: -7.104_458_680_104_445e-20,
+        },
+    ];
+
+    /// Returns `(sin, cos)` to ~106-bit precision for `|self| <= 1e6` via quadrant reduction by
+    /// `π/2`, a 13-term Horner Taylor evaluation of `sin(r)` on `|r| <= π/4` (truncation error
+    /// `<= (π/4)^29 / 29! ≈ 1e-34 << ε_dd`) using exact 106-bit reciprocals `1 / ((2n)(2n+1))`,
+    /// and `cos(r) = sqrt(1 - sin²(r))` (well-conditioned since `cos(r) >= √2/2` on `|r| <= π/4`),
+    /// falling back to Payne–Hanek `unit_sin_cos` for huge angles.
+    #[inline]
+    pub fn sin_cos(self) -> (Self, Self) {
+        if !self.is_finite() {
+            return (Self::from_f64(f64::NAN), Self::from_f64(f64::NAN));
+        }
+        if self.hi.abs() > 1e6 {
+            return Self::unit_sin_cos(self.to_f64());
+        }
+        let k_f = (self.hi * core::f64::consts::FRAC_2_PI).round();
+        let r = self - Self::FRAC_PI_2.mul_f64(k_f);
+        // `|r| <= π/4 + ε`, so all Horner intermediates stay strictly within `[-2, 2]`.
+        let neg_r2 = -r.mul_bounded(r);
+        let mut sin_acc = Self::ONE;
+        for &inv in Self::SIN_TAYLOR_INV.iter().rev() {
+            sin_acc = sin_acc
+                .mul_bounded(neg_r2)
+                .mul_bounded(inv)
+                .add_f64_bounded(1.0);
+        }
+        let s = r.mul_bounded(sin_acc);
+        let c = (-s.mul_bounded(s)).add_f64_bounded(1.0).sqrt();
+        match (k_f as i64).rem_euclid(4) {
+            0 => (s, c),
+            1 => (c, -s),
+            2 => (-s, -c),
+            _ => (-c, s),
+        }
+    }
+
+    /// Computes the four-quadrant arctangent `atan2(self, x)` to ~106-bit precision via one
+    /// exact Newton correction around `f64::atan2`.
+    #[inline]
+    pub fn atan2(self, x: Self) -> Self {
+        let theta0 = self.to_f64().atan2(x.to_f64());
+        if !theta0.is_finite() || (self == Self::ZERO && x == Self::ZERO) {
+            return Self::from_f64(theta0);
+        }
+        let scale = self.abs().max(x.abs());
+        if !scale.is_finite() || scale == Self::ZERO {
+            return Self::from_f64(theta0);
+        }
+        // `(y·c₀ - x·s₀) / (x·c₀ + y·s₀)` is degree-0 homogeneous; skip the two rescaling
+        // divisions whenever `scale` is well away from overflow/underflow (`[1e-100, 1e100]`).
+        let (yn, xn) = if (1e-100..=1e100).contains(&scale.hi) {
+            (self, x)
+        } else {
+            (self / scale, x / scale)
+        };
+        let t0 = Self::from_f64(theta0);
+        let (s0, c0) = t0.sin_cos();
+        // Exact angular residual: `tan(θ - θ₀) = (yn·c₀ - xn·s₀) / (xn·c₀ + yn·s₀)`.
+        // Since `|θ - θ₀| <= ε`, `tan(δ) - δ = O(ε³) ≈ 1e-48 << ε_dd`.
+        let denom = xn * c0 + yn * s0;
+        if denom == Self::ZERO || !denom.is_finite() {
+            return t0;
+        }
+        t0 + (yn * c0 - xn * s0) / denom
+    }
+
     /// Returns `(sin, cos)` as an orthogonal unit vector in double-double (`sin² + cos² == 1`
     /// to ~106 bits) using `f64::sin_cos` (full Payne–Hanek reduction) re-normalized in
     /// double-double.
@@ -240,13 +524,6 @@ impl DoubleDouble {
         } else {
             (sd / norm, cd / norm)
         }
-    }
-}
-
-impl From<f64> for DoubleDouble {
-    #[inline]
-    fn from(x: f64) -> Self {
-        Self::from_f64(x)
     }
 }
 
@@ -300,30 +577,27 @@ impl Add for DoubleDouble {
     /// Accurate double-double addition (Joldeș–Muller–Popescu 2017 Algorithm 6, `<= 3 u²`).
     #[inline]
     fn add(self, rhs: Self) -> Self {
-        if !self.is_finite() || !rhs.is_finite() {
-            return Self::from_f64(self.hi + rhs.hi);
+        let s_hi = self.hi + rhs.hi;
+        if !s_hi.is_finite() {
+            return Self::from_f64(s_hi);
         }
-        let hi_sum = two_sum(self.hi, rhs.hi);
-        if !hi_sum.hi.is_finite() {
-            return Self::from_f64(hi_sum.hi);
-        }
+        debug_assert!(self.lo.is_finite() && rhs.lo.is_finite());
+        let b_virt = s_hi - self.hi;
+        let a_virt = s_hi - b_virt;
+        let s_lo = (self.hi - a_virt) + (rhs.hi - b_virt);
         let lo_sum = two_sum(self.lo, rhs.lo);
-        let carry = hi_sum.lo + lo_sum.hi;
-        let mid = fast_two_sum(hi_sum.hi, carry);
+        let carry = s_lo + lo_sum.hi;
+        let mid = fast_two_sum(s_hi, carry);
+        if !mid.hi.is_finite() {
+            return Self::from_f64(mid.hi);
+        }
         let rem = lo_sum.lo + mid.lo;
         let res = fast_two_sum(mid.hi, rem);
-        if res.is_finite() {
+        if res.hi.is_finite() {
             res
         } else {
-            Self::from_f64(self.hi + rhs.hi)
+            Self::from_f64(res.hi)
         }
-    }
-}
-
-impl AddAssign for DoubleDouble {
-    #[inline]
-    fn add_assign(&mut self, rhs: Self) {
-        *self = *self + rhs;
     }
 }
 
@@ -335,33 +609,25 @@ impl Sub for DoubleDouble {
     }
 }
 
-impl SubAssign for DoubleDouble {
-    #[inline]
-    fn sub_assign(&mut self, rhs: Self) {
-        *self = *self - rhs;
-    }
-}
-
 impl Mul for DoubleDouble {
     type Output = Self;
     /// Accurate double-double multiplication (Joldeș–Muller–Popescu 2017 Algorithm 12, `<= 4 u²`).
     #[inline]
     fn mul(self, rhs: Self) -> Self {
-        if !self.is_finite() || !rhs.is_finite() {
-            return Self::from_f64(self.hi * rhs.hi);
+        let p_hi = self.hi * rhs.hi;
+        if !p_hi.is_finite() {
+            return Self::from_f64(p_hi);
         }
-        let p = two_prod(self.hi, rhs.hi);
-        if !p.hi.is_finite() {
-            return Self::from_f64(p.hi);
-        }
+        debug_assert!(self.lo.is_finite() && rhs.lo.is_finite());
+        let p_lo = self.hi.mul_add(rhs.hi, -p_hi);
         let tl0 = self.lo * rhs.lo;
         let tl1 = self.hi.mul_add(rhs.lo, tl0);
         let cl2 = self.lo.mul_add(rhs.hi, tl1);
-        let res = fast_two_sum(p.hi, p.lo + cl2);
-        if res.is_finite() {
+        let res = fast_two_sum(p_hi, p_lo + cl2);
+        if res.hi.is_finite() {
             res
         } else {
-            Self::from_f64(self.hi * rhs.hi)
+            Self::from_f64(res.hi)
         }
     }
 }
@@ -376,11 +642,27 @@ impl MulAssign for DoubleDouble {
 impl Div for DoubleDouble {
     type Output = Self;
     /// Accurate double-double division (Joldeș–Muller–Popescu 2017 Algorithm 17, `<= 9.8 u²`),
-    /// with exact power-of-two halving near `f64::MAX` to prevent `rhs * q1` overflow.
+    /// with exact power-of-two scaling near `f64::MAX` (preventing `rhs.mul_f64(q1)` overflow)
+    /// and below `2^-968` (preventing gradual underflow in `rhs.mul_f64(q1).lo`).
     #[inline]
     fn div(self, rhs: Self) -> Self {
+        const HALF_MAX: f64 = f64::MAX * 0.5;
+        const TINY_THRESHOLD: f64 = f64::from_bits((1023 - 968) << 52); // 2^-968
+        const LIFT_MAX: f64 = f64::from_bits((1023 + 890) << 52); // 2^890
+        const LIFT: f64 = f64::from_bits((1023 + 128) << 52); // 2^128
         if !self.is_finite() || !rhs.is_finite() {
             return Self::from_f64(self.hi / rhs.hi);
+        }
+        if self.hi.abs() > HALF_MAX && rhs.hi.abs() >= 0.5 {
+            return self.mul_pow2(0.5) / rhs.mul_pow2(0.5);
+        }
+        if self.hi != 0.0
+            && rhs.hi != 0.0
+            && (self.hi.abs() < TINY_THRESHOLD || rhs.hi.abs() < TINY_THRESHOLD)
+            && self.hi.abs() < LIFT_MAX
+            && rhs.hi.abs() < LIFT_MAX
+        {
+            return self.mul_pow2(LIFT) / rhs.mul_pow2(LIFT);
         }
         let q1 = self.hi / rhs.hi;
         if !q1.is_finite() {
@@ -388,29 +670,13 @@ impl Div for DoubleDouble {
         }
         let prod = rhs.mul_f64(q1);
         let rem = self - prod;
-        if !rem.is_finite() {
-            if self.hi.abs() > f64::MAX * 0.5 && rhs.hi.abs() > 1.0 {
-                return self.mul_pow2(0.5) / rhs.mul_pow2(0.5);
-            }
-            return Self::from_f64(q1);
-        }
         let q2 = rem.hi / rhs.hi;
-        if !q2.is_finite() {
-            return Self::from_f64(q1);
-        }
         let res = two_sum(q1, q2);
         if res.is_finite() {
             res
         } else {
-            Self::from_f64(q1)
+            Self::from_f64(res.hi)
         }
-    }
-}
-
-impl DivAssign for DoubleDouble {
-    #[inline]
-    fn div_assign(&mut self, rhs: Self) {
-        *self = *self / rhs;
     }
 }
 
@@ -777,6 +1043,203 @@ mod tests {
     /// using rounding-free dyadic rational arithmetic.
     #[hegel::test]
     fn double_double_arithmetic_satisfies_exact_error_bounds(tc: TestCase) {
+        // Occasionally test the overflow-guarded `f64::MAX` regime (`2^1023`, including mantissas
+        // right at the top of the binade where `rhs.mul_f64(q1)` overflows inside `Div`) and the
+        // near-subnormal regime (`2^[-1020..-960]`) against the exact dyadic oracle.
+        if tc.draw(gs::integers::<u8>().min_value(0).max_value(4)) == 0 {
+            let near_max = tc.draw(gs::booleans());
+            if near_max {
+                tc.event("dd/extreme_near_max");
+                // Draw `x` in the top binade (`2^1023`), biasing within the top 8 ULPs of
+                // `±f64::MAX` so `rhs.mul_f64(x.hi / rhs.hi)` overflows and exercises `Div`'s
+                // power-of-two halving guard against the exact dyadic oracle.
+                let sign = u64::from(tc.draw(gs::booleans())) << 63;
+                let mant = if tc.draw(gs::booleans()) {
+                    let ulp_back = tc.draw(gs::integers::<u64>().min_value(0).max_value(7));
+                    ((1_u64 << 52) - 1) - ulp_back
+                } else {
+                    let low_mant = tc.draw(
+                        gs::integers::<u64>()
+                            .min_value(0)
+                            .max_value((1_u64 << 48) - 1),
+                    );
+                    ((1_u64 << 52) - 1) - low_mant
+                };
+                let hi = f64::from_bits(sign | ((1023_u64 + 1023) << 52) | mant);
+                let lo = draw_f64_exp(&tc, 1023 - 105, 1023 - 54);
+                let x = two_sum(hi, lo);
+                let y = draw_dd(&tc, 0, 30);
+                let ex = Dyadic::from_dd(x);
+                let ey = Dyadic::from_dd(y);
+                let q = x / y;
+                assert!(is_canonical(q) && q.is_finite());
+                assert!(
+                    within_u2(&Dyadic::from_dd(q).mul(&ey).sub(&ex), &ex, 10),
+                    "near-max div exceeded 10 u² bound for x={x:?}, y={y:?}"
+                );
+                let s = x.abs().sqrt();
+                assert!(is_canonical(s) && s.is_finite());
+                let sx = Dyadic::from_dd(s);
+                assert!(
+                    within_u2(&sx.mul(&sx).sub(&ex.abs()), &ex.abs(), 7),
+                    "near-max sqrt exceeded 7 u² bound for x={x:?}"
+                );
+                let y_peer = draw_dd(&tc, 1020, 1022);
+                let ey_peer = Dyadic::from_dd(y_peer);
+                let mid = x.midpoint(y_peer);
+                assert!(is_canonical(mid) && mid.is_finite());
+                let exact_mid = ex.add(&ey_peer).mul_pow2(-1);
+                let mid_scale = ex.abs().add(&ey_peer.abs()).mul_pow2(-1);
+                assert!(
+                    within_u2(&Dyadic::from_dd(mid).sub(&exact_mid), &mid_scale, 3),
+                    "near-max midpoint exceeded 3 u² bound"
+                );
+                let h = x.mul_pow2(0.25).hypot(y_peer.mul_pow2(0.25));
+                assert!(is_canonical(h) && h.is_finite());
+                let hx = Dyadic::from_dd(h);
+                let ex_q = ex.mul_pow2(-2);
+                let ey_q = ey_peer.mul_pow2(-2);
+                let exact_sq = ex_q.mul(&ex_q).add(&ey_q.mul(&ey_q));
+                assert!(
+                    within_u2(&hx.mul(&hx).sub(&exact_sq), &exact_sq, 30),
+                    "near-max hypot exceeded 30 u² bound"
+                );
+
+                // Exercise the secondary overflow boundary right at `±f64::MAX` where `hi` stays
+                // finite while the low-word carry overflows `fast_two_sum`/`two_sum` across
+                // `Add`, `Mul`, `mul_f64`, and `Div`.
+                let check_overflow_or_bound =
+                    |got: DoubleDouble,
+                     exact: &Dyadic,
+                     scale: &Dyadic,
+                     factor: u64,
+                     label: &str| {
+                        if got.is_finite() {
+                            assert!(is_canonical(got));
+                            assert!(
+                                within_u2(&Dyadic::from_dd(got).sub(exact), scale, factor),
+                                "near-max {label} exceeded {factor} u² bound"
+                            );
+                        } else {
+                            assert!(
+                                got.hi.is_infinite() && got.lo == 0.0,
+                                "near-max {label} overflow must produce clean ±∞ (lo=0), got {got:?}"
+                            );
+                            assert_eq!(got.partial_cmp(&got), Some(Ordering::Equal));
+                        }
+                    };
+                let sgn = if x.hi.is_sign_negative() { -1.0 } else { 1.0 };
+                // Add carry overflow: `a.hi + b.hi == ±f64::MAX` (exact) while `a.lo + b.lo`
+                // straddles `±0.5 * ULP(f64::MAX)` so `mid` overflows cleanly to `±∞`.
+                let a_frac = tc.draw(gs::integers::<u8>().min_value(1).max_value(3));
+                let a_hi =
+                    sgn * f64::from_bits(((1023_u64 + 1023) << 52) | (u64::from(a_frac) << 49));
+                let b_hi = sgn * f64::MAX - a_hi;
+                let a_lo_frac = tc.draw(gs::floats::<f64>().min_value(0.32).max_value(0.49));
+                let b_lo_frac = tc.draw(gs::floats::<f64>().min_value(0.32).max_value(0.49));
+                let a_ulp = (a_hi.abs() - a_hi.abs().next_down()).max(1.0);
+                let b_ulp = (b_hi.abs() - b_hi.abs().next_down()).max(1.0);
+                let a_split = two_sum(a_hi, sgn * a_lo_frac * a_ulp);
+                let b_split = two_sum(b_hi, sgn * b_lo_frac * b_ulp);
+                let ea = Dyadic::from_dd(a_split);
+                let eb = Dyadic::from_dd(b_split);
+                check_overflow_or_bound(
+                    a_split + b_split,
+                    &ea.add(&eb),
+                    &ea.abs().add(&eb.abs()),
+                    3,
+                    "add",
+                );
+                // Mul / `mul_f64` carry overflow: `5 * 2^k` satisfies `2^53 - 1 ≡ 1 (mod 5)`,
+                // giving exact `p.hi == ±f64::MAX` with `|p.lo| = 0.25 * ULP(f64::MAX)` so
+                // `self.lo * rhs + p.lo` straddles `0.5 * ULP(f64::MAX)`.
+                let pow2 = tc.draw(gs::integers::<i32>().min_value(-4).max_value(4));
+                let rhs_f = 5.0 * 2.0_f64.powi(pow2);
+                let mut m_hi = (f64::MAX / rhs_f).next_up();
+                while !(m_hi * rhs_f).is_finite() {
+                    m_hi = m_hi.next_down();
+                }
+                let m_ulp = m_hi - m_hi.next_down();
+                let m_lo_frac = tc.draw(gs::floats::<f64>().min_value(0.32).max_value(0.49));
+                let m_dd = two_sum(sgn * m_hi, sgn * m_lo_frac * m_ulp);
+                let em = Dyadic::from_dd(m_dd);
+                let mul_f_edge = m_dd.mul_f64(rhs_f);
+                let exact_mf = em.mul(&Dyadic::from_f64(rhs_f));
+                check_overflow_or_bound(mul_f_edge, &exact_mf, &exact_mf, 2, "mul_f64");
+                let r_ulp = rhs_f.next_up() - rhs_f;
+                let r_lo_frac = tc.draw(gs::floats::<f64>().min_value(0.0).max_value(0.48));
+                let rhs_dd = two_sum(rhs_f, r_lo_frac * r_ulp);
+                let mul_edge = m_dd * rhs_dd;
+                let exact_m = em.mul(&Dyadic::from_dd(rhs_dd));
+                check_overflow_or_bound(mul_edge, &exact_m, &exact_m, 4, "mul");
+                // Div carry overflow: `±HALF_MAX / (0.5, y_lo)` gives finite `q1 = ±f64::MAX`
+                // while `q2` carries `two_sum(q1, q2)` across `±f64::MAX`.
+                let half_max = f64::MAX * 0.5;
+                let hm_ulp = half_max - half_max.next_down();
+                let x_div_lo = tc.draw(gs::floats::<f64>().min_value(0.2).max_value(0.48));
+                let x_div = two_sum(sgn * half_max, sgn * x_div_lo * hm_ulp);
+                let y_div_lo = tc.draw(gs::floats::<f64>().min_value(0.1).max_value(0.24));
+                let y_div = two_sum(0.5, -y_div_lo * (0.5_f64.next_up() - 0.5));
+                let div_edge = x_div / y_div;
+                if div_edge.is_finite() {
+                    assert!(is_canonical(div_edge));
+                    let res = Dyadic::from_dd(div_edge)
+                        .mul(&Dyadic::from_dd(y_div))
+                        .sub(&Dyadic::from_dd(x_div));
+                    assert!(within_u2(&res, &Dyadic::from_dd(x_div), 10));
+                } else {
+                    assert!(div_edge.hi.is_infinite() && div_edge.lo == 0.0);
+                    assert_eq!(div_edge.partial_cmp(&div_edge), Some(Ordering::Equal));
+                }
+            } else {
+                tc.event("dd/extreme_near_subnormal");
+                let exp = tc.draw(gs::integers::<i32>().min_value(-1015).max_value(-960));
+                let a_f = draw_f64_exp(&tc, exp, exp);
+                let b_f = draw_f64_exp(&tc, 500, 560);
+                let tp = two_prod(a_f, b_f);
+                assert!(is_canonical(tp));
+                assert_eq!(
+                    Dyadic::from_dd(tp),
+                    Dyadic::from_f64(a_f).mul(&Dyadic::from_f64(b_f)),
+                    "FMA two_prod not exact near subnormal band"
+                );
+                let x = DoubleDouble::from_f64(a_f);
+                let y = DoubleDouble::from_f64(draw_f64_exp(&tc, exp, exp));
+                let ex = Dyadic::from_dd(x);
+                let ey = Dyadic::from_dd(y);
+                // Quotient `x / y` and `sqrt(|x|)` produce fully normal ~106-bit outputs even
+                // when inputs sit in `[2^-1015, 2^-960]`, thanks to exact `2^128` lifting.
+                let q = x / y;
+                assert!(is_canonical(q) && q.is_finite());
+                assert!(
+                    within_u2(&Dyadic::from_dd(q).mul(&ey).sub(&ex), &ex, 10),
+                    "near-subnormal div exceeded 10 u² bound for x={x:?}, y={y:?}"
+                );
+                let s = x.abs().sqrt();
+                assert!(is_canonical(s) && s.is_finite());
+                let sx = Dyadic::from_dd(s);
+                assert!(
+                    within_u2(&sx.mul(&sx).sub(&ex.abs()), &ex.abs(), 7),
+                    "near-subnormal sqrt exceeded 7 u² bound for x={x:?}"
+                );
+                // `hypot` output `h` itself has exponent `exp`: below `2^-969`, `h.lo` sits in
+                // the IEEE-754 subnormal band where any `(f64, f64)` pair has quantization step
+                // `2^-1074`, so `|h² - (x²+y²)| <= 30 u² (x²+y²) + 4 |h| · 2^-1074`.
+                let h = x.hypot(y);
+                assert!(is_canonical(h) && h.is_finite());
+                let hx = Dyadic::from_dd(h);
+                let exact_sq = ex.mul(&ex).add(&ey.mul(&ey));
+                let err = hx.mul(&hx).sub(&exact_sq).abs();
+                let u2_part = exact_sq.mul(&Dyadic::from_u64(30)).mul_pow2(-106);
+                let subnormal_floor = hx.abs().mul_pow2(-1072);
+                assert!(
+                    err.cmp_exact(&u2_part.add(&subnormal_floor)) != Ordering::Greater,
+                    "near-subnormal hypot exceeded representable bound for x={x:?}, y={y:?}"
+                );
+            }
+            return;
+        }
+
         // Draw operands across a wide exponent span (`2^-300 .. 2^300`) while keeping relative
         // exponent spread bounded so exact dyadic alignment stays compact and fast, and
         // explicitly mix near-cancellation pairs (`y ≈ -x`).
@@ -871,6 +1334,15 @@ mod tests {
             ),
             "mul_f64 exceeded JMP17 Alg. 9 2 u² bound"
         );
+        let sum_f = x.add_f64(b_f);
+        assert!(is_canonical(sum_f));
+        let eb_f = Dyadic::from_f64(b_f);
+        let exact_sum_f = ex.add(&eb_f);
+        let sum_f_scale = ex.abs().add(&eb_f.abs());
+        assert!(
+            within_u2(&Dyadic::from_dd(sum_f).sub(&exact_sum_f), &sum_f_scale, 2),
+            "add_f64 exceeded JMP17 Alg. 4 2 u² bound"
+        );
 
         // 5. `Div` (JMP17 Alg. 17): `|q * y - x| <= 10 u² * |x|` (proved `<= 9.8 u²`).
         if !ey.is_zero() {
@@ -941,7 +1413,8 @@ mod tests {
             "powi(3) exceeded 9 u² bound for x={x:?}"
         );
 
-        // 9. `unit_sin_cos`: exact unit norm `|sin² + cos² - 1| <= 50 u²` (from `hypot` + `div`).
+        // 9. `unit_sin_cos`, `sin_cos`, and `atan2`: exact ~106-bit unit norm, angle-addition
+        //    identities, and `atan2(sin(θ), cos(θ)) == θ` roundtrip.
         let ang = draw_f64_exp(&tc, -20, 20);
         let (sn, cs) = DoubleDouble::unit_sin_cos(ang);
         assert!(is_canonical(sn) && is_canonical(cs));
@@ -951,6 +1424,51 @@ mod tests {
         assert!(
             within_u2(&norm_err, &one, 50),
             "unit_sin_cos norm residual exceeded 50 u² for ang={ang:e}"
+        );
+
+        let a_rad = draw_dd(&tc, -10, 2);
+        let b_rad = draw_dd(&tc, -10, 2);
+        let (sa, ca) = a_rad.sin_cos();
+        let (sb, cb) = b_rad.sin_cos();
+        let (sab, cab) = (a_rad + b_rad).sin_cos();
+        assert!(is_canonical(sa) && is_canonical(ca));
+        let pyth = Dyadic::from_dd(sa)
+            .mul(&Dyadic::from_dd(sa))
+            .add(&Dyadic::from_dd(ca).mul(&Dyadic::from_dd(ca)))
+            .sub(&one);
+        assert!(
+            within_u2(&pyth, &one, 64),
+            "sin_cos Pythagorean residual exceeded 64 u² for a={a_rad:?}"
+        );
+        let add_sin_rhs = sa * cb + ca * sb;
+        let add_cos_rhs = ca * cb - sa * sb;
+        assert!(
+            within_u2(
+                &Dyadic::from_dd(sab).sub(&Dyadic::from_dd(add_sin_rhs)),
+                &one,
+                128
+            ),
+            "sin(a + b) addition law exceeded 128 u² for a={a_rad:?}, b={b_rad:?}"
+        );
+        assert!(
+            within_u2(
+                &Dyadic::from_dd(cab).sub(&Dyadic::from_dd(add_cos_rhs)),
+                &one,
+                128
+            ),
+            "cos(a + b) addition law exceeded 128 u² for a={a_rad:?}, b={b_rad:?}"
+        );
+        let theta_in_pi = a_rad
+            - DoubleDouble::TAU
+                * DoubleDouble::from_f64((a_rad / DoubleDouble::TAU).to_f64().round());
+        let (st, ct) = theta_in_pi.sin_cos();
+        let recovered = st.atan2(ct);
+        assert!(is_canonical(recovered));
+        let rec_diff = (recovered - theta_in_pi).abs();
+        let wrap_diff = (rec_diff - DoubleDouble::TAU).abs().min(rec_diff);
+        assert!(
+            within_u2(&Dyadic::from_dd(wrap_diff), &one, 128),
+            "atan2(sin(θ), cos(θ)) roundtrip exceeded 128 u² for θ={theta_in_pi:?}"
         );
     }
 
@@ -1019,7 +1537,7 @@ mod tests {
             .sub(&max_ex);
         assert!(within_u2(&div_res, &max_ex, 10));
 
-        // IEEE-clean ordering, overflow to `±∞`, `NaN`, and `0^0 == 1`
+        // IEEE-clean ordering, overflow to `±∞`, `NaN` propagation, and `0^0 == 1`
         let pos_inf = DoubleDouble::from_f64(f64::INFINITY);
         let neg_inf = DoubleDouble::from_f64(f64::NEG_INFINITY);
         let nan = DoubleDouble::from_f64(f64::NAN);
@@ -1027,9 +1545,35 @@ mod tests {
         assert_ne!(pos_inf, neg_inf);
         assert_eq!(pos_inf, pos_inf);
         assert_eq!(neg_inf, neg_inf);
+        assert_eq!(
+            DoubleDouble::ZERO.partial_cmp(&DoubleDouble::ZERO),
+            Some(Ordering::Equal)
+        );
         assert!(nan != nan && nan.partial_cmp(&DoubleDouble::ZERO).is_none());
-        assert_eq!(max_dd + max_dd, pos_inf);
-        assert_eq!((-max_dd) - max_dd, neg_inf);
+        assert_eq!(
+            crate::geom::primitives::Scalar::total_cmp(&nan, &DoubleDouble::ZERO),
+            f64::NAN.total_cmp(&0.0)
+        );
+        // Overflow to signed `±∞` with `lo == 0.0` across `Add`, `Sub`, `Mul`, `mul_f64`, and `Div`.
+        let max_with_lo = two_sum(f64::MAX, 2.0_f64.powi(960));
+        let half = DoubleDouble::from_f64(0.25);
+        assert_eq!(max_with_lo + max_with_lo, pos_inf);
+        assert_eq!((-max_with_lo) - max_with_lo, neg_inf);
+        assert_eq!(max_with_lo * DoubleDouble::TWO, pos_inf);
+        assert_eq!((-max_with_lo) * DoubleDouble::TWO, neg_inf);
+        assert_eq!(max_with_lo.mul_f64(2.0), pos_inf);
+        assert_eq!((-max_with_lo).mul_f64(2.0), neg_inf);
+        assert_eq!(max_with_lo / half, pos_inf);
+        assert_eq!((-max_with_lo) / half, neg_inf);
+        assert_eq!(DoubleDouble::ONE / DoubleDouble::ZERO, pos_inf);
+        assert_eq!((-DoubleDouble::ONE) / DoubleDouble::ZERO, neg_inf);
+        // `NaN` propagation across every arithmetic op
+        assert!((nan + DoubleDouble::ONE).to_f64().is_nan());
+        assert!((nan * DoubleDouble::TWO).to_f64().is_nan());
+        assert!(nan.mul_f64(2.0).to_f64().is_nan());
+        assert!((nan / DoubleDouble::TWO).to_f64().is_nan());
+        assert!((DoubleDouble::ONE / nan).to_f64().is_nan());
+        assert!((DoubleDouble::ZERO / DoubleDouble::ZERO).to_f64().is_nan());
         assert_eq!(pos_inf.sqrt(), pos_inf);
         assert!((-DoubleDouble::ONE).sqrt().to_f64().is_nan());
         assert_eq!(DoubleDouble::ZERO.powi(0), DoubleDouble::ONE);
@@ -1045,5 +1589,26 @@ mod tests {
             .add(&Dyadic::from_dd(cs_big).mul(&Dyadic::from_dd(cs_big)))
             .sub(&one);
         assert!(within_u2(&norm_err, &one, 50));
+
+        // Exactness of every precomputed 106-bit reciprocal `1 / ((2n)(2n + 1))` in `SIN_TAYLOR_INV`
+        for (idx, &inv) in DoubleDouble::SIN_TAYLOR_INV.iter().enumerate() {
+            let n = (idx + 1) as u64;
+            let denom = (2 * n) * (2 * n + 1);
+            assert!(is_canonical(inv));
+            let err = Dyadic::from_dd(inv).mul(&Dyadic::from_u64(denom)).sub(&one);
+            assert!(within_u2(&err, &one, 2));
+        }
+
+        // Exactness of every binomial reciprocal path in `div_small_u32` (plus generic fallback)
+        for denom in [
+            1_u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 20, 21, 28, 35, 36, 56, 70, 84, 126,
+        ] {
+            let inv = DoubleDouble::ONE.div_small_u32(denom);
+            assert!(is_canonical(inv));
+            let err = Dyadic::from_dd(inv)
+                .mul(&Dyadic::from_u64(u64::from(denom)))
+                .sub(&one);
+            assert!(within_u2(&err, &one, 10));
+        }
     }
 }
