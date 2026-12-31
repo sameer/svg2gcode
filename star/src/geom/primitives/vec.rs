@@ -3,6 +3,8 @@ use core::{
     ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign},
 };
 
+use super::Scalar;
+
 /// Computes `a * b - c * d` without catastrophic cancellation using Kahan's 2-FMA algorithm.
 ///
 /// <https://en.wikipedia.org/wiki/Multiply%E2%80%93accumulate_operation#Fused_multiply%E2%80%93add>
@@ -91,6 +93,12 @@ impl Point {
         }
     }
 
+    /// `L∞` coordinate magnitude `max(|x|, |y|)`.
+    #[inline]
+    pub const fn max_abs(self) -> f64 {
+        self.x.abs().max(self.y.abs())
+    }
+
     /// Linearly interpolates between `self` (`t = 0`) and `other` (`t = 1`).
     #[inline]
     pub fn lerp(self, other: Self, t: f64) -> Self {
@@ -168,6 +176,12 @@ impl Vector {
         self.x * self.x + self.y * self.y
     }
 
+    /// `L∞` component magnitude `max(|x|, |y|)`.
+    #[inline]
+    pub const fn max_abs(self) -> f64 {
+        self.x.abs().max(self.y.abs())
+    }
+
     /// Euclidean norm computed via `f64::hypot` to avoid overflow/underflow.
     #[inline]
     pub fn length(self) -> f64 {
@@ -181,10 +195,9 @@ impl Vector {
     /// near `f64::MAX`.
     #[inline]
     pub fn normalize(self) -> Self {
-        const SUBNORMAL_SCALE: f64 = 18_014_398_509_481_984.0; // 2^54 (exact exponent shift)
-        let max = self.x.abs().max(self.y.abs());
+        let max = self.max_abs();
         let (x, y) = if max < f64::MIN_POSITIVE {
-            (self.x * SUBNORMAL_SCALE, self.y * SUBNORMAL_SCALE)
+            (self.x.scale_pow2(54), self.y.scale_pow2(54))
         } else if max > f64::MAX * 0.5 {
             (self.x * 0.5, self.y * 0.5)
         } else {

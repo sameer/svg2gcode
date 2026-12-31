@@ -58,6 +58,11 @@ const EPS_POW_2_3: f64 = SQRT_EPSILON / (2_u32.pow(9) as f64);
 /// `O(1)` polynomial systems.
 const EPS_POW_3_4: f64 = SQRT_EPSILON / (2_u32.pow(13) as f64);
 
+/// Normal-range floor for squared vector lengths / length products (`2^-958`): keeps `len²` and
+/// `O(ε) · len²` strictly above `f64::MIN_POSITIVE` with full 53-bit mantissa precision
+/// (preventing subnormal precision loss on fast-path squared-norm arithmetic).
+const NORMAL_SQUARE_FLOOR: f64 = f64::from_bits((1023 - 958) << 52);
+
 #[cfg(test)]
 mod tests {
     use hegel::TestCase;
@@ -107,14 +112,15 @@ mod tests {
 
         let a0 = curve.signed_area();
         let a_s = scaled.signed_area();
-        let expected_a = scale * scale * a0;
-        let area_scale = expected_a
-            .abs()
-            .max(scale * scale * coord_scale * coord_scale);
-        assert!(
-            (a_s - expected_a).abs() <= (rel_tol * 10.0) * area_scale,
-            "signed_area scaling mismatch at s={scale:e}: orig={a0:e}, scaled={a_s:e}, expected={expected_a:e} for {curve:?}"
-        );
+        let area_scale_sq = scale * scale * coord_scale * coord_scale;
+        if area_scale_sq.is_finite() && area_scale_sq >= f64::MIN_POSITIVE {
+            let expected_a = scale * scale * a0;
+            let area_scale = expected_a.abs().max(area_scale_sq);
+            assert!(
+                (a_s - expected_a).abs() <= (rel_tol * 10.0) * area_scale,
+                "signed_area scaling mismatch at s={scale:e}: orig={a0:e}, scaled={a_s:e}, expected={expected_a:e} for {curve:?}"
+            );
+        }
         scaled
     }
 
@@ -125,7 +131,8 @@ mod tests {
         tol: f64,
     ) {
         let pts0 = Flatten::flattened(orig, tol);
-        let pts_s = Flatten::flattened(scaled, scale * tol);
+        let mut pts_s = Vec::new();
+        Flatten::flatten_into(scaled, scale * tol, &mut pts_s);
         let dev = max_polyline_deviation(scaled, &pts_s);
         assert!(
             dev <= scale * tol * (1.0 + 1e-5) + 1e-10 * scale,
@@ -198,28 +205,28 @@ mod tests {
         use hegel::generators as gs;
 
         // Mix continuous decimal scales (`10^-6..10^6`) with exact power-of-2 scales spanning
-        // `2^-332..2^332` (`~1e-100..1e100`), testing scale invariance across 200 orders of
-        // magnitude without mantissa rounding.
-        let scale = match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+        // `2^-600..2^600` (`~2.4e-181..4.1e180`), crossing `sqrt(f64::MAX) ≈ 1.3e154` and
+        // `sqrt(f64::MIN_POSITIVE) ≈ 1.5e-154` without mantissa rounding.
+        let (scale, exact_pow2) = match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
             0 => {
                 let exp = tc.draw(coord(-6.0, 6.0));
                 tc.event("scale/decimal_mid");
-                10.0_f64.powf(exp)
+                (10.0_f64.powf(exp), false)
             }
             1 => {
                 tc.event("scale/pow2_extreme_small");
-                let k = tc.draw(gs::integers::<i32>().min_value(-332).max_value(-30));
-                2.0_f64.powi(k)
+                let k = tc.draw(gs::integers::<i32>().min_value(-600).max_value(-30));
+                (2.0_f64.powi(k), true)
             }
             2 => {
                 tc.event("scale/pow2_extreme_large");
-                let k = tc.draw(gs::integers::<i32>().min_value(30).max_value(332));
-                2.0_f64.powi(k)
+                let k = tc.draw(gs::integers::<i32>().min_value(30).max_value(600));
+                (2.0_f64.powi(k), true)
             }
             _ => {
                 tc.event("scale/pow2_mid");
                 let k = tc.draw(gs::integers::<i32>().min_value(-30).max_value(30));
-                2.0_f64.powi(k)
+                (2.0_f64.powi(k), true)
             }
         };
         let scale_tf = Transform::scale(scale, scale);
@@ -239,6 +246,49 @@ mod tests {
         let cubic = tc.draw(cubic_bezier(BOUNDS));
         let s_cubic = check_bbox_and_area_scaling(&cubic, scale, &scale_tf, 1e-8);
         check_flatten_scaling(&cubic, &s_cubic, scale, tol);
+        // Inflection parameters are scale-invariant (exact under bit-exact power-of-2 scaling;
+        // preserved on non-degenerate simple inflections under decimal scaling).
+        let inf0 = cubic.inflections();
+        let inf_s = s_cubic.inflections();
+        if exact_pow2 {
+            assert_eq!(
+                inf0.len(),
+                inf_s.len(),
+                "cubic inflections count drifted at pow2 s={scale:e}: orig={inf0:?}, scaled={inf_s:?} for {cubic:?}"
+            );
+            for (&t0, &ts) in inf0.iter().zip(&inf_s) {
+                assert!(
+                    (t0 - ts).abs() <= 1e-12,
+                    "cubic inflection drifted at pow2 s={scale:e}: {t0} vs {ts} for {cubic:?}"
+                );
+            }
+        } else {
+            let d0 = cubic.ctrl1 - cubic.from;
+            let d1 = cubic.ctrl2 - cubic.ctrl1;
+            let d2 = cubic.to - cubic.ctrl2;
+            let ext = d0.length().max(d1.length()).max(d2.length()).max(1e-12);
+            let (c0, c1, c2) = (d0.cross(d1), d0.cross(d2), d1.cross(d2));
+            let c_scale = c0.abs().max(c1.abs()).max(c2.abs());
+            let disc = c1 * c1 - 4.0 * c0 * c2;
+            if c_scale == 0.0 {
+                assert!(
+                    inf_s.is_empty(),
+                    "collinear cubic fabricated inflections {inf_s:?} at decimal s={scale:e} for {cubic:?}"
+                );
+            } else if c_scale > 1e-6 * ext * ext && disc > 1e-6 * c_scale * c_scale {
+                assert_eq!(
+                    inf0.len(),
+                    inf_s.len(),
+                    "cubic inflections count drifted at decimal s={scale:e}: orig={inf0:?}, scaled={inf_s:?} for {cubic:?}"
+                );
+                for (&t0, &ts) in inf0.iter().zip(&inf_s) {
+                    assert!(
+                        (t0 - ts).abs() <= 1e-6,
+                        "cubic inflection drifted at decimal s={scale:e}: {t0} vs {ts} for {cubic:?}"
+                    );
+                }
+            }
+        }
 
         let open_cubic = tc.draw(open_cubic_bezier(BOUNDS, 1e-2));
         let s_open_cubic = open_cubic.transformed(&scale_tf);
@@ -256,6 +306,45 @@ mod tests {
         let s_arc = check_bbox_and_area_scaling(&arc, scale, &scale_tf, 1e-5);
         check_flatten_scaling(&arc.to_arc(), &s_arc.to_arc(), scale, tol);
         check_arc_flatten_scaling(&arc, &s_arc, s_arc.from, s_arc.to, scale, tol);
+
+        // Subnormal-chord SvgArc regime (`|from - to| ~ 2^-1022..2^-980` with normal large radii):
+        // verifies `to_double_double_frame`, `bounding_box`, and `sample` stay finite and consistent
+        // without `1 / scale` overflow.
+        let sub_exp = tc.draw(gs::integers::<i32>().min_value(-1022).max_value(-980));
+        let sub_dx = 2.0_f64.powi(sub_exp);
+        let sub_arc = super::curves::SvgArc {
+            from: super::primitives::point(sub_dx, arc.from.y),
+            to: super::primitives::point(0.0, arc.from.y),
+            radii: arc.radii * 1e4,
+            x_rotation: arc.x_rotation,
+            flags: arc.flags,
+        };
+        let sub_bb = sub_arc.bounding_box();
+        let probe_t = tc.draw(coord(0.0, 1.0));
+        let sub_pt = sub_arc.sample(probe_t);
+        assert!(
+            sub_bb.min.x.is_finite()
+                && sub_bb.min.y.is_finite()
+                && sub_bb.max.x.is_finite()
+                && sub_bb.max.y.is_finite()
+                && sub_pt.x.is_finite()
+                && sub_pt.y.is_finite(),
+            "subnormal-chord SvgArc produced non-finite bbox={sub_bb:?} or sample({probe_t})={sub_pt:?} for {sub_arc:?}"
+        );
+        let sub_scale = sub_bb
+            .min
+            .x
+            .abs()
+            .max(sub_bb.min.y.abs())
+            .max(sub_bb.max.x.abs())
+            .max(sub_bb.max.y.abs())
+            .max(1.0);
+        assert!(
+            sub_bb
+                .inflate(1e-6 * sub_scale, 1e-6 * sub_scale)
+                .contains_inclusive(sub_pt),
+            "subnormal-chord SvgArc sample({probe_t})={sub_pt:?} outside bbox {sub_bb:?} for {sub_arc:?}"
+        );
     }
 
     #[test]

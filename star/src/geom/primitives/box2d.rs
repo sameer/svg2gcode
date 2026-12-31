@@ -46,6 +46,12 @@ impl Box2D {
         self.width() * self.height()
     }
 
+    /// `L∞` coordinate magnitude across the box corners `max(|min.x|, |min.y|, |max.x|, |max.y|)`.
+    #[inline]
+    pub const fn max_abs(&self) -> f64 {
+        self.min.max_abs().max(self.max.max_abs())
+    }
+
     /// Returns `true` if either `max.x <= min.x` or `max.y <= min.y`.
     #[inline]
     pub const fn is_empty(&self) -> bool {

@@ -7,9 +7,11 @@ use bezier::BezierCurve;
 use smallvec::{SmallVec, smallvec};
 
 use crate::geom::{
-    CROSS_ROUNDOFF_EPSILON, EPS_POW_2_3, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
-    curves::{CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc},
-    primitives::Point,
+    CROSS_ROUNDOFF_EPSILON, EPS_POW_2_3, NORMAL_SQUARE_FLOOR, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    curves::{
+        CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc, project_point_onto_curve,
+    },
+    primitives::{Point, Vec2, Vector},
     traits::{BoundingBox, ParamCurve},
 };
 
@@ -45,6 +47,26 @@ pub(super) fn cmp_points(lhs: &[Point], rhs: &[Point]) -> core::cmp::Ordering {
     lhs.len().cmp(&rhs.len())
 }
 
+/// Linearly blended endpoint coordinate scale at parameter `t ∈ [0, 1]`, avoiding global
+/// scale inflation from a faraway opposite endpoint.
+#[inline]
+pub(super) fn blended_endpoint_scale(from: Point, to: Point, t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    (1.0 - t) * from.max_abs() + t * to.max_abs()
+}
+
+/// Local world-space `L∞` coordinate magnitude at a candidate contact pair `(p1, p2)`.
+#[inline]
+pub(super) fn pair_world_scale(p1: Point, p2: Point) -> f64 {
+    p1.max_abs().max(p2.max_abs())
+}
+
+/// Local `PAIR_ROUNDOFF_EPSILON` Euclidean position tolerance at a candidate contact `(p1, p2)`.
+#[inline]
+pub(super) fn local_pair_roundoff(p1: Point, p2: Point) -> f64 {
+    PAIR_ROUNDOFF_EPSILON * pair_world_scale(p1, p2)
+}
+
 /// Clamps finite pairs to `[0, 1]` and deduplicates within `√ε` (double-root parameter resolution).
 pub(super) fn clean_intersections(
     pairs: impl IntoIterator<Item = (f64, f64)>,
@@ -68,71 +90,214 @@ impl Intersections<LineSegment> for LineSegment {
     fn intersections(&self, rhs: &LineSegment) -> SmallVec<[(f64, f64); 3]> {
         let b1 = self.bounding_box();
         let b2 = rhs.bounding_box();
-        let coord_scale = b1
-            .min
-            .x
-            .abs()
-            .max(b1.min.y.abs())
-            .max(b1.max.x.abs())
-            .max(b1.max.y.abs())
-            .max(b2.min.x.abs())
-            .max(b2.min.y.abs())
-            .max(b2.max.x.abs())
-            .max(b2.max.y.abs());
-        // Degenerate or overflowed
-        let self_sq = self.square_length();
-        let rhs_sq = rhs.square_length();
-        if self_sq == 0.0 || rhs_sq == 0.0 || !self_sq.is_finite() || !rhs_sq.is_finite() {
-            return smallvec![];
-        }
-
-        let self_len = self_sq.sqrt();
-        let rhs_len = rhs_sq.sqrt();
-        let snap_tol = PAIR_ROUNDOFF_EPSILON * coord_scale;
-        let dist_tol = (CROSS_ROUNDOFF_EPSILON * self_len.max(rhs_len)).max(snap_tol);
-        if !b1.intersects_with_margin(&b2, dist_tol) {
-            return smallvec![];
-        }
-
+        let coord_scale = b1.max_abs().max(b2.max_abs());
         let v1 = self.to_vector();
         let v2 = rhs.to_vector();
+        let self_len = v1.length();
+        let rhs_len = v2.length();
+        if self_len == 0.0 || rhs_len == 0.0 || !self_len.is_finite() || !rhs_len.is_finite() {
+            return smallvec![];
+        }
+
+        // Canonicalize `(long, short)` up front (breaking equal-length ties canonically via
+        // `cmp_points`) so both the transverse/collinear boundary and collinear overlap checks
+        // use local overlap scale rather than inflating tolerances from a faraway endpoint on
+        // `long`, while preserving exact argument-order symmetry `a ∩ b == swap(b ∩ a)`.
+        let rhs_first = match self_len.total_cmp(&rhs_len) {
+            core::cmp::Ordering::Less => true,
+            core::cmp::Ordering::Greater => false,
+            core::cmp::Ordering::Equal => {
+                cmp_points(&[self.from, self.to], &[rhs.from, rhs.to]).is_lt()
+            }
+        };
+        let (long, short, long_len, short_len, swapped) = if rhs_first {
+            (rhs, self, rhs_len, self_len, true)
+        } else {
+            (self, rhs, self_len, rhs_len, false)
+        };
+
+        let aabb_margin =
+            (CROSS_ROUNDOFF_EPSILON * long_len).max(PAIR_ROUNDOFF_EPSILON * coord_scale);
+        if !b1.intersects_with_margin(&b2, aabb_margin) {
+            return smallvec![];
+        }
+
+        let long_v = long.to_vector();
+        let long_unit = long_v.normalize();
+        let near_span = (short.from - long.from)
+            .max_abs()
+            .min((short.from - long.to).max_abs())
+            .max(
+                (short.to - long.from)
+                    .max_abs()
+                    .min((short.to - long.to).max_abs()),
+            );
+        let short_mid = short.from.lerp(short.to, 0.5);
+        let t_mid = {
+            let df = short_mid - long.from;
+            let dt = short_mid - long.to;
+            if df.max_abs() <= dt.max_abs() {
+                (df / long_len).dot(long_unit).clamp(0.0, 1.0)
+            } else {
+                (1.0 - (-dt / long_len).dot(long_unit).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+            }
+        };
+        let overlap_scale = short
+            .from
+            .max_abs()
+            .max(short.to.max_abs())
+            .max(blended_endpoint_scale(long.from, long.to, t_mid));
+        let dist_tol = (CROSS_ROUNDOFF_EPSILON * near_span.max(short_len))
+            .max(PAIR_ROUNDOFF_EPSILON * overlap_scale);
+
         let det = v1.cross(v2);
+        let len_prod = self_len * rhs_len;
+        let use_fast = det.is_finite()
+            && len_prod >= NORMAL_SQUARE_FLOOR
+            && len_prod.is_finite()
+            && (long_len * long_len).is_finite()
+            && (short_len * short_len) >= NORMAL_SQUARE_FLOOR;
         // Match `dist_tol` so the transverse and collinear branches share an exact boundary
-        // with zero dead zone: when `|det| <= det_tol`, the shorter segment's endpoint
-        // deviation `|det| / max(|v1|, |v2|)` is guaranteed `<= dist_tol`.
-        let det_tol =
-            (CROSS_ROUNDOFF_EPSILON * self_len * rhs_len).max(snap_tol * self_len.max(rhs_len));
-        if det.abs() > det_tol {
-            let diff = rhs.from - self.from;
-            let t = diff.cross(v2) / det;
-            let u = diff.cross(v1) / det;
-            let tc = t.clamp(0.0, 1.0);
-            let uc = u.clamp(0.0, 1.0);
-            if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+        // with zero dead zone: since `dist_tol >= CROSS_ROUNDOFF_EPSILON * short_len`, whenever
+        // `|det| <= dist_tol * long_len`, the shorter segment's endpoint deviation
+        // `|det| / long_len` is guaranteed `<= dist_tol`.
+        let (is_transverse, u1, u2, unit_det) = if use_fast {
+            let det_tol = dist_tol * long_len;
+            (det.abs() > det_tol, Vector::zero(), Vector::zero(), 0.0)
+        } else {
+            let u1 = v1.normalize();
+            let u2 = v2.normalize();
+            let unit_det = u1.cross(u2);
+            let unit_det_tol = dist_tol / short_len;
+            (
+                unit_det.is_finite() && unit_det.abs() > unit_det_tol,
+                u1,
+                u2,
+                unit_det,
+            )
+        };
+        if is_transverse {
+            let local_snap_tol = |t_val: f64, u_val: f64| -> f64 {
+                PAIR_ROUNDOFF_EPSILON
+                    * blended_endpoint_scale(self.from, self.to, t_val)
+                        .max(blended_endpoint_scale(rhs.from, rhs.to, u_val))
+            };
+            // Anchor `diff = p_b - p_a` at the closest endpoint pair (with symmetric tie-breaking)
+            // so a faraway endpoint on a huge segment does not cancel digits near the crossing.
+            let dist_inf = |a: Point, b: Point| (a - b).max_abs();
+            let d00 = dist_inf(self.from, rhs.from);
+            let d11 = dist_inf(self.to, rhs.to);
+            let d01 = dist_inf(self.from, rhs.to);
+            let d10 = dist_inf(self.to, rhs.from);
+            let (sym_d, sym_pair) = if d00 <= d11 {
+                (d00, (false, false))
+            } else {
+                (d11, (true, true))
+            };
+            let (cross_d, cross_pair) = match d01.total_cmp(&d10) {
+                core::cmp::Ordering::Less => (d01, (false, true)),
+                core::cmp::Ordering::Greater => (d10, (true, false)),
+                core::cmp::Ordering::Equal => {
+                    if cmp_points(&[self.from, self.to], &[rhs.from, rhs.to]).is_lt() {
+                        (d01, (false, true))
+                    } else {
+                        (d10, (true, false))
+                    }
+                }
+            };
+            let (a_is_to, b_is_to) = if sym_d <= cross_d {
+                sym_pair
+            } else {
+                cross_pair
+            };
+            let pa = if a_is_to { self.to } else { self.from };
+            let pb = if b_is_to { rhs.to } else { rhs.from };
+            let diff = pb - pa;
+            let raw_t = if use_fast {
+                diff.cross(v2) / det
+            } else {
+                (diff / self_len).cross(u2) / unit_det
+            };
+            let (t_in, t_finite, tc) = if a_is_to {
+                let s_t = -raw_t;
+                (
+                    (0.0..=1.0).contains(&s_t),
+                    s_t.is_finite(),
+                    (1.0 - s_t.clamp(0.0, 1.0)).clamp(0.0, 1.0),
+                )
+            } else {
+                (
+                    (0.0..=1.0).contains(&raw_t),
+                    raw_t.is_finite(),
+                    raw_t.clamp(0.0, 1.0),
+                )
+            };
+            let raw_u = if use_fast {
+                diff.cross(v1) / det
+            } else {
+                (diff / rhs_len).cross(u1) / unit_det
+            };
+            let (u_in, u_finite, uc) = if b_is_to {
+                let s_u = -raw_u;
+                (
+                    (0.0..=1.0).contains(&s_u),
+                    s_u.is_finite(),
+                    (1.0 - s_u.clamp(0.0, 1.0)).clamp(0.0, 1.0),
+                )
+            } else {
+                (
+                    (0.0..=1.0).contains(&raw_u),
+                    raw_u.is_finite(),
+                    raw_u.clamp(0.0, 1.0),
+                )
+            };
+            if t_in && u_in {
                 return smallvec![(tc, uc)];
             }
-            if t.is_finite() && u.is_finite() {
-                if (self.sample(tc) - rhs.sample(uc)).length() <= snap_tol {
+            if t_finite && u_finite {
+                if (self.sample(tc) - rhs.sample(uc)).length() <= local_snap_tol(tc, uc) {
                     return smallvec![(tc, uc)];
                 }
+                let closest_param_on_seg =
+                    |seg: &LineSegment, v: Vector, seg_len: f64, p: Point| -> f64 {
+                        let df = p - seg.from;
+                        let dt = p - seg.to;
+                        let v_sq = v.square_length();
+                        if df.max_abs() <= dt.max_abs() {
+                            let dot = df.dot(v);
+                            if v_sq >= NORMAL_SQUARE_FLOOR && v_sq.is_finite() && dot.is_finite() {
+                                (dot / v_sq).clamp(0.0, 1.0)
+                            } else {
+                                (df / seg_len).dot(v.normalize()).clamp(0.0, 1.0)
+                            }
+                        } else {
+                            let dot = -dt.dot(v);
+                            if v_sq >= NORMAL_SQUARE_FLOOR && v_sq.is_finite() && dot.is_finite() {
+                                (1.0 - (dot / v_sq).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+                            } else {
+                                (1.0 - (-dt / seg_len).dot(v.normalize()).clamp(0.0, 1.0))
+                                    .clamp(0.0, 1.0)
+                            }
+                        }
+                    };
                 // At grazing crossings (`sin θ << 1`), a 1-ULP shift slides the infinite-line
                 // root along the segment by `ULP / sin θ`; project each clamped endpoint onto
                 // the other segment and pick the closer valid contact symmetrically.
-                let cand_u = if (0.0..=1.0).contains(&u) {
+                let cand_u = if u_in {
                     None
                 } else {
                     let ep = rhs.sample(uc);
-                    let t_ep = ((ep - self.from).dot(v1) / self_sq).clamp(0.0, 1.0);
+                    let t_ep = closest_param_on_seg(self, v1, self_len, ep);
                     let d = (self.sample(t_ep) - ep).length();
-                    (d <= snap_tol).then_some((d, (t_ep, uc)))
+                    (d <= local_snap_tol(t_ep, uc)).then_some((d, (t_ep, uc)))
                 };
-                let cand_t = if (0.0..=1.0).contains(&t) {
+                let cand_t = if t_in {
                     None
                 } else {
                     let ep = self.sample(tc);
-                    let u_ep = ((ep - rhs.from).dot(v2) / rhs_sq).clamp(0.0, 1.0);
+                    let u_ep = closest_param_on_seg(rhs, v2, rhs_len, ep);
                     let d = (ep - rhs.sample(u_ep)).length();
-                    (d <= snap_tol).then_some((d, (tc, u_ep)))
+                    (d <= local_snap_tol(tc, u_ep)).then_some((d, (tc, u_ep)))
                 };
                 match (cand_u, cand_t) {
                     (Some((du, hu)), Some((dt, ht))) => {
@@ -152,38 +317,39 @@ impl Intersections<LineSegment> for LineSegment {
             return smallvec![];
         }
 
-        // Parallel: canonicalize `(long, short)` so the longer segment (which has the smaller
-        // directional roundoff `ε · coord_scale / |v|` and avoids `param_on` overflow on extreme
-        // length ratios) defines the reference line, breaking exact length ties canonically so
-        // `a ∩ b == swap(b ∩ a)` holds identically.
-        let rhs_first = match self_len.total_cmp(&rhs_len) {
-            core::cmp::Ordering::Less => true,
-            core::cmp::Ordering::Greater => false,
-            core::cmp::Ordering::Equal => {
-                cmp_points(&[self.from, self.to], &[rhs.from, rhs.to]).is_lt()
-            }
+        // Parallel / collinear: anchor perpendicular distance at whichever endpoint of `long` is
+        // closer to each endpoint of `short` so a faraway endpoint on `long` cannot cancel digits.
+        let long_dist = |p: Point| -> f64 {
+            let df = p - long.from;
+            let dt = p - long.to;
+            let rel = if df.max_abs() <= dt.max_abs() { df } else { dt };
+            rel.cross(long_unit).abs()
         };
-        let (long, short, long_len, short_len, swapped) = if rhs_first {
-            (rhs, self, rhs_len, self_len, true)
-        } else {
-            (self, rhs, self_len, rhs_len, false)
-        };
-        let long_line = long.to_line();
-        if long_line.distance_to_point(short.from) > dist_tol
-            || long_line.distance_to_point(short.to) > dist_tol
-        {
+        if long_dist(short.from) > dist_tol || long_dist(short.to) > dist_tol {
             return smallvec![];
         }
 
         let param_on = |seg: &LineSegment, seg_len: f64, p: Point| {
             let v = seg.to_vector();
             let len_sq = v.square_length();
-            let d = p - seg.from;
-            let dot = d.dot(v);
-            if len_sq > 0.0 && len_sq.is_finite() && dot.is_finite() {
-                dot / len_sq
+            let df = p - seg.from;
+            let dt = p - seg.to;
+            if df.max_abs() <= dt.max_abs() {
+                let dot = df.dot(v);
+                if len_sq >= NORMAL_SQUARE_FLOOR && len_sq.is_finite() && dot.is_finite() {
+                    dot / len_sq
+                } else {
+                    (df / seg_len).dot(v.normalize())
+                }
             } else {
-                d.dot(v / seg_len) / seg_len
+                let dot = dt.dot(v);
+                let delta =
+                    if len_sq >= NORMAL_SQUARE_FLOOR && len_sq.is_finite() && dot.is_finite() {
+                        dot / len_sq
+                    } else {
+                        (dt / seg_len).dot(v.normalize())
+                    };
+                1.0 + delta
             }
         };
 
@@ -191,19 +357,35 @@ impl Intersections<LineSegment> for LineSegment {
         if !t_from.is_finite() || !t_to.is_finite() {
             return smallvec![];
         }
-        let arr @ [t_min, t_max] = [t_from.min(t_to), t_from.max(t_to)];
+        let (t_min, u_min, t_max, u_max) = if t_from <= t_to {
+            (t_from, 0.0, t_to, 1.0)
+        } else {
+            (t_to, 1.0, t_from, 0.0)
+        };
 
         // Disjoint collinear (check longitudinal separation against `dist_tol`).
         let t_margin = dist_tol / long_len;
         if t_min > 1.0 + t_margin || t_max < -t_margin {
             return smallvec![];
         }
-        let arr @ [t_low, t_high] = arr.map(|t| t.clamp(0., 1.));
-
-        let [u_low, u_high] = arr
-            .map(|t| param_on(short, short_len, long.sample(t)))
-            .map(|u| u.clamp(0.0, 1.0));
-        if (long.sample(t_low) - short.sample(u_low)).length() > dist_tol {
+        let (t_low, u_low) = if t_min < 0.0 {
+            (0.0, param_on(short, short_len, long.from).clamp(0.0, 1.0))
+        } else if t_min > 1.0 {
+            (1.0, param_on(short, short_len, long.to).clamp(0.0, 1.0))
+        } else {
+            (t_min, u_min)
+        };
+        let (t_high, u_high) = if t_max < 0.0 {
+            (0.0, param_on(short, short_len, long.from).clamp(0.0, 1.0))
+        } else if t_max > 1.0 {
+            (1.0, param_on(short, short_len, long.to).clamp(0.0, 1.0))
+        } else {
+            (t_max, u_max)
+        };
+        // Reject L∞-passing / L2-failing corner near-misses past `long`'s endpoints.
+        if (t_min > 1.0 || t_max < 0.0)
+            && (long.sample(t_low) - short.sample(u_low)).length() > dist_tol
+        {
             return smallvec![];
         }
 
@@ -221,33 +403,29 @@ impl Intersections<LineSegment> for LineSegment {
 }
 
 /// Projects candidate curve-line roots `t ∈ [0, 1]` onto `line_seg`, polishing each solver
-/// root in shifted Bernstein coordinates (`p_i - line_seg.from`, eliminating `coord_scale >> extent`
-/// translation cancellation) and verifying segment bounds against the local evaluation residual.
+/// root in shifted Bernstein coordinates relative to the closer endpoint of `line_seg`
+/// (eliminating both `coord_scale >> extent` translation cancellation and far-endpoint scale
+/// inflation) and verifying segment bounds against the local evaluation residual.
 fn filter_line_segment_roots<C: BezierCurve>(
     curve: &C,
     line_seg: &LineSegment,
+    line_len: f64,
+    unit_dir: Vector,
     overlap_extent: f64,
     roots: impl IntoIterator<Item = f64>,
 ) -> SmallVec<[(f64, f64); 3]> {
     let line_vec = line_seg.to_vector();
-    let line_len_sq = line_vec.square_length();
-    let line_len = line_len_sq.sqrt();
-    let unit_normal = line_vec.perp() / line_len;
-    let line_scale = line_seg
-        .from
-        .x
-        .abs()
-        .max(line_seg.from.y.abs())
-        .max(line_seg.to.x.abs())
-        .max(line_seg.to.y.abs());
+    let unit_normal = unit_dir.perp();
+    let from_mag = line_seg.from.max_abs();
+    let to_mag = line_seg.to.max_abs();
     let ctrl = curve.control_points();
-    // Shift control points relative to `line_seg.from` before Bernstein evaluation so large
-    // translations cancel exactly prior to polynomial evaluation, `u` projection, and polishing.
-    let ctrl_rel: SmallVec<[crate::geom::primitives::Vector; 4]> =
-        ctrl.iter().map(|&p| p - line_seg.from).collect();
-    let eval_rel = |t: f64| -> crate::geom::primitives::Vector {
+    // Shift control points relative to both line endpoints so roots near `from` (`u ≈ 0`) and
+    // roots near `to` (`u ≈ 1`) both evaluate without catastrophic cancellation.
+    let ctrl_rel_from: SmallVec<[Vector; 4]> = ctrl.iter().map(|&p| p - line_seg.from).collect();
+    let ctrl_rel_to: SmallVec<[Vector; 4]> = ctrl.iter().map(|&p| p - line_seg.to).collect();
+    let eval_rel = |rel: &[Vector], anchor: Point, t: f64| -> Vector {
         let s = 1.0 - t;
-        match ctrl_rel.as_slice() {
+        match rel {
             [v0, v1, v2] => *v0 * (s * s) + *v1 * (2.0 * s * t) + *v2 * (t * t),
             [v0, v1, v2, v3] => {
                 *v0 * (s * s * s)
@@ -255,12 +433,12 @@ fn filter_line_segment_roots<C: BezierCurve>(
                     + *v2 * (3.0 * s * t * t)
                     + *v3 * (t * t * t)
             }
-            _ => curve.sample(t) - line_seg.from,
+            _ => curve.sample(t) - anchor,
         }
     };
-    let deriv_rel = |t: f64| -> crate::geom::primitives::Vector {
+    let deriv_rel = |rel: &[Vector], t: f64| -> Vector {
         let s = 1.0 - t;
-        match ctrl_rel.as_slice() {
+        match rel {
             [v0, v1, v2] => (*v1 - *v0) * (2.0 * s) + (*v2 - *v1) * (2.0 * t),
             [v0, v1, v2, v3] => {
                 (*v1 - *v0) * (3.0 * s * s)
@@ -270,28 +448,33 @@ fn filter_line_segment_roots<C: BezierCurve>(
             _ => curve.derivative(t),
         }
     };
-    let eval_scale = |t: f64| -> f64 {
+    let curve_eval_scale = |t: f64| -> f64 {
         let s = 1.0 - t;
-        let mag = |p: Point| p.x.abs().max(p.y.abs());
         match ctrl.as_slice() {
-            [p0, p1, p2] => (s * s) * mag(*p0) + (2.0 * s * t) * mag(*p1) + (t * t) * mag(*p2),
-            [p0, p1, p2, p3] => {
-                (s * s * s) * mag(*p0)
-                    + (3.0 * s * s * t) * mag(*p1)
-                    + (3.0 * s * t * t) * mag(*p2)
-                    + (t * t * t) * mag(*p3)
+            [p0, p1, p2] => {
+                (s * s) * p0.max_abs() + (2.0 * s * t) * p1.max_abs() + (t * t) * p2.max_abs()
             }
-            _ => line_scale,
+            [p0, p1, p2, p3] => {
+                (s * s * s) * p0.max_abs()
+                    + (3.0 * s * s * t) * p1.max_abs()
+                    + (3.0 * s * t * t) * p2.max_abs()
+                    + (t * t * t) * p3.max_abs()
+            }
+            _ => from_mag.max(to_mag),
         }
-        .max(line_scale)
     };
-    let polish_signed_dist = |t_init: f64| -> f64 {
+    let closer_to_from = |t: f64| -> bool {
+        let pf = eval_rel(&ctrl_rel_from, line_seg.from, t);
+        let pt = eval_rel(&ctrl_rel_to, line_seg.to, t);
+        pf.max_abs() <= pt.max_abs()
+    };
+    let polish_signed_dist = |t_init: f64, rel: &[Vector], anchor: Point| -> f64 {
         let mut t = t_init;
         let mut best_t = t;
-        let mut best_d = eval_rel(t).dot(unit_normal).abs();
+        let mut best_d = eval_rel(rel, anchor, t).dot(unit_normal).abs();
         for _ in 0..4 {
-            let f = eval_rel(t).dot(unit_normal);
-            let df = deriv_rel(t).dot(unit_normal);
+            let f = eval_rel(rel, anchor, t).dot(unit_normal);
+            let df = deriv_rel(rel, t).dot(unit_normal);
             if df == 0.0 || !df.is_finite() {
                 break;
             }
@@ -300,7 +483,7 @@ fn filter_line_segment_roots<C: BezierCurve>(
                 break;
             }
             let next_t = (t + dt).clamp(0.0, 1.0);
-            let next_d = eval_rel(next_t).dot(unit_normal).abs();
+            let next_d = eval_rel(rel, anchor, next_t).dot(unit_normal).abs();
             if next_d >= best_d {
                 break;
             }
@@ -319,25 +502,70 @@ fn filter_line_segment_roots<C: BezierCurve>(
         }
         let mut tc = t.clamp(0.0, 1.0);
         if is_solver_root {
-            tc = polish_signed_dist(tc);
+            let (rel, anchor) = if closer_to_from(tc) {
+                (ctrl_rel_from.as_slice(), line_seg.from)
+            } else {
+                (ctrl_rel_to.as_slice(), line_seg.to)
+            };
+            tc = polish_signed_dist(tc, rel, anchor);
         }
-        let local_scale = eval_scale(tc);
-        let param_quant = f64::EPSILON * tc * deriv_rel(tc).length();
-        let tol = if is_solver_root {
-            (EPS_POW_2_3 * overlap_extent)
-                .max(PAIR_ROUNDOFF_EPSILON * local_scale)
-                .max(param_quant)
-        } else {
-            PAIR_ROUNDOFF_EPSILON * local_scale
+        let (rel, anchor, param, in_seg, uc, ep_rel, clamped_err, perp_err, line_eval_scale) =
+            if closer_to_from(tc) {
+                let rel = ctrl_rel_from.as_slice();
+                let pt_rel = eval_rel(rel, line_seg.from, tc);
+                let u = pt_rel.dot(unit_dir) / line_len;
+                if !u.is_finite() {
+                    return None;
+                }
+                let uc = u.clamp(0.0, 1.0);
+                let ep_rel = line_vec * uc;
+                (
+                    rel,
+                    line_seg.from,
+                    u,
+                    (0.0..=1.0).contains(&u),
+                    uc,
+                    ep_rel,
+                    (pt_rel - ep_rel).length(),
+                    (pt_rel - line_vec * u).length(),
+                    (1.0 - uc) * from_mag + uc * to_mag,
+                )
+            } else {
+                let rel = ctrl_rel_to.as_slice();
+                let pt_rel = eval_rel(rel, line_seg.to, tc);
+                // `s = 1 - u` retains full 53-bit precision near `u = 1` (`line_seg.to`).
+                let s = -pt_rel.dot(unit_dir) / line_len;
+                if !s.is_finite() {
+                    return None;
+                }
+                let sc = s.clamp(0.0, 1.0);
+                let uc = (1.0 - sc).clamp(0.0, 1.0);
+                let ep_rel = -line_vec * sc;
+                (
+                    rel,
+                    line_seg.to,
+                    s,
+                    (0.0..=1.0).contains(&s),
+                    uc,
+                    ep_rel,
+                    (pt_rel - ep_rel).length(),
+                    (pt_rel + line_vec * s).length(),
+                    sc * from_mag + (1.0 - sc) * to_mag,
+                )
+            };
+        let local_tol = |t_val: f64| -> f64 {
+            let local_scale = curve_eval_scale(t_val).max(line_eval_scale);
+            let param_quant = f64::EPSILON * t_val * deriv_rel(rel, t_val).length();
+            if is_solver_root {
+                (EPS_POW_2_3 * overlap_extent)
+                    .max(PAIR_ROUNDOFF_EPSILON * local_scale)
+                    .max(param_quant)
+            } else {
+                PAIR_ROUNDOFF_EPSILON * local_scale
+            }
         };
-        let pt_rel = eval_rel(tc);
-        let u = pt_rel.dot(line_vec) / line_len_sq;
-        if !u.is_finite() {
-            return None;
-        }
-        let uc = u.clamp(0.0, 1.0);
-        let ep_rel = line_vec * uc;
-        if (-SQRT_EPSILON..=1.0 + SQRT_EPSILON).contains(&u) && (pt_rel - ep_rel).length() <= tol {
+        let tol = local_tol(tc);
+        if (-SQRT_EPSILON..=1.0 + SQRT_EPSILON).contains(&param) && clamped_err <= tol {
             return Some((tc, uc));
         }
         // When `pt` lies on the infinite line but `u` slightly overhangs `[0, 1]` at a grazing
@@ -345,33 +573,17 @@ fn filter_line_segment_roots<C: BezierCurve>(
         // Project the clamped line endpoint `ep` onto `curve` via up to 4 Gauss–Newton steps
         // (so non-zero curvature/acceleration `O(dt² · |C''|)` converges quadratically) and
         // accept only if the true Euclidean distance `|curve(t_ep) - ep| <= tol`.
-        if !(0.0..=1.0).contains(&u) && (pt_rel - line_vec * u).length() <= tol {
-            let mut t_ep = tc;
-            let mut best_t = tc;
-            let mut best_err = (pt_rel - ep_rel).length();
-            for _ in 0..4 {
-                let p_cur = eval_rel(t_ep);
-                let deriv = deriv_rel(t_ep);
-                let deriv_sq = deriv.square_length();
-                if deriv_sq == 0.0 || !deriv_sq.is_finite() {
-                    break;
-                }
-                let dt = (ep_rel - p_cur).dot(deriv) / deriv_sq;
-                if !dt.is_finite() {
-                    break;
-                }
-                let next_t = (t_ep + dt).clamp(0.0, 1.0);
-                let next_err = (eval_rel(next_t) - ep_rel).length();
-                if next_err < best_err {
-                    best_err = next_err;
-                    best_t = next_t;
-                }
-                if (next_t - t_ep).abs() <= f64::EPSILON {
-                    break;
-                }
-                t_ep = next_t;
-            }
-            if best_err <= tol {
+        if !in_seg && perp_err <= tol {
+            let (best_t, _, best_err) = project_point_onto_curve(
+                |t_eval| {
+                    let p = eval_rel(rel, anchor, t_eval);
+                    let d = deriv_rel(rel, t_eval);
+                    (Vec2::new(p.x, p.y), Vec2::new(d.x, d.y))
+                },
+                Vec2::new(ep_rel.x, ep_rel.y),
+                tc,
+            );
+            if best_err <= local_tol(best_t) {
                 return Some((best_t, uc));
             }
         }
@@ -409,35 +621,36 @@ fn intersect_bezier_line<C: BezierCurve>(
     }
     let b1 = curve.fast_bounding_box();
     let b2 = line_seg.bounding_box();
-    let coord_scale = b1
-        .min
-        .x
-        .abs()
-        .max(b1.max.x.abs())
-        .max(b1.min.y.abs())
-        .max(b1.max.y.abs())
-        .max(b2.min.x.abs())
-        .max(b2.max.x.abs())
-        .max(b2.min.y.abs())
-        .max(b2.max.y.abs());
+    let coord_scale = b1.max_abs().max(b2.max_abs());
     if !b1.intersects_with_margin(&b2, PAIR_ROUNDOFF_EPSILON * coord_scale) {
         return smallvec![];
     }
     let line_vec = line_seg.to_vector();
-    let line_len_sq = line_vec.square_length();
-    if line_len_sq == 0.0 || !line_len_sq.is_finite() {
+    let line_len = line_vec.length();
+    if line_len == 0.0 || !line_len.is_finite() {
         return smallvec![];
     }
-    let line_len = line_len_sq.sqrt();
-    let normal = line_vec.perp();
+    let unit_dir = line_vec.normalize();
+    let unit_normal = unit_dir.perp();
+    // Anchor signed-distance evaluation at whichever line endpoint is closer to the curve so a
+    // faraway endpoint does not inject catastrophic cancellation into `p - anchor`.
+    let c_mid = Point::new(
+        f64::midpoint(b1.min.x, b1.max.x),
+        f64::midpoint(b1.min.y, b1.max.y),
+    );
+    let anchor = if (c_mid - line_seg.from).max_abs() <= (c_mid - line_seg.to).max_abs() {
+        line_seg.from
+    } else {
+        line_seg.to
+    };
+    let anchor_scale = b1.max_abs().max(anchor.max_abs());
     let max_dist = curve
         .control_points()
         .iter()
-        .map(|&p| (p - line_seg.from).dot(normal).abs())
+        .map(|&p| (p - anchor).dot(unit_normal).abs())
         .fold(0.0_f64, f64::max);
     let overlap_extent = b1.width().max(b1.height()).min(line_len);
-    let collinear_tol =
-        (EPS_POW_2_3 * overlap_extent).max(PAIR_ROUNDOFF_EPSILON * coord_scale) * line_len;
+    let collinear_tol = (EPS_POW_2_3 * overlap_extent).max(PAIR_ROUNDOFF_EPSILON * anchor_scale);
     if max_dist <= collinear_tol {
         return smallvec![];
     }
@@ -445,9 +658,40 @@ fn intersect_bezier_line<C: BezierCurve>(
     filter_line_segment_roots(
         curve,
         line_seg,
+        line_len,
+        unit_dir,
         overlap_extent,
-        curve.solve_signed_distance(line_seg.from, normal),
+        curve.solve_signed_distance(anchor, unit_normal),
     )
+}
+
+impl Intersections<QuadraticBezierSegment> for LineSegment {
+    fn intersections(&self, quad: &QuadraticBezierSegment) -> SmallVec<[(f64, f64); 3]> {
+        quad.intersections(self)
+            .into_iter()
+            .map(|(t, u)| (u, t))
+            .collect()
+    }
+}
+
+impl Intersections<CubicBezierSegment> for LineSegment {
+    fn intersections(&self, cubic: &CubicBezierSegment) -> SmallVec<[(f64, f64); 3]> {
+        cubic
+            .intersections(self)
+            .into_iter()
+            .map(|(t, u)| (u, t))
+            .collect()
+    }
+}
+
+impl Intersections<SvgArc> for LineSegment {
+    fn intersections(&self, svg_arc: &SvgArc) -> SmallVec<[(f64, f64); 3]> {
+        svg_arc
+            .intersections(self)
+            .into_iter()
+            .map(|(t, u)| (u, t))
+            .collect()
+    }
 }
 
 impl Intersections<LineSegment> for CubicBezierSegment {
@@ -645,6 +889,83 @@ mod tests {
             }
         }
 
+        /// Draws a curve pair mixing same-scale pairs with unbalanced multiscale pairs (one
+        /// endpoint stretched to `10^6..10^12` or a huge-radius near-full arc paired with a
+        /// normal curve near its gap) to catch global-scale tolerance inflation and far-endpoint
+        /// cancellation across all intersection solvers.
+        fn draw_multiscale_pair(
+            tc: &hegel::TestCase,
+            bounds: crate::geom::primitives::Box2D,
+        ) -> (Self, Self) {
+            use hegel::generators as gs;
+
+            use crate::geom::test_generators::{coord, svg_arc};
+
+            match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+                0 => {
+                    tc.event("pair_scale/unbalanced_far_endpoint");
+                    let a = Self::draw(tc, bounds);
+                    let far = 10.0_f64.powf(tc.draw(coord(6.0, 12.0)));
+                    let sign = if tc.draw(gs::booleans()) { 1.0 } else { -1.0 };
+                    let stretch_from = tc.draw(gs::booleans());
+                    let far_pt = point(sign * far, tc.draw(coord(-10.0, 10.0)));
+                    let b = match Self::draw(tc, bounds) {
+                        Self::Line(mut l) => {
+                            if stretch_from {
+                                l.from = far_pt;
+                            } else {
+                                l.to = far_pt;
+                            }
+                            Self::Line(l)
+                        }
+                        Self::Quad(mut q) => {
+                            if stretch_from {
+                                q.from = far_pt;
+                            } else {
+                                q.to = far_pt;
+                            }
+                            Self::Quad(q)
+                        }
+                        Self::Cubic(mut c) => {
+                            if stretch_from {
+                                c.from = far_pt;
+                            } else {
+                                c.to = far_pt;
+                            }
+                            Self::Cubic(c)
+                        }
+                        Self::Arc(mut s) => {
+                            if stretch_from {
+                                s.from = far_pt;
+                            } else {
+                                s.to = far_pt;
+                            }
+                            Self::Arc(s)
+                        }
+                    };
+                    if tc.draw(gs::booleans()) {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    }
+                }
+                1 => {
+                    tc.event("pair_scale/huge_near_full_arc");
+                    let r_big = 10.0_f64.powf(tc.draw(coord(6.0, 11.0)));
+                    let mut big_arc = tc.draw(svg_arc(bounds));
+                    big_arc.radii = crate::geom::primitives::vector(r_big, r_big);
+                    big_arc.flags.large_arc = true;
+                    let other = Self::draw(tc, bounds);
+                    if tc.draw(gs::booleans()) {
+                        (Self::Arc(big_arc), other)
+                    } else {
+                        (other, Self::Arc(big_arc))
+                    }
+                }
+                _ => (Self::draw(tc, bounds), Self::draw(tc, bounds)),
+            }
+        }
+
         fn sample(&self, t: f64) -> Point {
             match self {
                 Self::Line(c) => c.sample(t),
@@ -769,21 +1090,9 @@ mod tests {
         fn intersections(&self, other: &Self) -> SmallVec<[(f64, f64); 3]> {
             match (self, other) {
                 (Self::Line(a), Self::Line(b)) => a.intersections(b),
-                (Self::Line(a), Self::Quad(b)) => b
-                    .intersections(a)
-                    .into_iter()
-                    .map(|(u, t)| (t, u))
-                    .collect(),
-                (Self::Line(a), Self::Cubic(b)) => b
-                    .intersections(a)
-                    .into_iter()
-                    .map(|(u, t)| (t, u))
-                    .collect(),
-                (Self::Line(a), Self::Arc(b)) => b
-                    .intersections(a)
-                    .into_iter()
-                    .map(|(u, t)| (t, u))
-                    .collect(),
+                (Self::Line(a), Self::Quad(b)) => a.intersections(b),
+                (Self::Line(a), Self::Cubic(b)) => a.intersections(b),
+                (Self::Line(a), Self::Arc(b)) => a.intersections(b),
                 (Self::Quad(a), Self::Line(b)) => a.intersections(b),
                 (Self::Quad(a), Self::Quad(b)) => a.intersections(b),
                 (Self::Quad(a), Self::Cubic(b)) => a.intersections(b),
@@ -832,27 +1141,20 @@ mod tests {
             hits.len(),
             c1.bezout_bound(c2)
         );
-        let union = c1.bounding_box().union(&c2.bounding_box());
-        let extent = union.width().max(union.height());
-        let coord_scale = union
-            .min
-            .x
-            .abs()
-            .max(union.min.y.abs())
-            .max(union.max.x.abs())
-            .max(union.max.y.abs());
-        let arc_radii = |c: &TestCurve| -> Option<(f64, f64)> {
-            match c {
-                TestCurve::Arc(a) => a.to_curved_double_double_arc().map(|exact| {
-                    let rx = exact.radii.x.abs().to_f64();
-                    let ry = exact.radii.y.abs().to_f64();
-                    (rx.min(ry), rx.max(ry))
-                }),
-                _ => None,
-            }
+        let b1 = c1.bounding_box();
+        let b2 = c2.bounding_box();
+        let e1 = b1.width().max(b1.height());
+        let e2 = b2.width().max(b2.height());
+        let pair_scale = if e1 > 0.0 && e2 > 0.0 {
+            e1.min(e2)
+        } else {
+            e1.max(e2)
         };
-        let (arc1, arc2) = (arc_radii(c1), arc_radii(c2));
-        let has_curved_arc = arc1.is_some() || arc2.is_some();
+        let is_curved_arc = |c: &TestCurve| match c {
+            TestCurve::Arc(a) => a.to_curved_double_double_arc().is_some(),
+            _ => false,
+        };
+        let has_curved_arc = is_curved_arc(c1) || is_curved_arc(c2);
 
         for (i, &(t, u)) in hits.iter().enumerate() {
             assert!(
@@ -871,34 +1173,24 @@ mod tests {
             let p1 = c1.sample(t);
             let p2 = c2.sample(u);
             let residual = (p1 - p2).length();
-            let tol = if has_curved_arc {
-                let min_r = [arc1, arc2]
-                    .into_iter()
-                    .flatten()
-                    .map(|(lo, _)| lo)
-                    .fold(f64::INFINITY, f64::min);
-                let max_r = [arc1, arc2]
-                    .into_iter()
-                    .flatten()
-                    .map(|(_, hi)| hi)
-                    .fold(extent, f64::max);
-                let unit_roundoff = if min_r > 0.0 && min_r.is_finite() {
-                    (4.0 * f64::EPSILON * (coord_scale / min_r).max(1.0)).min(1e-6)
-                } else {
-                    1e-6
-                };
-                // Analytical worst-case world-space tangential snap on unit circle:
-                // `√(2 · unit_roundoff) * max_r` (plus `4×` headroom for `f64` endpoint drift).
-                let tangency_band = 4.0 * (2.0 * unit_roundoff).sqrt() * max_r;
-                tangency_band.max(1e-5 * max_r).max(1e-9 * coord_scale)
+            let d1 = c1.derivative(t).length();
+            let d2 = c2.derivative(u).length();
+            // Account for irreducible 1-ULP quantization of returned `(t: f64, u: f64)`.
+            let param_quant = if d1.is_finite() && d2.is_finite() {
+                f64::EPSILON * (t * d1 + u * d2)
             } else {
-                // Non-arc pairs solve in `[-1, 1]²` within `max(EPS_POW_2_3 * extent, 8ε * coord_scale)`
-                // (capped at `1e-6 * extent` under extreme `coord_scale / extent`).
-                (4e-6 * extent).max(1e-10 * coord_scale)
+                0.0
             };
+            let local_coord_scale = p1.x.abs().max(p1.y.abs()).max(p2.x.abs()).max(p2.y.abs());
+            let base_tol = if has_curved_arc {
+                (1e-4 * pair_scale).max(1e-9 * local_coord_scale)
+            } else {
+                (4e-6 * pair_scale).max(1e-10 * local_coord_scale)
+            };
+            let tol = base_tol + param_quant;
             assert!(
                 residual <= tol,
-                "{ctx}: unsound intersection ({t}, {u}) residual {residual:e} > {tol:e} (p1={p1:?}, p2={p2:?}) for {c1:?} × {c2:?}"
+                "{ctx}: unsound intersection ({t}, {u}) residual {residual:e} > {tol:e} (pair_scale={pair_scale:e}, local_scale={local_coord_scale:e}, param_quant={param_quant:e}, p1={p1:?}, p2={p2:?}) for {c1:?} × {c2:?}"
             );
         }
     }
@@ -912,8 +1204,7 @@ mod tests {
             test_generators::{affine_transform, coord},
         };
 
-        let c1 = TestCurve::draw(&tc, BOUNDS);
-        let c2 = TestCurve::draw(&tc, BOUNDS);
+        let (c1, c2) = TestCurve::draw_multiscale_pair(&tc, BOUNDS);
         tc.event(c1.pair_label(&c2));
         let angle = Angle::radians(tc.draw(coord(-TAU, TAU)));
         // Mix proper rotations (`det = +1`), exact axis swap `(x, y) ↔ (y, x)`, and arbitrary
@@ -1444,7 +1735,7 @@ mod tests {
                 draw_param(&tc, "crossing/endpoint_u0", prefer_pole_u0),
             )
         };
-        // Occasionally shrink either normal-sized `c1` or `c2` by 100:1..10,000:1 to stress
+        // Occasionally shrink either normal-sized `c1` or `c2` by 100:1..10^8:1 to stress
         // extreme size-ratio pairs in both zoom directions (avoiding shrinking micro-sweep arcs).
         let (raw_c1, raw_c2) = if !prefer_pole_u0
             && tc.draw(
@@ -1453,7 +1744,7 @@ mod tests {
                     .max_value(4),
             ) == 0
         {
-            let shrink = 10.0_f64.powf(tc.draw(coord(-4.0, -2.0)));
+            let shrink = 10.0_f64.powf(tc.draw(coord(-8.0, -2.0)));
             let tf = Transform::scale(shrink, shrink);
             if tc.draw(hegel::generators::booleans())
                 && (raw_c1.sample(1.0) - raw_c1.sample(0.0)).length() >= 1e-2
@@ -1648,8 +1939,9 @@ mod tests {
         use crate::geom::{primitives::Transform, test_generators::coord};
 
         // Mix continuous decimal scales (`10^-6..10^6`) with exact power-of-2 scales spanning
-        // `2^-332..2^332` (`~1e-100..1e100`), which introduce zero mantissa rounding and expose
-        // unscaled epsilons, `square_length()` underflow/overflow, and `hypot` overflow.
+        // `2^-600..2^600` (`~2.4e-181..4.1e180`), crossing `sqrt(f64::MAX) ≈ 1.3e154` and
+        // `sqrt(f64::MIN_POSITIVE) ≈ 1.5e-154` with zero mantissa rounding to expose unscaled
+        // epsilons, `square_length()` underflow/overflow, and `hypot` overflow.
         let scale = match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
             0 => {
                 let exp = tc.draw(coord(-6.0, 6.0));
@@ -1658,12 +1950,12 @@ mod tests {
             }
             1 => {
                 tc.event("scale/pow2_extreme_small");
-                let k = tc.draw(gs::integers::<i32>().min_value(-332).max_value(-30));
+                let k = tc.draw(gs::integers::<i32>().min_value(-600).max_value(-30));
                 2.0_f64.powi(k)
             }
             2 => {
                 tc.event("scale/pow2_extreme_large");
-                let k = tc.draw(gs::integers::<i32>().min_value(30).max_value(332));
+                let k = tc.draw(gs::integers::<i32>().min_value(30).max_value(600));
                 2.0_f64.powi(k)
             }
             _ => {
@@ -1674,8 +1966,7 @@ mod tests {
         };
         let scale_tf = Transform::scale(scale, scale);
 
-        let c1 = TestCurve::draw(&tc, BOUNDS);
-        let c2 = TestCurve::draw(&tc, BOUNDS);
+        let (c1, c2) = TestCurve::draw_multiscale_pair(&tc, BOUNDS);
         tc.event(c1.pair_label(&c2));
 
         let sc1 = c1.transformed(&scale_tf);

@@ -32,6 +32,8 @@ pub(in crate::geom) trait Scalar:
     const TWO: Self;
     const INFINITY: Self;
     const NAN: Self;
+    /// Machine epsilon (`2^-52` for `f64`, `2^-104` for `DoubleDouble`).
+    const EPSILON: Self;
     const MANTISSA_BITS: u32;
     /// Leading-coefficient degree-drop threshold for normalized `O(1)` polynomials.
     const DEGENERATE_COEFF_TOL: Self;
@@ -68,12 +70,12 @@ pub(in crate::geom) trait Scalar:
     fn sum_of_products(a: Self, b: Self, c: Self, d: Self) -> Self;
     fn diff_of_products(a: Self, b: Self, c: Self, d: Self) -> Self;
     fn total_cmp(&self, other: &Self) -> Ordering;
-    fn scale_pow2_for_quadratic(
-        a: Self,
-        b: Self,
-        c: Self,
-        max_coeff: Self,
-    ) -> (Self, Self, Self, Self);
+    /// Exact unbiased IEEE-754 binary exponent of a strictly positive finite scalar
+    /// (normal or subnormal) such that `self.abs().scale_pow2(-self.pow2_exp()) ∈ [1, 2)`.
+    fn pow2_exp(self) -> i32;
+    /// Multiplies `self` by `2^exp` via bit-exact IEEE-754 exponent shifts (0 ULP rounding
+    /// whenever the result remains in normal range).
+    fn scale_pow2(self, exp: i32) -> Self;
 }
 
 impl Scalar for f64 {
@@ -82,6 +84,7 @@ impl Scalar for f64 {
     const TWO: Self = 2.0;
     const INFINITY: Self = Self::INFINITY;
     const NAN: Self = Self::NAN;
+    const EPSILON: Self = Self::EPSILON;
     const MANTISSA_BITS: u32 = Self::MANTISSA_DIGITS;
     const DEGENERATE_COEFF_TOL: Self = DEGENERATE_COEFF_TOL;
     const NORMALIZED_ZERO_TOL: Self = EPS_POW_2_3;
@@ -172,19 +175,37 @@ impl Scalar for f64 {
         Self::total_cmp(self, other)
     }
     #[inline]
-    fn scale_pow2_for_quadratic(
-        a: Self,
-        b: Self,
-        c: Self,
-        max_coeff: Self,
-    ) -> (Self, Self, Self, Self) {
-        let exp = (((max_coeff.to_bits() >> 52) & 0x7ff) as i32 - 1023).clamp(-1022, 1022);
-        if exp.abs() <= Self::MAX_EXP / 4 {
-            (a, b, c, max_coeff)
+    fn pow2_exp(self) -> i32 {
+        const SUBNORMAL_SCALE: f64 = f64::from_bits((1023 + 54) << 52); // 2^54
+        let v = self.abs();
+        let (norm, bias) = if v < Self::MIN_POSITIVE {
+            (v * SUBNORMAL_SCALE, 1023 + 54)
         } else {
-            let inv = Self::from_bits(u64::from((1023 - exp).cast_unsigned()) << 52);
-            (a * inv, b * inv, c * inv, max_coeff * inv)
+            (v, 1023)
+        };
+        (((norm.to_bits() >> 52) & 0x7ff) as i32) - bias
+    }
+    #[inline]
+    fn scale_pow2(mut self, mut exp: i32) -> Self {
+        if self == 0.0 || !self.is_finite() || exp == 0 {
+            return self;
         }
+        let pow2 = |e: i32| Self::from_bits(u64::from((e + 1023).cast_unsigned()) << 52);
+        while exp > 1022 {
+            self *= pow2(1022);
+            exp -= 1022;
+            if !self.is_finite() {
+                return self;
+            }
+        }
+        while exp < -1022 {
+            self *= pow2(-1022);
+            exp += 1022;
+            if self == 0.0 {
+                return self;
+            }
+        }
+        self * pow2(exp)
     }
 }
 
@@ -194,6 +215,7 @@ impl Scalar for DoubleDouble {
     const TWO: Self = Self::TWO;
     const INFINITY: Self = Self::from_f64(f64::INFINITY);
     const NAN: Self = Self::from_f64(f64::NAN);
+    const EPSILON: Self = Self::EPSILON;
     const MANTISSA_BITS: u32 = 106;
     /// Leading-coefficient drop threshold for ~106-bit normalized polynomials (`256·ε_dd ≈ 1.26e-29`).
     const DEGENERATE_COEFF_TOL: Self = Self::EPSILON.mul_pow2(256.0);
@@ -292,24 +314,30 @@ impl Scalar for DoubleDouble {
         Self::total_cmp(self, other)
     }
     #[inline]
-    fn scale_pow2_for_quadratic(
-        a: Self,
-        b: Self,
-        c: Self,
-        max_coeff: Self,
-    ) -> (Self, Self, Self, Self) {
-        let exp = (((max_coeff.to_f64().to_bits() >> 52) & 0x7ff) as i32 - 1023).clamp(-1022, 1022);
-        if exp.abs() <= f64::MAX_EXP / 4 {
-            (a, b, c, max_coeff)
-        } else {
-            let inv = f64::from_bits(u64::from((1023 - exp).cast_unsigned()) << 52);
-            (
-                a.mul_pow2(inv),
-                b.mul_pow2(inv),
-                c.mul_pow2(inv),
-                max_coeff.mul_pow2(inv),
-            )
+    fn pow2_exp(self) -> i32 {
+        self.to_f64().pow2_exp()
+    }
+    #[inline]
+    fn scale_pow2(mut self, mut exp: i32) -> Self {
+        if self == Self::ZERO || !self.is_finite() || exp == 0 {
+            return self;
         }
+        let pow2 = |e: i32| f64::from_bits(u64::from((e + 1023).cast_unsigned()) << 52);
+        while exp > 1022 {
+            self = self.mul_pow2(pow2(1022));
+            exp -= 1022;
+            if !self.is_finite() {
+                return self;
+            }
+        }
+        while exp < -1022 {
+            self = self.mul_pow2(pow2(-1022));
+            exp += 1022;
+            if self == Self::ZERO {
+                return self;
+            }
+        }
+        self.mul_pow2(pow2(exp))
     }
 }
 

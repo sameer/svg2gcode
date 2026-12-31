@@ -69,10 +69,13 @@ pub(in crate::geom) fn polish_curve_pair_with_deriv<S: Scalar>(
         if d_scale == S::ZERO || !d_scale.is_finite() {
             break;
         }
-        let inv_scale = S::ONE / d_scale;
-        let j1 = d1.scale(inv_scale);
-        let j2 = d2.scale(inv_scale);
-        let f = diff.scale(inv_scale);
+        // Exact power-of-2 Jacobian rescaling (`0 ULP` rounding, subnormal-safe).
+        let scale_exp = -d_scale.pow2_exp();
+        let scale_vec =
+            |v: Vec2<S>| Vec2::new(v.x.scale_pow2(scale_exp), v.y.scale_pow2(scale_exp));
+        let j1 = scale_vec(d1);
+        let j2 = scale_vec(d2);
+        let f = scale_vec(diff);
         if !f.x.is_finite() || !f.y.is_finite() {
             break;
         }
@@ -138,7 +141,7 @@ pub(in crate::geom) fn polish_curve_pair_with_deriv<S: Scalar>(
             let t1_clamped = raw_t1 < S::ZERO || raw_t1 > S::ONE;
             let t2_clamped = raw_t2 < S::ZERO || raw_t2 > S::ONE;
             if t1_clamped && !t2_clamped && c > S::ZERO {
-                let f_wall = (next_p1 - p2).scale(inv_scale);
+                let f_wall = scale_vec(next_p1 - p2);
                 let dt2_1d = f_wall.dot(j2) / (c * (S::ONE + lambda));
                 if dt2_1d.is_finite() {
                     let cand_t2 = (t2 + dt2_1d).clamp_unit();
@@ -154,7 +157,7 @@ pub(in crate::geom) fn polish_curve_pair_with_deriv<S: Scalar>(
                     }
                 }
             } else if t2_clamped && !t1_clamped && a > S::ZERO {
-                let f_wall = (p1 - next_p2).scale(inv_scale);
+                let f_wall = scale_vec(p1 - next_p2);
                 let dt1_1d = -f_wall.dot(j1) / (a * (S::ONE + lambda));
                 if dt1_1d.is_finite() {
                     let cand_t1 = (t1 + dt1_1d).clamp_unit();
@@ -203,6 +206,60 @@ pub(in crate::geom) fn polish_curve_pair_with_deriv<S: Scalar>(
     }
 
     (t1, t2, p1, p2)
+}
+
+/// Refines a closest-point seed `t_seed ∈ [0, 1]` on a curve to a fixed `target` via up to 4
+/// monotone, scale-invariant 1D Gauss–Newton steps (exact power-of-2 derivative rescaling prevents
+/// `|d|²` overflow/underflow across the full IEEE-754 exponent range), returning
+/// `(best_t, best_pos, best_dist)`.
+pub(in crate::geom) fn project_point_onto_curve<S: Scalar>(
+    eval_deriv: impl Fn(S) -> (Vec2<S>, Vec2<S>),
+    target: Vec2<S>,
+    t_seed: S,
+) -> (S, Vec2<S>, S) {
+    let mut t = t_seed.clamp_unit();
+    let mut best_t = t;
+    let (mut pos, mut deriv) = eval_deriv(t);
+    let mut best_pos = pos;
+    let mut best_dist = (target - pos).length();
+    for _ in 0..4 {
+        if !best_dist.is_finite() || best_dist == S::ZERO {
+            break;
+        }
+        let d_scale = deriv.x.abs().max(deriv.y.abs());
+        if d_scale == S::ZERO || !d_scale.is_finite() {
+            break;
+        }
+        let diff = target - pos;
+        let diff_scale = diff.x.abs().max(diff.y.abs());
+        if diff_scale == S::ZERO || !diff_scale.is_finite() {
+            break;
+        }
+        let d_exp = -d_scale.pow2_exp();
+        let f_exp = -diff_scale.pow2_exp();
+        let dn = Vec2::new(deriv.x.scale_pow2(d_exp), deriv.y.scale_pow2(d_exp));
+        let fn_v = Vec2::new(diff.x.scale_pow2(f_exp), diff.y.scale_pow2(f_exp));
+        let dt = (fn_v.dot(dn) / dn.square_length()).scale_pow2(d_exp - f_exp);
+        if !dt.is_finite() {
+            break;
+        }
+        let next_t = (t + dt).clamp_unit();
+        let (next_pos, next_deriv) = eval_deriv(next_t);
+        let next_dist = (target - next_pos).length();
+        if next_dist >= best_dist {
+            break;
+        }
+        best_dist = next_dist;
+        best_t = next_t;
+        best_pos = next_pos;
+        if (next_t - t).abs() <= S::EPSILON {
+            break;
+        }
+        t = next_t;
+        pos = next_pos;
+        deriv = next_deriv;
+    }
+    (best_t, best_pos, best_dist)
 }
 
 /// Polishes a candidate 2D curve-pair contact `(t1, t2)` given separate position and derivative
@@ -272,6 +329,7 @@ mod tests {
         t: f64,
         split_a: f64,
         split_b: f64,
+        extra_split_tol: f64,
     ) {
         let bbox = curve.bounding_box();
         let fast_bbox = curve.fast_bounding_box();
@@ -312,9 +370,10 @@ mod tests {
         let mapped_t = split_a + t * (split_b - split_a);
         let sub_pt = sub.sample(t);
         let orig_pt = curve.sample(mapped_t);
+        let split_tol = (1e-8 * size).max(extra_split_tol);
         assert!(
-            (sub_pt - orig_pt).length() <= 1e-8 * size,
-            "split_range mismatch at t={t} in {split_a}..{split_b}: sub_curve={sub:?}, sub={sub_pt:?}, orig={orig_pt:?}, diff={:e}, size={size:e}",
+            (sub_pt - orig_pt).length() <= split_tol,
+            "split_range mismatch at t={t} in {split_a}..{split_b}: sub_curve={sub:?}, sub={sub_pt:?}, orig={orig_pt:?}, diff={:e}, tol={split_tol:e}, size={size:e}",
             (sub_pt - orig_pt).length()
         );
 
@@ -325,10 +384,11 @@ mod tests {
             "split discontinuity at s={split_a}"
         );
         let union_bbox = left.bounding_box().union(&right.bounding_box());
+        let bbox_union_tol = (1e-7 * size).max(extra_split_tol);
         assert!(
-            (union_bbox.min - bbox.min).length() <= 1e-7 * size
-                && (union_bbox.max - bbox.max).length() <= 1e-7 * size,
-            "split bbox union mismatch: union={union_bbox:?}, orig={bbox:?}"
+            (union_bbox.min - bbox.min).length() <= bbox_union_tol
+                && (union_bbox.max - bbox.max).length() <= bbox_union_tol,
+            "split bbox union mismatch: union={union_bbox:?}, orig={bbox:?}, tol={bbox_union_tol:e}"
         );
 
         // 3. Central finite-difference derivative, tangent, and normal check
@@ -400,11 +460,11 @@ mod tests {
         let xform = tc.draw(affine_transform(3.0, 50.0));
 
         let line: LineSegment = tc.draw(line_segment(BOUNDS));
-        assert_param_curve_laws(&line, t, a, b);
+        assert_param_curve_laws(&line, t, a, b, 0.0);
         assert_transform_commutes(&line, &xform, t);
 
         let quad: QuadraticBezierSegment = tc.draw(quadratic_bezier(BOUNDS));
-        assert_param_curve_laws(&quad, t, a, b);
+        assert_param_curve_laws(&quad, t, a, b, 0.0);
         assert_transform_commutes(&quad, &xform, t);
 
         // Degree elevation preserves position and derivative, and endpoint tangents match legs
@@ -423,7 +483,7 @@ mod tests {
         assert!((quad.derivative(1.0) - (quad.to - quad.ctrl) * 2.0).length() <= 1e-10 * q_scale);
 
         let cubic: CubicBezierSegment = tc.draw(cubic_bezier(BOUNDS));
-        assert_param_curve_laws(&cubic, t, a, b);
+        assert_param_curve_laws(&cubic, t, a, b, 0.0);
         assert_transform_commutes(&cubic, &xform, t);
         let c_scale = cubic.bounding_box().size().length().max(1.0);
         assert!(
@@ -441,7 +501,51 @@ mod tests {
         );
 
         let curved_svg = tc.draw(svg_arc(BOUNDS));
-        assert_param_curve_laws(&curved_svg, t, a, b);
+        // SVG 1.1 F.6.5 center reconstruction from `f64` endpoints `(from, to)` has two
+        // irreducible conditioning regimes on `split` / `split_range` subarcs:
+        // - Near-semicircle (`|cos(s/2)| << 1`): `O(max_r * δ / max(|cos(s/2)|, √δ))` where
+        //   `δ = 4·ε·ep_scale / min_r`.
+        // - Near-full (`s > π`, `|sin(s/2)| << 1`): chord-normal rotation `O(max_r * δ / |sin(s/2)|)`.
+        // On normal arcs both terms are `O(ε·ep_scale) << 1e-8 * size`.
+        let svg_split_cond = {
+            let resolved = curved_svg.to_arc();
+            let orig_sweep = resolved.sweep_angle.radians.abs();
+            let min_r = resolved.radii.x.abs().min(resolved.radii.y.abs());
+            let max_r = resolved.radii.x.abs().max(resolved.radii.y.abs());
+            let ep_scale = curved_svg
+                .from
+                .x
+                .abs()
+                .max(curved_svg.from.y.abs())
+                .max(curved_svg.to.x.abs())
+                .max(curved_svg.to.y.abs())
+                .max(1.0);
+            if min_r > 0.0 {
+                let delta = 4.0 * f64::EPSILON * ep_scale / min_r;
+                [
+                    orig_sweep,
+                    orig_sweep * (b - a),
+                    orig_sweep * a,
+                    orig_sweep * (1.0 - a),
+                ]
+                .into_iter()
+                .filter(|&s| s >= crate::geom::SQRT_EPSILON)
+                .map(|s| {
+                    let half = 0.5 * s;
+                    let semi = 4.0 * max_r * delta / half.cos().abs().max(delta.sqrt());
+                    let full = if s > core::f64::consts::PI {
+                        4.0 * max_r * delta / (2.0 * half.sin().abs()).max(delta)
+                    } else {
+                        0.0
+                    };
+                    semi.max(full)
+                })
+                .fold(0.0_f64, f64::max)
+            } else {
+                0.0
+            }
+        };
+        assert_param_curve_laws(&curved_svg, t, a, b, svg_split_cond);
 
         // Large-coordinate (`coord_scale >> extent`) fast-vs-exact bounding-box enclosure for
         // `SvgArc` (both normal-extent and near-ULP tiny-extent arcs), exercising `mid ± bound`
@@ -483,11 +587,12 @@ mod tests {
         } else {
             curved_svg.to_arc()
         };
-        assert_param_curve_laws(&arc, t, a, b);
+        assert_param_curve_laws(&arc, t, a, b, 0.0);
+        assert_transform_commutes(&arc, &xform, t);
 
         // Straight-line `SvgArc` obeys all `ParamCurve` and affine transform laws identically to a line.
         let straight_svg = tc.draw(straight_line_svg_arc(BOUNDS));
-        assert_param_curve_laws(&straight_svg, t, a, b);
+        assert_param_curve_laws(&straight_svg, t, a, b, 0.0);
         assert_transform_commutes(&straight_svg, &xform, t);
     }
 

@@ -1,7 +1,7 @@
 use core::ops::Range;
 
 use crate::geom::{
-    CROSS_ROUNDOFF_EPSILON,
+    CROSS_ROUNDOFF_EPSILON, NORMAL_SQUARE_FLOOR,
     primitives::{Box2D, Point, Transform, Vector},
     traits::{BoundingBox, ParamCurve, Transformable},
 };
@@ -26,7 +26,8 @@ impl Line {
         let det = self.vector.cross(other.vector);
         let len_prod = len1 * len2;
         let diff = other.point - self.point;
-        let fast_t_u = if det.is_finite() && len_prod > 0.0 && len_prod.is_finite() {
+        let fast_t_u = if det.is_finite() && len_prod >= NORMAL_SQUARE_FLOOR && len_prod.is_finite()
+        {
             if det.abs() <= CROSS_ROUNDOFF_EPSILON * len_prod {
                 return None;
             }
@@ -51,8 +52,8 @@ impl Line {
                 }
             }
         } else {
-            let v1 = self.vector / len1;
-            let v2 = other.vector / len2;
+            let v1 = self.vector.normalize();
+            let v2 = other.vector.normalize();
             let unit_det = v1.cross(v2);
             if !unit_det.is_finite() || unit_det.abs() <= CROSS_ROUNDOFF_EPSILON {
                 return None;
@@ -133,7 +134,11 @@ impl LineSegment {
         let d_to = pt - self.to;
         let dot_from = d_from.dot(v);
         let dot_to = d_to.dot(v);
-        if len_sq > 0.0 && len_sq.is_finite() && dot_from.is_finite() && dot_to.is_finite() {
+        if len_sq >= NORMAL_SQUARE_FLOOR
+            && len_sq.is_finite()
+            && dot_from.is_finite()
+            && dot_to.is_finite()
+        {
             if dot_from <= 0.0 {
                 return self.from;
             }
@@ -152,7 +157,7 @@ impl LineSegment {
         if len == 0.0 || !len.is_finite() {
             return self.from;
         }
-        let dir = v / len;
+        let dir = v.normalize();
         let p_from = d_from.dot(dir);
         let p_to = d_to.dot(dir);
         if p_from <= 0.0 {

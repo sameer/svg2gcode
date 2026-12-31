@@ -3,7 +3,37 @@
 //! <https://en.wikipedia.org/wiki/Green%27s_theorem#Area_calculation>
 
 use super::{Arc, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc};
-use crate::geom::{primitives::Point, traits::ParamCurve};
+use crate::geom::{
+    primitives::{Point, Scalar, Vector},
+    traits::ParamCurve,
+};
+
+/// Safe coordinate-magnitude band `[2^-470, 2^470]` within which quadratic cross-product area
+/// terms (`O(10 · c²)`) neither overflow `f64::MAX` nor lose precision in subnormals.
+const AREA_SAFE_MIN: f64 = f64::from_bits((1023 - 470) << 52);
+const AREA_SAFE_MAX: f64 = f64::from_bits((1023 + 470) << 52);
+
+/// Evaluates a degree-2 homogeneous signed-area formula with zero-ULP power-of-two coordinate
+/// rescaling whenever `max_c` falls outside `[2^-470, 2^470]` (preventing intermediate `∞ - ∞`
+/// `NaN` in `diff_of_products` near `f64::MAX` and subnormal precision loss near `2^-511`).
+#[inline]
+fn scaled_area(max_c: f64, compute: impl FnOnce(i32) -> f64) -> f64 {
+    if max_c == 0.0 || !max_c.is_finite() || (AREA_SAFE_MIN..=AREA_SAFE_MAX).contains(&max_c) {
+        compute(0)
+    } else {
+        let exp = max_c.pow2_exp();
+        compute(-exp).scale_pow2(2 * exp)
+    }
+}
+
+#[inline]
+fn scale_vec_pow2(v: Vector, exp: i32) -> Vector {
+    if exp == 0 {
+        v
+    } else {
+        Vector::new(v.x.scale_pow2(exp), v.y.scale_pow2(exp))
+    }
+}
 
 /// Computes the signed area contribution of a directed 2D curve segment under Green's theorem
 /// (`½ ∫ (x dy − y dx)`), generalizing the shoelace formula to curved segments.
@@ -28,7 +58,12 @@ pub trait SignedArea {
 impl SignedArea for LineSegment {
     #[inline]
     fn signed_area_relative_to(&self, origin: Point) -> f64 {
-        0.5 * (self.from - origin).cross(self.to - origin)
+        let a = self.from - origin;
+        let b = self.to - origin;
+        let max_c = a.max_abs().max(b.max_abs());
+        scaled_area(max_c, |shift| {
+            0.5 * scale_vec_pow2(a, shift).cross(scale_vec_pow2(b, shift))
+        })
     }
 }
 
@@ -58,10 +93,20 @@ impl SignedArea for QuadraticBezierSegment {
     fn signed_area_relative_to(&self, origin: Point) -> f64 {
         // Decompose into chord triangle `½ (P0 − O) × (P2 − O)` plus translation-invariant
         // quadratic bulge `(1/3) (P1 − P0) × (P2 − P1)` to avoid cancellation when far from `origin`.
-        let chord = 0.5 * (self.from - origin).cross(self.to - origin);
+        let p0 = self.from - origin;
+        let p2 = self.to - origin;
         let d0 = self.ctrl - self.from;
         let d1 = self.to - self.ctrl;
-        chord + d0.cross(d1) / 3.0
+        let max_c = p0
+            .max_abs()
+            .max(p2.max_abs())
+            .max(d0.max_abs())
+            .max(d1.max_abs());
+        scaled_area(max_c, |shift| {
+            let chord = 0.5 * scale_vec_pow2(p0, shift).cross(scale_vec_pow2(p2, shift));
+            let bulge = scale_vec_pow2(d0, shift).cross(scale_vec_pow2(d1, shift)) / 3.0;
+            chord + bulge
+        })
     }
 }
 
@@ -69,11 +114,24 @@ impl SignedArea for CubicBezierSegment {
     fn signed_area_relative_to(&self, origin: Point) -> f64 {
         // Decompose into chord triangle `½ (P0 − O) × (P3 − O)` plus translation-invariant
         // cubic bulge `(3/20)(2(d0 × d1 + d1 × d2) + 3(d0 × d2))` (antisymmetric under reversal).
-        let chord = 0.5 * (self.from - origin).cross(self.to - origin);
+        let p0 = self.from - origin;
+        let p3 = self.to - origin;
         let d0 = self.ctrl1 - self.from;
         let d1 = self.ctrl2 - self.ctrl1;
         let d2 = self.to - self.ctrl2;
-        chord + (3.0 / 20.0) * (2.0 * (d0.cross(d1) + d1.cross(d2)) + 3.0 * d0.cross(d2))
+        let max_c = p0
+            .max_abs()
+            .max(p3.max_abs())
+            .max(d0.max_abs())
+            .max(d1.max_abs())
+            .max(d2.max_abs());
+        scaled_area(max_c, |shift| {
+            let chord = 0.5 * scale_vec_pow2(p0, shift).cross(scale_vec_pow2(p3, shift));
+            let d0 = scale_vec_pow2(d0, shift);
+            let d1 = scale_vec_pow2(d1, shift);
+            let d2 = scale_vec_pow2(d2, shift);
+            chord + (3.0 / 20.0) * (2.0 * (d0.cross(d1) + d1.cross(d2)) + 3.0 * d0.cross(d2))
+        })
     }
 }
 
@@ -81,21 +139,35 @@ impl SignedArea for Arc {
     fn signed_area_relative_to(&self, origin: Point) -> f64 {
         // Exact chord triangle + translation-invariant elliptical cap `½ rx ry (Δθ − sin Δθ)`,
         // avoiding catastrophic cancellation between sector and center triangles on small sweeps.
-        let chord = 0.5 * (self.start() - origin).cross(self.end() - origin);
-        chord + 0.5 * self.radii.x * self.radii.y * theta_minus_sin(self.sweep_angle.radians)
+        let a = self.start() - origin;
+        let b = self.end() - origin;
+        let max_c = a.max_abs().max(b.max_abs()).max(self.radii.max_abs());
+        let cap_factor = theta_minus_sin(self.sweep_angle.radians);
+        scaled_area(max_c, |shift| {
+            let chord = 0.5 * scale_vec_pow2(a, shift).cross(scale_vec_pow2(b, shift));
+            let rx = self.radii.x.scale_pow2(shift);
+            let ry = self.radii.y.scale_pow2(shift);
+            chord + 0.5 * rx * ry * cap_factor
+        })
     }
 }
 
 impl SignedArea for SvgArc {
     fn signed_area_relative_to(&self, origin: Point) -> f64 {
-        let chord = self.baseline().signed_area_relative_to(origin);
         if let Some(exact) = self.to_curved_double_double_arc() {
+            let a = self.from - origin;
+            let b = self.to - origin;
             let rx = exact.radii.x.to_f64();
             let ry = exact.radii.y.to_f64();
             let sweep = exact.sweep_angle.to_f64();
-            chord + 0.5 * rx * ry * theta_minus_sin(sweep)
+            let max_c = a.max_abs().max(b.max_abs()).max(rx.abs()).max(ry.abs());
+            let cap_factor = theta_minus_sin(sweep);
+            scaled_area(max_c, |shift| {
+                let chord = 0.5 * scale_vec_pow2(a, shift).cross(scale_vec_pow2(b, shift));
+                chord + 0.5 * rx.scale_pow2(shift) * ry.scale_pow2(shift) * cap_factor
+            })
         } else {
-            chord
+            self.baseline().signed_area_relative_to(origin)
         }
     }
 }

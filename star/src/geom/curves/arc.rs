@@ -319,22 +319,32 @@ impl BoundingBox for Arc {
                 }
             }
         } else {
-            // Extrema of x(θ) = cx + rx cos(φ) cos(θ) - ry sin(φ) sin(θ):
-            //   dx/dθ = -rx cos(φ) sin(θ) - ry sin(φ) cos(θ) = 0
-            //   tan(θ) = -(ry sin(φ)) / (rx cos(φ))
-            // Extrema of y(θ) = cy + rx sin(φ) cos(θ) + ry cos(φ) sin(θ):
-            //   dy/dθ = -rx sin(φ) sin(θ) + ry cos(φ) cos(θ) = 0
-            //   tan(θ) = (ry cos(φ)) / (rx sin(φ))
-            let tx = (-self.radii.y * sin_phi).atan2(self.radii.x * cos_phi);
-            let ty = (self.radii.y * cos_phi).atan2(self.radii.x * sin_phi);
-
-            for theta in [tx, tx + PI, ty, ty + PI] {
-                if angle_in_sweep(theta, start, sweep) {
-                    let pt = eval_angle(theta);
-                    min_x = min_x.min(pt.x);
-                    max_x = max_x.max(pt.x);
-                    min_y = min_y.min(pt.y);
-                    max_y = max_y.max(pt.y);
+            // Extrema of x(θ) = cx + ax cos(θ) + bx sin(θ) have exact amplitude `hx = hypot(ax, bx)`
+            // at `tx = atan2(bx, ax)` (and `-hx` at `tx + π`), avoiding an `atan2 → sin_cos` roundtrip.
+            let ax = self.radii.x * cos_phi;
+            let bx = -self.radii.y * sin_phi;
+            let hx = ax.hypot(bx);
+            if hx > 0.0 {
+                let tx = bx.atan2(ax);
+                if angle_in_sweep(tx, start, sweep) {
+                    max_x = max_x.max(self.center.x + hx);
+                }
+                if angle_in_sweep(tx + PI, start, sweep) {
+                    min_x = min_x.min(self.center.x - hx);
+                }
+            }
+            // Extrema of y(θ) = cy + ay cos(θ) + by sin(θ) have exact amplitude `hy = hypot(ay, by)`
+            // at `ty = atan2(by, ay)` (and `-hy` at `ty + π`).
+            let ay = self.radii.x * sin_phi;
+            let by = self.radii.y * cos_phi;
+            let hy = ay.hypot(by);
+            if hy > 0.0 {
+                let ty = by.atan2(ay);
+                if angle_in_sweep(ty, start, sweep) {
+                    max_y = max_y.max(self.center.y + hy);
+                }
+                if angle_in_sweep(ty + PI, start, sweep) {
+                    min_y = min_y.min(self.center.y - hy);
                 }
             }
         }
@@ -574,8 +584,12 @@ impl SvgArc {
         if scale == DoubleDouble::ZERO || !scale.is_finite() {
             return None;
         }
+        // Unit chord direction `(nx, ny) = (ux, uy) / scale` avoids `1 / scale` overflow on
+        // subnormal `scale` and directly yields both center offsets and unit-circle endpoints.
+        let nx = ux / scale;
+        let ny = uy / scale;
 
-        let (cxp, cyp, cos_half_minor) = if scale >= DoubleDouble::ONE {
+        let (cxp, cyp, start_unit, end_unit, cos_half_minor) = if scale >= DoubleDouble::ONE {
             if scale > DoubleDouble::ONE {
                 let new_rx = rx * scale;
                 let new_ry = ry * scale;
@@ -585,7 +599,13 @@ impl SvgArc {
                 rx = new_rx;
                 ry = new_ry;
             }
-            (DoubleDouble::ZERO, DoubleDouble::ZERO, 0.0)
+            (
+                DoubleDouble::ZERO,
+                DoubleDouble::ZERO,
+                Vec2::new(nx, ny),
+                Vec2::new(-nx, -ny),
+                0.0,
+            )
         } else {
             let sign = if self.flags.large_arc == self.flags.sweep {
                 -DoubleDouble::ONE
@@ -593,8 +613,16 @@ impl SvgArc {
                 DoubleDouble::ONE
             };
             let cos_half = ((-scale).add_f64(1.0) * scale.add_f64(1.0)).sqrt();
-            let factor = sign * cos_half / scale;
-            (factor * rx * uy, -factor * ry * ux, cos_half.to_f64())
+            let signed_cos_half = sign * cos_half;
+            let cx_unit = signed_cos_half * ny;
+            let cy_unit = -signed_cos_half * nx;
+            (
+                rx * cx_unit,
+                ry * cy_unit,
+                Vec2::new(ux - cx_unit, uy - cy_unit),
+                Vec2::new(-ux - cx_unit, -uy - cy_unit),
+                cos_half.to_f64(),
+            )
         };
 
         // Step 3: Compute (cx, cy) from (cx', cy') before adding `mid`.
@@ -603,23 +631,12 @@ impl SvgArc {
         } else {
             mid + Vec2::new(cos_phi * cxp - sin_phi * cyp, sin_phi * cxp + cos_phi * cyp)
         };
+        if !center.x.is_finite() || !center.y.is_finite() {
+            return None;
+        }
 
-        let start_unit = Vec2::new((x1p - cxp) / rx, (y1p - cyp) / ry);
-        let end_unit = Vec2::new((-x1p - cxp) / rx, (-y1p - cyp) / ry);
         let sweep_sign = if self.flags.sweep { 1.0 } else { -1.0 };
-        let s_f64 = scale.to_f64();
-        let inv_s = 1.0 / s_f64;
-        let arc_mid = if inv_s.is_finite() {
-            vector(
-                sweep_sign * (-uy.to_f64()) * inv_s,
-                sweep_sign * ux.to_f64() * inv_s,
-            )
-        } else {
-            vector(
-                sweep_sign * (-(uy / scale)).to_f64(),
-                sweep_sign * (ux / scale).to_f64(),
-            )
-        };
+        let arc_mid = vector(-sweep_sign * ny.to_f64(), sweep_sign * nx.to_f64());
 
         Some(DoubleDoubleArcFrame {
             center,
@@ -701,10 +718,11 @@ impl SvgArc {
         } else {
             -DoubleDouble::ONE
         };
-        let factor =
-            sign * ((DoubleDouble::ONE - scale) * (DoubleDouble::ONE + scale)).sqrt() / scale;
-        let cxp = factor * r * uy;
-        let cyp = -factor * r * ux;
+        let nx = ux / scale;
+        let ny = uy / scale;
+        let signed_cos_half = sign * ((-scale).add_f64(1.0) * scale.add_f64(1.0)).sqrt();
+        let cxp = r * (signed_cos_half * ny);
+        let cyp = -r * (signed_cos_half * nx);
         let center = (mid + Vec2::new(cxp, cyp)).to_point();
         if !center.x.is_finite() || !center.y.is_finite() {
             return None;
@@ -913,10 +931,7 @@ impl BoundingBox for SvgArc {
         let Some(frame) = self.to_double_double_frame() else {
             return self.baseline().bounding_box();
         };
-        if !frame.center.x.to_f64().is_finite()
-            || !frame.center.y.to_f64().is_finite()
-            || frame.is_zero_sagitta_chord(self.flags.large_arc)
-        {
+        if frame.is_zero_sagitta_chord(self.flags.large_arc) {
             return self.baseline().bounding_box();
         }
         frame.bounding_box(*self)
@@ -966,13 +981,7 @@ impl BoundingBox for SvgArc {
         } else {
             scaled_est
         };
-        let coord_scale = self
-            .from
-            .x
-            .abs()
-            .max(self.from.y.abs())
-            .max(self.to.x.abs())
-            .max(self.to.y.abs());
+        let coord_scale = self.from.max_abs().max(self.to.max_abs());
         // Absorb `<= 3.6·ε` relative scaling error plus `<= 0.5·ε·coord_scale` midpoint rounding
         // and final `mid ± bound` rounding (`PAIR_ROUNDOFF_EPSILON = 8·ε`).
         let bound = raw_bound * (1.0 + PAIR_ROUNDOFF_EPSILON) + PAIR_ROUNDOFF_EPSILON * coord_scale;
@@ -991,6 +1000,41 @@ impl BoundingBox for SvgArc {
             Box2D::new(min_pt, max_pt)
         } else {
             self.bounding_box()
+        }
+    }
+}
+
+impl Transformable for Arc {
+    /// Applies an affine transformation to this center-parameterized arc using Blinn's direct
+    /// 2×2 SVD (preserving full `2π` ellipses, negative radii, reflections, and shears).
+    fn transformed(&self, transform: &Transform) -> Self {
+        let center = transform.transform_point(self.center);
+        let [a, b, c, d, _tx, _ty] = transform.to_array();
+        #[expect(
+            clippy::float_cmp,
+            reason = "pure-translation fast path requires exact identity linear matrix; any perturbed matrix falls through to Blinn SVD"
+        )]
+        if a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0 {
+            return Self {
+                center,
+                radii: self.radii,
+                start_angle: self.start_angle,
+                sweep_angle: self.sweep_angle,
+                x_rotation: self.x_rotation,
+            };
+        }
+        let svd = blinn_svd(self.radii, self.x_rotation, a, b, c, d);
+        let (start_angle, sweep_angle) = if svd.reflect {
+            (svd.angle_offset - self.start_angle, -self.sweep_angle)
+        } else {
+            (self.start_angle + svd.angle_offset, self.sweep_angle)
+        };
+        Self {
+            center,
+            radii: svd.radii,
+            start_angle,
+            sweep_angle,
+            x_rotation: svd.x_rotation,
         }
     }
 }
@@ -1017,7 +1061,7 @@ impl Transformable for SvgArc {
                 flags: self.flags,
             };
         }
-        let (x_rotation, radii) = blinn_svd_radii(self.radii, self.x_rotation, a, b, c, d);
+        let svd = blinn_svd(self.radii, self.x_rotation, a, b, c, d);
 
         // A mirror transform flips the sweep flag.
         let invert_sweep = transform.determinant() < 0.0;
@@ -1032,8 +1076,8 @@ impl Transformable for SvgArc {
         Self {
             from,
             to,
-            radii,
-            x_rotation,
+            radii: svd.radii,
+            x_rotation: svd.x_rotation,
             flags,
         }
     }
@@ -1053,15 +1097,19 @@ impl From<SvgArc> for Arc {
     }
 }
 
-/// Blinn's direct 2×2 SVD for affine-transformed ellipse axes in ~106-bit [`DoubleDouble`].
-fn blinn_svd_radii(
-    radii: Vector,
+/// Result of Blinn's direct 2×2 SVD on `M = T · R(φ) · diag(rx, ry)`:
+/// satisfies `M · [cos θ, sin θ]^T = R(x_rotation) · diag(radii) · [cos θ', sin θ']^T`
+/// where `θ' = angle_offset - θ` when `reflect` is `true`, and `θ' = θ + angle_offset` otherwise.
+struct BlinnSvd {
     x_rotation: Angle,
-    a: f64,
-    b: f64,
-    c: f64,
-    d: f64,
-) -> (Angle, Vector) {
+    radii: Vector,
+    angle_offset: Angle,
+    reflect: bool,
+}
+
+/// Blinn's direct 2×2 SVD for affine-transformed ellipse axes and phase angle in ~106-bit
+/// [`DoubleDouble`].
+fn blinn_svd(radii: Vector, x_rotation: Angle, a: f64, b: f64, c: f64, d: f64) -> BlinnSvd {
     let (sin, cos) = DoubleDouble::unit_sin_cos(x_rotation.radians);
     let (a, b, c, d) = (
         DoubleDouble::from_f64(a),
@@ -1089,32 +1137,68 @@ fn blinn_svd_radii(
     let s1 = rot_norm + refl_norm;
 
     if !s1.is_finite() || s1 == DoubleDouble::ZERO {
-        return (Angle::zero(), Vector::zero());
+        return BlinnSvd {
+            x_rotation: Angle::zero(),
+            radii: Vector::zero(),
+            angle_offset: Angle::zero(),
+            reflect: false,
+        };
     }
 
-    let s2 = if radii.x == 0.0 || radii.y == 0.0 {
+    // Exact singular-value product identity: `s1 * s2 = |det(M)| = |det(T)| · |rx| · |ry|`
+    // since `det(R(φ)) == 1` identically, avoiding trig cancellation in `m00*m11 - m10*m01`
+    // and subnormal `1 / s1` fallback to cancelling `rot_norm - refl_norm`.
+    let t_scale = a.abs().max(b.abs()).max(c.abs()).max(d.abs());
+    let det_t_scaled = if t_scale == DoubleDouble::ZERO || !t_scale.is_finite() {
         DoubleDouble::ZERO
     } else {
-        let inv_s1 = DoubleDouble::ONE / s1;
-        if inv_s1.is_finite() {
-            ((m00 * inv_s1) * m11 - (m10 * inv_s1) * m01).abs()
+        (a / t_scale) * (d / t_scale) - (b / t_scale) * (c / t_scale)
+    };
+    let reflect = (det_t_scaled < DoubleDouble::ZERO) ^ ((radii.x < 0.0) != (radii.y < 0.0));
+    let s2 = if radii.x == 0.0 || radii.y == 0.0 || det_t_scaled == DoubleDouble::ZERO {
+        DoubleDouble::ZERO
+    } else {
+        let det_n = det_t_scaled.abs();
+        let rx_abs = rx.abs();
+        let ry_abs = ry.abs();
+        let (r_big, r_small) = if rx_abs >= ry_abs {
+            (rx_abs, ry_abs)
+        } else {
+            (ry_abs, rx_abs)
+        };
+        let cand = (((r_big / s1) * t_scale) * (r_small * t_scale)) * det_n;
+        if cand.is_finite() {
+            cand
         } else {
             (rot_norm - refl_norm).abs()
         }
     };
 
+    let theta_rot = anti_off.to_f64().atan2(sym_diag.to_f64());
+    let theta_refl = sym_off.to_f64().atan2(anti_diag.to_f64());
+
     // Check if the image is (almost) a circle, matching `Arc::is_circular()`.
     if (s1 - s2).abs() <= DoubleDouble::from_f64(CIRCLE_SNAP_REL_TOL) * s1 {
-        (
-            Angle::zero(),
-            Vector::splat(rot_norm.hypot(refl_norm).to_f64()),
-        )
+        let angle_offset = if reflect {
+            Angle::radians(theta_refl)
+        } else {
+            Angle::radians(theta_rot)
+        };
+        BlinnSvd {
+            x_rotation: Angle::zero(),
+            radii: Vector::splat(rot_norm.hypot(refl_norm).to_f64()),
+            angle_offset,
+            reflect,
+        }
     } else {
-        let ax = Angle::radians(f64::midpoint(
-            sym_off.to_f64().atan2(anti_diag.to_f64()),
-            anti_off.to_f64().atan2(sym_diag.to_f64()),
-        ));
-        (ax, vector(s1.to_f64(), s2.to_f64()))
+        let ax = f64::midpoint(theta_refl, theta_rot);
+        let in_ang = 0.5 * (theta_refl - theta_rot);
+        BlinnSvd {
+            x_rotation: Angle::radians(ax),
+            radii: vector(s1.to_f64(), s2.to_f64()),
+            angle_offset: Angle::radians(if reflect { in_ang } else { -in_ang }),
+            reflect,
+        }
     }
 }
 

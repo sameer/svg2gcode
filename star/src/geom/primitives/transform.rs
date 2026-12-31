@@ -1,5 +1,6 @@
 use super::{
     box2d::Box2D,
+    scalar::Scalar,
     vec::{Angle, Point, Vector, diff_of_products, sum_of_products},
 };
 use crate::geom::traits::Transformable;
@@ -161,31 +162,31 @@ impl Transform {
 
         // Fallback: exact power-of-two exponent rescaling (0 ULP mantissa change) so extreme
         // linear scales (`1e-300..1e300`) and translations invert without intermediate overflow.
-        let e_lin = extract_pow2_exp(lin_max);
-        let a11 = scale_pow2(self.m11, -e_lin);
-        let a12 = scale_pow2(self.m12, -e_lin);
-        let a21 = scale_pow2(self.m21, -e_lin);
-        let a22 = scale_pow2(self.m22, -e_lin);
+        let e_lin = lin_max.pow2_exp();
+        let a11 = self.m11.scale_pow2(-e_lin);
+        let a12 = self.m12.scale_pow2(-e_lin);
+        let a21 = self.m21.scale_pow2(-e_lin);
+        let a22 = self.m22.scale_pow2(-e_lin);
         let det_s = diff_of_products(a11, a22, a12, a21);
         if det_s == 0.0 || !det_s.is_finite() {
             return None;
         }
-        let m11 = scale_pow2(a22 / det_s, -e_lin);
-        let m12 = scale_pow2(-a12 / det_s, -e_lin);
-        let m21 = scale_pow2(-a21 / det_s, -e_lin);
-        let m22 = scale_pow2(a11 / det_s, -e_lin);
+        let m11 = (a22 / det_s).scale_pow2(-e_lin);
+        let m12 = (-a12 / det_s).scale_pow2(-e_lin);
+        let m21 = (-a21 / det_s).scale_pow2(-e_lin);
+        let m22 = (a11 / det_s).scale_pow2(-e_lin);
 
         let t_max = self.m31.abs().max(self.m32.abs());
         let (m31, m32) = if t_max == 0.0 {
             (0.0, 0.0)
         } else {
-            let e_t = extract_pow2_exp(t_max);
-            let tx = scale_pow2(self.m31, -e_t);
-            let ty = scale_pow2(self.m32, -e_t);
+            let e_t = t_max.pow2_exp();
+            let tx = self.m31.scale_pow2(-e_t);
+            let ty = self.m32.scale_pow2(-e_t);
             let shift = e_t - e_lin;
             (
-                scale_pow2(diff_of_products(a21, ty, a22, tx) / det_s, shift),
-                scale_pow2(diff_of_products(a12, tx, a11, ty) / det_s, shift),
+                (diff_of_products(a21, ty, a22, tx) / det_s).scale_pow2(shift),
+                (diff_of_products(a12, tx, a11, ty) / det_s).scale_pow2(shift),
             )
         };
         let inv = Self {
@@ -254,44 +255,6 @@ impl Transformable for Box2D {
     fn transformed(&self, transform: &Transform) -> Self {
         transform.outer_transformed_box(self)
     }
-}
-
-/// Extracts the unbiased IEEE-754 binary exponent of a strictly positive finite `f64`
-/// (normal or subnormal) so `scale_pow2(v, -exp) ∈ [1.0, 2.0)`.
-#[inline]
-fn extract_pow2_exp(v: f64) -> i32 {
-    const SUBNORMAL_SCALE: f64 = 18_014_398_509_481_984.0; // 2^54
-    let (norm, bias) = if v < f64::MIN_POSITIVE {
-        (v * SUBNORMAL_SCALE, 1023 + 54)
-    } else {
-        (v, 1023)
-    };
-    (((norm.to_bits() >> 52) & 0x7ff) as i32) - bias
-}
-
-/// Multiplies `x` by `2^exp` via exact power-of-two IEEE-754 exponent shifts (0 ULP rounding
-/// whenever the result stays in normal range).
-#[inline]
-fn scale_pow2(mut x: f64, mut exp: i32) -> f64 {
-    if x == 0.0 || !x.is_finite() {
-        return x;
-    }
-    let pow2 = |e: i32| f64::from_bits(u64::from((e + 1023).cast_unsigned()) << 52);
-    while exp > 1023 {
-        x *= pow2(1023);
-        exp -= 1023;
-        if !x.is_finite() {
-            return x;
-        }
-    }
-    while exp < -1022 {
-        x *= pow2(-1022);
-        exp += 1022;
-        if x == 0.0 {
-            return x;
-        }
-    }
-    x * pow2(exp)
 }
 
 #[cfg(test)]

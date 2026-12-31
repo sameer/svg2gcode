@@ -28,45 +28,119 @@ pub(in crate::geom) fn solve_quadratic<S: Scalar>(a: S, b: S, c: S) -> SmallVec<
         return roots;
     }
 
-    // Scale extreme coefficients by an exact power of 2 (bit-exact in IEEE 754) when the
-    // exponent exceeds half the square-safe range (`MAX_EXP / 4 = 256`), preventing
-    // `b^2 - 4*a*c` overflow/underflow without introducing mantissa rounding on normal inputs.
-    let (a, b, c, max_coeff) = S::scale_pow2_for_quadratic(a, b, c, max_coeff);
-
-    if a.abs() <= S::DEGENERATE_COEFF_TOL * max_coeff {
+    if a == S::ZERO {
         if b.abs() > S::DEGENERATE_COEFF_TOL * max_coeff {
-            roots.push(-c / b);
+            let r = -c / b;
+            if r.is_finite() {
+                roots.push(r);
+            }
+        }
+        return roots;
+    }
+    if c == S::ZERO {
+        if a.abs() <= S::DEGENERATE_COEFF_TOL * max_coeff {
+            if b.abs() > S::DEGENERATE_COEFF_TOL * max_coeff {
+                roots.push(S::ZERO);
+            }
+            return roots;
+        }
+        let t1 = -b / a;
+        if t1.is_finite() {
+            roots.push(t1);
+        }
+        if roots.is_empty() || t1.abs() > S::TIGHT_TOL * t1.abs().max(S::ONE) {
+            roots.push(S::ZERO);
         }
         return roots;
     }
 
-    let disc = S::diff_of_products(b, b, a.mul_pow2(4.0), c);
+    // Exact IEEE-754 power-of-2 balancing substitution `t = 2^m · s` with `m = (e_c - e_a) / 2`
+    // and equation scaling by `2^{-e_c}`: maps `|a_s| ∈ [0.5, 4)` and `|c_s| ∈ [1, 2)` with
+    // 0 ULP mantissa loss across the entire IEEE-754 exponent range, preventing `b^2` and
+    // `4*a*c` from ever overflowing or underflowing into subnormals.
+    let e_a = a.pow2_exp();
+    let e_c = c.pow2_exp();
+    let root_exp = (e_c - e_a) / 2;
+    let b_shift = root_exp - e_c;
+    let a_s = a.scale_pow2(2 * root_exp - e_c);
+    let c_s = c.scale_pow2(-e_c);
+
+    // Extreme linear-dominated regime: `|b_s| > 2^400` implies `4|a_s·c_s| < 2^{-796} · b_s^2`,
+    // so `sqrt(b^2 - 4ac) == |b|` to >796 bits (far beyond 106-bit `DoubleDouble`).
+    let b_s_exp = if b == S::ZERO {
+        i32::MIN
+    } else {
+        b.pow2_exp() + b_shift
+    };
+    if b_s_exp > 400 {
+        if a.abs() <= S::DEGENERATE_COEFF_TOL * max_coeff {
+            let root = -c / b;
+            if root.is_finite() {
+                roots.push(root);
+            }
+            return roots;
+        }
+        let t1 = -b / a;
+        if t1.is_finite() {
+            roots.push(t1);
+        }
+        let t2 = -c / b;
+        if t2.is_finite()
+            && (roots.is_empty() || (t2 - t1).abs() > S::TIGHT_TOL * t1.abs().max(S::ONE))
+        {
+            roots.push(t2);
+        }
+        return roots;
+    }
+
+    // If `|b_s| < 2^{-400}`, `b_s^2 < 2^{-800}` while `|4·a_s·c_s| >= 2`, so `b_s^2` vanishes
+    // to >800 bits relative to `4·a_s·c_s`.
+    let b_s = if b_s_exp < -400 {
+        S::ZERO
+    } else {
+        b.scale_pow2(b_shift)
+    };
+
+    if a.abs() <= S::DEGENERATE_COEFF_TOL * max_coeff
+        && (a_s * c_s).abs().mul_pow2(4.0) <= S::DEGENERATE_COEFF_TOL * (b_s * b_s)
+    {
+        if b.abs() > S::DEGENERATE_COEFF_TOL * max_coeff {
+            let root = -c / b;
+            if root.is_finite() {
+                roots.push(root);
+            }
+        }
+        return roots;
+    }
+
+    let disc = S::diff_of_products(b_s, b_s, a_s.mul_pow2(4.0), c_s);
     if disc < S::ZERO {
-        // Treat tiny negative roundoff (`ε^(3/4)`) as a double root only if the residual vanishes.
-        if disc >= -S::TIGHT_TOL * max_coeff * max_coeff {
-            let r = -b / a.mul_pow2(2.0);
-            let res = a.mul_add(r, b).mul_add(r, c).abs();
-            let ar = r.abs();
-            let scale = a
-                .abs()
-                .mul_add(ar, b.abs())
-                .mul_add(ar, c.abs())
-                .max(max_coeff);
+        // Treat tiny negative cancellation roundoff (`|disc| <= TIGHT_TOL * b_s^2`, where
+        // `b_s^2 ≈ 4*a_s*c_s`) as a double root only if the Horner residual at `-b_s / (2*a_s)`
+        // vanishes relative to the true Horner running-error scale `|a_s|r^2 + |b_s||r| + |c_s|`.
+        if disc >= -S::TIGHT_TOL * (b_s * b_s) {
+            let root = -b_s / a_s.mul_pow2(2.0);
+            let res = a_s.mul_add(root, b_s).mul_add(root, c_s).abs();
+            let ar = root.abs();
+            let scale = a_s.abs().mul_add(ar, b_s.abs()).mul_add(ar, c_s.abs());
             if res <= S::NORMALIZED_ZERO_TOL * scale {
-                roots.push(r);
+                let ru = root.scale_pow2(root_exp);
+                if ru.is_finite() {
+                    roots.push(ru);
+                }
             }
         }
         return roots;
     }
 
     let sqrt_disc = disc.sqrt();
-    let q = (b + sqrt_disc.copysign(b)).mul_pow2(-0.5);
-    let t1 = q / a;
+    let q = (b_s + sqrt_disc.copysign(b_s)).mul_pow2(-0.5);
+    let t1 = (q / a_s).scale_pow2(root_exp);
     if t1.is_finite() {
         roots.push(t1);
     }
     if q != S::ZERO {
-        let t2 = c / q;
+        let t2 = (c_s / q).scale_pow2(root_exp);
         if t2.is_finite()
             && (roots.is_empty() || (t2 - t1).abs() > S::TIGHT_TOL * t1.abs().max(S::ONE))
         {
@@ -295,6 +369,24 @@ fn solve_bounded_intervals<S: Scalar>(
     }
 }
 
+/// Normalizes polynomial coefficients via exact power-of-2 exponent shift (`0 ULP` rounding,
+/// subnormal-safe) and flips signs so the leading coefficient is non-negative, returning the
+/// normalized `max_coeff ∈ [1, 2)` or `None` if all coefficients are zero or non-finite.
+#[inline]
+fn normalize_poly_pow2<S: Scalar, const N: usize>(coeffs: &mut [S; N]) -> Option<S> {
+    let max_coeff = coeffs.iter().copied().map(S::abs).fold(S::ZERO, S::max);
+    if max_coeff == S::ZERO || !max_coeff.is_finite() {
+        return None;
+    }
+    let shift = -max_coeff.pow2_exp();
+    let flip = coeffs[0] < S::ZERO;
+    for c in coeffs.iter_mut() {
+        let scaled = c.scale_pow2(shift);
+        *c = if flip { -scaled } else { scaled };
+    }
+    Some(max_coeff.scale_pow2(shift))
+}
+
 /// Solves `a * t^3 + b * t^2 + c * t + d = 0` for real roots in `[lo, hi]` using bounded-interval
 /// Rolle partitioning (Yuksel 2022), pruning extrema and brackets outside `[lo, hi]`.
 pub(in crate::geom) fn solve_cubic_on<S: Scalar>(
@@ -308,20 +400,13 @@ pub(in crate::geom) fn solve_cubic_on<S: Scalar>(
     if !lo.is_finite() || !hi.is_finite() || lo > hi {
         return SmallVec::new();
     }
-    let max_coeff = cubic
-        .abs()
-        .max(quad.abs())
-        .max(linear.abs())
-        .max(constant.abs());
-    if max_coeff == S::ZERO || !max_coeff.is_finite() {
+    let mut coeffs = [cubic, quad, linear, constant];
+    let Some(max_norm) = normalize_poly_pow2(&mut coeffs) else {
         return SmallVec::new();
-    }
+    };
+    let [c3, c2, c1, c0] = coeffs;
 
-    let sign = if cubic < S::ZERO { -S::ONE } else { S::ONE };
-    let inv = sign / max_coeff;
-    let (c3, c2, c1, c0) = (cubic * inv, quad * inv, linear * inv, constant * inv);
-
-    if c3 <= S::DEGENERATE_COEFF_TOL {
+    if c3 <= S::DEGENERATE_COEFF_TOL * max_norm {
         return solve_quadratic(c2, c1, c0)
             .into_iter()
             .filter(|&r| r >= lo && r <= hi)
@@ -369,21 +454,14 @@ pub(in crate::geom) fn solve_cubic<S: Scalar>(
     linear: S,
     constant: S,
 ) -> SmallVec<[S; 3]> {
-    let max_coeff = cubic
-        .abs()
-        .max(quad.abs())
-        .max(linear.abs())
-        .max(constant.abs());
-    if max_coeff == S::ZERO || !max_coeff.is_finite() {
+    // Scale to `[1, 2)` via exact power-of-2 shift and orient so `c3 >= 0` (p(±∞) = ±∞).
+    let mut coeffs = [cubic, quad, linear, constant];
+    let Some(max_norm) = normalize_poly_pow2(&mut coeffs) else {
         return SmallVec::new();
-    }
+    };
+    let [c3, c2, c1, c0] = coeffs;
 
-    // Scale to O(1) and orient so `c3 >= 0` (so p(-∞) = -∞ and p(+∞) = +∞).
-    let sign = if cubic < S::ZERO { -S::ONE } else { S::ONE };
-    let inv = sign / max_coeff;
-    let (c3, c2, c1, c0) = (cubic * inv, quad * inv, linear * inv, constant * inv);
-
-    if c3 <= S::DEGENERATE_COEFF_TOL {
+    if c3 <= S::DEGENERATE_COEFF_TOL * max_norm {
         return solve_quadratic(c2, c1, c0).into_iter().collect();
     }
 
@@ -472,27 +550,13 @@ pub(in crate::geom) fn solve_quartic_on<S: Scalar>(
     if !lo.is_finite() || !hi.is_finite() || lo > hi {
         return SmallVec::new();
     }
-    let max_coeff = quartic
-        .abs()
-        .max(cubic.abs())
-        .max(quad.abs())
-        .max(linear.abs())
-        .max(constant.abs());
-    if max_coeff == S::ZERO || !max_coeff.is_finite() {
+    let mut coeffs = [quartic, cubic, quad, linear, constant];
+    let Some(max_norm) = normalize_poly_pow2(&mut coeffs) else {
         return SmallVec::new();
-    }
+    };
+    let [c4, c3, c2, c1, c0] = coeffs;
 
-    let sign = if quartic < S::ZERO { -S::ONE } else { S::ONE };
-    let inv = sign / max_coeff;
-    let (c4, c3, c2, c1, c0) = (
-        quartic * inv,
-        cubic * inv,
-        quad * inv,
-        linear * inv,
-        constant * inv,
-    );
-
-    if c4 <= S::DEGENERATE_COEFF_TOL {
+    if c4 <= S::DEGENERATE_COEFF_TOL * max_norm {
         return solve_cubic_on(c3, c2, c1, c0, lo, hi).into_iter().collect();
     }
 
@@ -541,28 +605,14 @@ pub(in crate::geom) fn solve_quartic<S: Scalar>(
     linear: S,
     constant: S,
 ) -> SmallVec<[S; 4]> {
-    let max_coeff = quartic
-        .abs()
-        .max(cubic.abs())
-        .max(quad.abs())
-        .max(linear.abs())
-        .max(constant.abs());
-    if max_coeff == S::ZERO || !max_coeff.is_finite() {
+    // Scale to `[1, 2)` via exact power-of-2 shift and orient so `c4 >= 0` (p(±∞) = +∞).
+    let mut coeffs = [quartic, cubic, quad, linear, constant];
+    let Some(max_norm) = normalize_poly_pow2(&mut coeffs) else {
         return SmallVec::new();
-    }
+    };
+    let [c4, c3, c2, c1, c0] = coeffs;
 
-    // Scale to O(1) and orient so `c4 >= 0` (so p(±∞) = +∞).
-    let sign = if quartic < S::ZERO { -S::ONE } else { S::ONE };
-    let inv = sign / max_coeff;
-    let (c4, c3, c2, c1, c0) = (
-        quartic * inv,
-        cubic * inv,
-        quad * inv,
-        linear * inv,
-        constant * inv,
-    );
-
-    if c4 <= S::DEGENERATE_COEFF_TOL {
+    if c4 <= S::DEGENERATE_COEFF_TOL * max_norm {
         return solve_cubic(c3, c2, c1, c0).into_iter().collect();
     }
 
@@ -1446,6 +1496,10 @@ mod tests {
         let a = scale;
         let b = -scale * (r1 + r2);
         let c = scale * r1 * r2;
+        // Require the planted coefficients to remain normal so `c = scale * r1 * r2` does not
+        // lose mantissa bits to subnormal quantization before `solve_quadratic` is called
+        // (which can perturb a planted double root's discriminant negative beyond `TIGHT_TOL`).
+        tc.assume(b.is_finite() && c.is_finite() && (c == 0.0 || c.abs() >= f64::MIN_POSITIVE));
         let roots = solve_quadratic(a, b, c);
 
         // Double / clustered roots have O(sqrt(eps)) sensitivity in f64.
@@ -2122,6 +2176,14 @@ mod tests {
                 let a = scale;
                 let b = -(scale * (r1 + r2));
                 let c = scale * r1 * r2;
+                // Keep `c` above `DoubleDouble`'s `2^-968` gradual-underflow floor so `two_prod`'s
+                // `lo` limb does not lose mantissa bits on a planted double root before solving.
+                const DD_NORMAL_FLOOR: f64 = f64::from_bits((1023 - 968) << 52);
+                tc.assume(
+                    b.is_finite()
+                        && c.is_finite()
+                        && (c == DoubleDouble::ZERO || c.abs().to_f64() >= DD_NORMAL_FLOOR),
+                );
                 let roots = solve_quadratic(a, b, c);
                 let sep = (r1 - r2).abs().to_f64();
                 let r_scale = r1.abs().max(r2.abs()).to_f64().max(1.0);

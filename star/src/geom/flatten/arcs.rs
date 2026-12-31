@@ -5,7 +5,7 @@ use std::f64::consts::PI;
 use smallvec::SmallVec;
 
 use crate::geom::{
-    CROSS_ROUNDOFF_EPSILON, EPS_POW_3_4, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
+    CROSS_ROUNDOFF_EPSILON, EPS_POW_3_4, NORMAL_SQUARE_FLOOR, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{
         Arc, ArcFlags, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc,
         roots::{de_casteljau_step, solve_quartic_on},
@@ -37,10 +37,18 @@ impl SvgArc {
         }
         // Normalize by `scale` so `u_sq`, `v_sq`, `cross`, and `dot` never overflow or underflow.
         let inv_scale = 1.0 / scale;
-        let un = u * inv_scale;
-        let vn = v * inv_scale;
+        let (un, vn, u_len_n, v_len_n) = if inv_scale.is_finite() {
+            (
+                u * inv_scale,
+                v * inv_scale,
+                u_len * inv_scale,
+                v_len * inv_scale,
+            )
+        } else {
+            (u / scale, v / scale, u_len / scale, v_len / scale)
+        };
         let cross = un.cross(vn);
-        if cross.abs() <= CROSS_ROUNDOFF_EPSILON * (u_len * inv_scale) * (v_len * inv_scale) {
+        if cross.abs() <= CROSS_ROUNDOFF_EPSILON * u_len_n * v_len_n {
             return None;
         }
 
@@ -301,7 +309,7 @@ fn points_within_baseline_limit(baseline: LineSegment, pts: &[Point], limit: f64
         return true;
     }
     let limit_sq = limit * limit;
-    let use_sq = limit_sq > 0.0 && limit_sq.is_finite();
+    let use_sq = limit_sq >= NORMAL_SQUARE_FLOOR && limit_sq.is_finite();
     pts.iter().all(|&p| {
         let delta = baseline.closest_point(p) - p;
         if use_sq {
@@ -374,7 +382,11 @@ fn normalize_bezier_to_circular_arc<const N: usize>(
     let (center, r) = svg_arc.minor_circular_center()?;
     // Normalize vectors by `r` so `q_i · q_j` and `q_0 × q_i` are O(1) and never overflow/underflow.
     let inv_r = 1.0 / r;
-    let q = pts.map(|p| (p - center) * inv_r);
+    let q = if inv_r.is_finite() {
+        pts.map(|p| (p - center) * inv_r)
+    } else {
+        pts.map(|p| (p - center) / r)
+    };
     if !q.iter().all(|v| v.x.is_finite() && v.y.is_finite()) {
         return None;
     }
@@ -390,7 +402,11 @@ fn normalize_bezier_to_circular_arc<const N: usize>(
         return None;
     }
 
-    let rel_tol = tolerance * inv_r;
+    let rel_tol = if inv_r.is_finite() {
+        tolerance * inv_r
+    } else {
+        tolerance / r
+    };
     let r_min = (1.0 - rel_tol).max(0.0);
     let r_max = 1.0 + rel_tol;
     Some(NormalizedCircularArc {
@@ -716,12 +732,26 @@ impl EllipseMidpointFrame {
         } else {
             arc.x_rotation.sin_cos()
         };
-        let u_axis = vector(arc.radii.x * cos_phi, arc.radii.x * sin_phi);
-        let v_axis = vector(-arc.radii.y * sin_phi, arc.radii.y * cos_phi);
         let theta_mid = arc.start_angle.radians + 0.5 * sweep;
         let (sin_m, cos_m) = theta_mid.sin_cos();
-        let u_m = u_axis * cos_m + v_axis * sin_m;
-        let v_m = v_axis * cos_m - u_axis * sin_m;
+        let rx_cos_m = arc.radii.x * cos_m;
+        let ry_sin_m = arc.radii.y * sin_m;
+        let neg_rx_sin_m = -arc.radii.x * sin_m;
+        let ry_cos_m = arc.radii.y * cos_m;
+        let (u_m, v_m) = if axis_aligned {
+            (vector(rx_cos_m, ry_sin_m), vector(neg_rx_sin_m, ry_cos_m))
+        } else {
+            (
+                vector(
+                    diff_of_products(cos_phi, rx_cos_m, sin_phi, ry_sin_m),
+                    sum_of_products(sin_phi, rx_cos_m, cos_phi, ry_sin_m),
+                ),
+                vector(
+                    diff_of_products(cos_phi, neg_rx_sin_m, sin_phi, ry_cos_m),
+                    sum_of_products(sin_phi, neg_rx_sin_m, cos_phi, ry_cos_m),
+                ),
+            )
+        };
         let s_bound = (0.25 * sweep.abs()).tan() + SQRT_EPSILON;
         Self {
             center: arc.center,
@@ -850,14 +880,17 @@ impl Arc {
         let from = approx_svg.from;
         let to = approx_svg.to;
         let inv_r = 1.0 / r;
-        let q0 = (from - center) * inv_r;
-        let q1 = (to - center) * inv_r;
+        let (q0, q1) = if inv_r.is_finite() {
+            ((from - center) * inv_r, (to - center) * inv_r)
+        } else {
+            ((from - center) / r, (to - center) / r)
+        };
         let circular_dist = |p: Point| {
             let vp = p - center;
             let ep_dist = (p - from).length().min((p - to).length());
             let vp_len = vp.length();
             if vp_len > 0.0 && vp_len.is_finite() {
-                let vn = vp * (1.0 / vp_len);
+                let vn = vp / vp_len;
                 if approx_sign * q0.cross(vn) >= 0.0 && approx_sign * vn.cross(q1) >= 0.0 {
                     return (vp_len - r).abs().min(ep_dist);
                 }

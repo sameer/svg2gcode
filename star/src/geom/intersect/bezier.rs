@@ -38,10 +38,6 @@ const CANDIDATE_PARAM_MARGIN: f64 = EPS_POW_1_4;
 /// in normalized `[-1, 1]²` coordinates (`ε^(3/4) ≈ 1.8e-12`).
 const BEZOUT_DEGENERATE_TOL: f64 = EPS_POW_3_4;
 
-/// Relative threshold below which a normalized cubic's `t^3` term or a single coordinate axis's
-/// power-basis polynomial is negligible (`18·ε`, covering `Quad::to_cubic` degree-elevation error).
-const NEAR_QUADRATIC_TOL: f64 = 18.0 * f64::EPSILON;
-
 /// Worst-case ~106-bit Bernstein Bézout resultant cancellation noise floor (`256·ε_dd`).
 const BEZOUT_RESULTANT_ROUNDOFF: DoubleDouble = DoubleDouble::EPSILON.mul_pow2(256.0);
 
@@ -112,7 +108,7 @@ impl<S: Scalar, const N: usize> MonomialCurve<S, N> {
         if max_norm == S::ZERO {
             return SmallVec::new();
         }
-        let thresh = S::from_f64(NEAR_QUADRATIC_TOL) * max_norm;
+        let thresh = S::from_f64(f64::DEGENERATE_COEFF_TOL) * max_norm;
         let lo = S::from_f64(-CANDIDATE_PARAM_MARGIN);
         let hi = S::from_f64(1.0 + CANDIDATE_PARAM_MARGIN);
         let mut raw = SmallVec::<[S; 6]>::new();
@@ -544,10 +540,15 @@ impl DdBezierCtrl {
         let c1 = d0.cross(d2);
         let c2 = d1.cross(d2);
         let c_scale = c0.abs().max(c1.abs()).max(c2.abs());
+        if c_scale == DoubleDouble::ZERO || !c_scale.is_finite() {
+            return None;
+        }
         let inv_c = DoubleDouble::ONE / c_scale;
-        let u0 = c0 * inv_c;
-        let u1 = c1 * inv_c;
-        let u2 = c2 * inv_c;
+        let (u0, u1, u2) = if inv_c.is_finite() {
+            (c0 * inv_c, c1 * inv_c, c2 * inv_c)
+        } else {
+            (c0 / c_scale, c1 / c_scale, c2 / c_scale)
+        };
         let u_d = (u0 + u2) - u1;
         if u_d.abs() <= <DoubleDouble as Scalar>::DEGENERATE_COEFF_TOL {
             return None;
@@ -609,6 +610,7 @@ struct UnitBoxFrame {
     union_min: Point,
     union_max: Point,
     origin: Point,
+    extent: f64,
     inv_scale: f64,
     /// World-space `8ε · coord_scale` roundoff mapped into normalized `[-1, 1]²` space.
     norm_roundoff: f64,
@@ -625,6 +627,12 @@ impl UnitBoxFrame {
             return None;
         }
         let inv_scale = 2.0 / extent;
+        let norm_roundoff = if inv_scale.is_finite() {
+            world_roundoff * inv_scale
+        } else {
+            2.0 * (world_roundoff / extent)
+        }
+        .min(SQRT_EPSILON);
         let origin = Point::new(
             f64::midpoint(union.min.x, union.max.x),
             f64::midpoint(union.min.y, union.max.y),
@@ -633,40 +641,52 @@ impl UnitBoxFrame {
             union_min: union.min,
             union_max: union.max,
             origin,
+            extent,
             inv_scale,
-            norm_roundoff: (world_roundoff * inv_scale).min(SQRT_EPSILON),
+            norm_roundoff,
         })
     }
 
     fn map_point(&self, p: Point) -> Point {
-        Point::zero() + (p - self.origin) * self.inv_scale
+        let d = p - self.origin;
+        if self.inv_scale.is_finite() {
+            Point::zero() + d * self.inv_scale
+        } else {
+            Point::zero() + (d / self.extent) * 2.0
+        }
     }
 
     fn map_curve<C: BezierCurve>(&self, curve: &C) -> C {
         curve.map_points(|p| self.map_point(p))
     }
 
-    fn dd_transform(&self) -> (Vec2<DoubleDouble>, DoubleDouble) {
+    fn dd_map_point(&self) -> impl Fn(Point) -> Vec2<DoubleDouble> {
         let u_min = Vec2::<DoubleDouble>::from_point(self.union_min);
         let u_max = Vec2::<DoubleDouble>::from_point(self.union_max);
+        let origin = u_min.midpoint(u_max);
         let extent = (u_max.x - u_min.x).max(u_max.y - u_min.y);
-        (u_min.midpoint(u_max), DoubleDouble::TWO / extent)
+        let inv_scale = DoubleDouble::TWO / extent;
+        move |p| {
+            let d = Vec2::<DoubleDouble>::from_point(p) - origin;
+            if inv_scale.is_finite() {
+                d.scale(inv_scale)
+            } else {
+                Vec2::new((d.x / extent).mul_pow2(2.0), (d.y / extent).mul_pow2(2.0))
+            }
+        }
     }
 
     fn map_ctrl<C: BezierCurve>(&self, curve: &C) -> DdBezierCtrl {
-        let (origin, inv_scale) = self.dd_transform();
-        curve.map_dd_ctrl(|p| (Vec2::<DoubleDouble>::from_point(p) - origin).scale(inv_scale))
+        curve.map_dd_ctrl(self.dd_map_point())
     }
 
     fn map_qbs_ctrl(&self, q: &QuadraticBezierSegment) -> [Vec2<DoubleDouble>; 3] {
-        let (origin, inv_scale) = self.dd_transform();
-        let map = |p| (Vec2::<DoubleDouble>::from_point(p) - origin).scale(inv_scale);
+        let map = self.dd_map_point();
         [map(q.from), map(q.ctrl), map(q.to)]
     }
 
     fn map_cbs_ctrl(&self, c: &CubicBezierSegment) -> [Vec2<DoubleDouble>; 4] {
-        let (origin, inv_scale) = self.dd_transform();
-        let map = |p| (Vec2::<DoubleDouble>::from_point(p) - origin).scale(inv_scale);
+        let map = self.dd_map_point();
         [map(c.from), map(c.ctrl1), map(c.ctrl2), map(c.to)]
     }
 }
@@ -730,9 +750,8 @@ pub(super) fn enforce_bezout_bound<C1: ParamCurve, C2: ParamCurve>(
     if out.len() <= max_roots {
         return out;
     }
-    let is_closed = |s: Point, m: Point, e: Point| {
-        (s - e).square_length() <= PAIR_ROUNDOFF_EPSILON * (m - s).square_length()
-    };
+    let is_closed =
+        |s: Point, m: Point, e: Point| (s - e).length() <= SQRT_EPSILON * (m - s).length();
     let wrap_t = is_closed(c1.start(), c1.sample(0.5), c1.end());
     let wrap_u = is_closed(c2.start(), c2.sample(0.5), c2.end());
     let param_diff = |a: f64, b: f64, wrap: bool| {
@@ -774,8 +793,8 @@ pub(super) fn enforce_bezout_bound<C1: ParamCurve, C2: ParamCurve>(
         else {
             break;
         };
-        let res_i = (c1.sample(ti) - c2.sample(ui)).square_length();
-        let res_j = (c1.sample(tj) - c2.sample(uj)).square_length();
+        let res_i = (c1.sample(ti) - c2.sample(ui)).length();
+        let res_j = (c1.sample(tj) - c2.sample(uj)).length();
         let drop_idx = if res_j < res_i { i } else { j };
         out.remove(drop_idx);
     }
@@ -1244,21 +1263,21 @@ fn implicit_qbs_intersections<C2: BezierCurve>(
 /// Per-control-point coordinate quantization error (`1 ULP` per control point, propagated
 /// through de Casteljau halving so zooming into a small endpoint of a huge curve shrinks the
 /// roundoff bound accurately while preserving interior cancellation and large-offset roundoff).
-fn initial_ctrl_errors<C: BezierCurve>(curve: &C) -> SmallVec<[f64; 4]> {
+pub(super) fn initial_ctrl_errors<C: BezierCurve>(curve: &C) -> SmallVec<[f64; 4]> {
     curve
         .control_points()
         .into_iter()
-        .map(|p| f64::EPSILON * p.x.abs().max(p.y.abs()))
+        .map(|p| f64::EPSILON * p.max_abs())
         .collect()
 }
 
-fn split_ctrl_errors<C: BezierCurve>(
+pub(super) fn split_ctrl_errors<C: BezierCurve>(
     parent: &C,
     left: &C,
     right: &C,
     err: &[f64],
 ) -> (SmallVec<[f64; 4]>, SmallVec<[f64; 4]>) {
-    let mag = |p: Point| p.x.abs().max(p.y.abs());
+    let mag = Point::max_abs;
     let pl = left.control_points();
     let pr = right.control_points();
     match (err, pl.as_slice(), pr.as_slice()) {
@@ -1546,7 +1565,7 @@ fn implicit_cbs_intersections(
     let poly_scale = c3_len.max(lower_scale);
 
     // Degenerate case 2: near-quadratic CBS — drop to exact 2×2 QBS implicitization.
-    let near_q = DoubleDouble::from_f64(NEAR_QUADRATIC_TOL);
+    let near_q = DoubleDouble::from_f64(f64::DEGENERATE_COEFF_TOL);
     let degen = DoubleDouble::from_f64(BEZOUT_DEGENERATE_TOL);
     if c3_len <= near_q * lower_scale.max(degen) && c3_len * lower_scale <= near_q * l21.abs() {
         let qbs_power = p.truncate_to_quadratic();

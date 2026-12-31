@@ -51,14 +51,40 @@ impl CubicBezierSegment {
         Box2D::new(point(min_x, min_y), point(max_x, max_y))
     }
 
-    /// Symmetric Bernstein-basis edge cross products `(Δ₀×Δ₁, Δ₀×Δ₂, Δ₁×Δ₂)` for
-    /// `Δ₀ = ctrl1 - from`, `Δ₁ = ctrl2 - ctrl1`, `Δ₂ = to - ctrl2`.
+    /// Scale-free Bernstein-basis edge cross products `(extent, Δ̂₀×Δ̂₁, Δ̂₀×Δ̂₂, Δ̂₁×Δ̂₂)`
+    /// normalized by `extent = max(|Δ₀|, |Δ₁|, |Δ₂|)` so cross products never overflow/underflow
+    /// across the full IEEE-754 exponent range, returning `None` for degenerate or collinear cubics
+    /// whose cross products lie within `f64` input-quantization roundoff.
     #[inline]
-    fn edge_cross_products(&self) -> (f64, f64, f64) {
+    fn normalized_edge_cross_products(&self) -> Option<(f64, f64, f64, f64)> {
         let d0 = self.ctrl1 - self.from;
         let d1 = self.ctrl2 - self.ctrl1;
         let d2 = self.to - self.ctrl2;
-        (d0.cross(d1), d0.cross(d2), d1.cross(d2))
+        let extent = d0.length().max(d1.length()).max(d2.length());
+        if extent == 0.0 || !extent.is_finite() {
+            return None;
+        }
+        let inv_ext = 1.0 / extent;
+        let (dn0, dn1, dn2) = if inv_ext.is_finite() {
+            (d0 * inv_ext, d1 * inv_ext, d2 * inv_ext)
+        } else {
+            (d0 / extent, d1 / extent, d2 / extent)
+        };
+        let c0 = dn0.cross(dn1);
+        let c1 = dn0.cross(dn2);
+        let c2 = dn1.cross(dn2);
+        let c_scale = c0.abs().max(c1.abs()).max(c2.abs());
+        let coord_scale = self
+            .from
+            .max_abs()
+            .max(self.ctrl1.max_abs())
+            .max(self.ctrl2.max_abs())
+            .max(self.to.max_abs());
+        let rel_coord = (coord_scale / extent).max(1.0);
+        if c_scale == 0.0 || !c_scale.is_finite() || c_scale <= CROSS_ROUNDOFF_EPSILON * rel_coord {
+            return None;
+        }
+        Some((extent, c0, c1, c2))
     }
 
     /// Returns all inflection parameters `t` in `(0, 1)` in ascending order.
@@ -66,19 +92,25 @@ impl CubicBezierSegment {
     /// <https://en.wikipedia.org/wiki/Inflection_point>
     #[must_use]
     pub fn inflections(&self) -> SmallVec<[f64; 2]> {
-        // Symmetric Bernstein-form curvature numerator using adjacent control edges:
-        //   B'(t) × B''(t) = 18 * [(1-t)²·c0 + t(1-t)·c1 + t²·c2]
-        //                  = 18 * [(c0 - c1 + c2)·t² + (c1 - 2·c0)·t + c0] = 0.
-        // Using the three edge cross products directly preserves exact reversal symmetry
-        // and avoids 2nd/3rd finite-difference cancellation.
-        let (c0, c1, c2) = self.edge_cross_products();
+        // Symmetric Bernstein-form curvature numerator using normalized adjacent control edges:
+        //   B'(t) × B''(t) ∝ (1-t)²·c0 + t(1-t)·c1 + t²·c2 = 0.
+        // Substituting `u = t / (1 - t) ∈ (0, +∞)` yields `c2·u² + c1·u + c0 = 0` directly on
+        // `(c2, c1, c0)` without power-basis expansion (`c0 + c2` would cancel when
+        // `|c2| ≪ |c0|` near `t = 1`), preserving exact reversal symmetry `u ↔ 1/u`.
+        let Some((_, c0, c1, c2)) = self.normalized_edge_cross_products() else {
+            return SmallVec::new();
+        };
 
-        let qa = (c0 + c2) - c1;
-        let qb = c1 - 2.0 * c0;
-        let qc = c0;
-
-        let mut roots: SmallVec<[f64; 2]> = solve_quadratic(qa, qb, qc)
+        let mut roots: SmallVec<[f64; 2]> = solve_quadratic(c2, c1, c0)
             .into_iter()
+            .filter(|&u| u > 0.0 && u.is_finite())
+            .map(|u| {
+                if u <= 1.0 {
+                    u / (1.0 + u)
+                } else {
+                    1.0 - 1.0 / (1.0 + u)
+                }
+            })
             .filter(|&t| t > 0.0 && t < 1.0)
             .collect();
         if let [t0, t1] = roots.as_mut_slice()
@@ -86,6 +118,7 @@ impl CubicBezierSegment {
         {
             core::mem::swap(t0, t1);
         }
+        roots.dedup();
         roots
     }
 
@@ -97,23 +130,8 @@ impl CubicBezierSegment {
     /// symmetric edge cross products `(c0, c1, c2)`, followed by 2D Levenberg–Marquardt polishing.
     #[must_use]
     pub fn self_intersection(&self) -> Option<(f64, f64)> {
-        let d0 = self.ctrl1 - self.from;
-        let d1 = self.ctrl2 - self.ctrl1;
-        let d2 = self.to - self.ctrl2;
-        let extent = d0.length().max(d1.length()).max(d2.length());
-        if extent == 0.0 || !extent.is_finite() {
-            return None;
-        }
-
-        let (c0, c1, c2) = self.edge_cross_products();
+        let (extent, c0, c1, c2) = self.normalized_edge_cross_products()?;
         let c_scale = c0.abs().max(c1.abs()).max(c2.abs());
-        if c_scale == 0.0
-            || !c_scale.is_finite()
-            || c_scale / extent <= CROSS_ROUNDOFF_EPSILON * extent
-        {
-            return None;
-        }
-
         let inv_c = 1.0 / c_scale;
         if !inv_c.is_finite() {
             return None;
@@ -151,19 +169,21 @@ impl CubicBezierSegment {
 
         // With Kahan 2-FMA `edge_cross_products` and `diff_of_products(4·u0, u2, u1, u1)` plus
         // the `[0, 1]²` algebraic bound `|u_d| >= 12/13`, the closed-form Loop–Blinn roots are
-        // already within `PAIR_ROUNDOFF_EPSILON · coord_scale`; keep a final residual sanity check.
-        let coord_scale = self
-            .from
-            .x
-            .abs()
-            .max(self.from.y.abs())
-            .max(self.ctrl1.x.abs())
-            .max(self.ctrl1.y.abs())
-            .max(self.ctrl2.x.abs())
-            .max(self.ctrl2.y.abs())
-            .max(self.to.x.abs())
-            .max(self.to.y.abs());
-        let residual_tol = (EPS_POW_2_3 * extent).max(PAIR_ROUNDOFF_EPSILON * coord_scale);
+        // already within `PAIR_ROUNDOFF_EPSILON · local_scale`; verify against the local Bernstein
+        // evaluation scale so a faraway control point cannot inflate tolerance near the origin.
+        let eval_scale = |t: f64| -> f64 {
+            let s = 1.0 - t;
+            (s * s * s) * self.from.max_abs()
+                + (3.0 * s * s * t) * self.ctrl1.max_abs()
+                + (3.0 * s * t * t) * self.ctrl2.max_abs()
+                + (t * t * t) * self.to.max_abs()
+        };
+        let local_scale = eval_scale(t1).max(eval_scale(t2));
+        let param_quant =
+            f64::EPSILON * (t1 * self.derivative(t1).length() + t2 * self.derivative(t2).length());
+        let residual_tol = (EPS_POW_2_3 * extent)
+            .max(PAIR_ROUNDOFF_EPSILON * local_scale)
+            .max(param_quant);
         if (self.sample(t1) - self.sample(t2)).length() <= residual_tol {
             Some((t1, t2))
         } else {

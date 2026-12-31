@@ -8,7 +8,7 @@ pub use self::arcs::{ArcOrLineSegment, FlattenWithArcs};
 use crate::geom::{
     CROSS_ROUNDOFF_EPSILON, PAIR_ROUNDOFF_EPSILON, SQRT_EPSILON,
     curves::{Arc, CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc},
-    primitives::{Point, sum_of_products},
+    primitives::{Point, diff_of_products, sum_of_products},
     traits::ParamCurve,
 };
 
@@ -21,12 +21,19 @@ use crate::geom::{
 pub trait Flatten {
     /// Returns polyline vertices approximating `self` within Hausdorff `tolerance`.
     #[must_use]
-    fn flattened(&self, tolerance: f64) -> Vec<Point>;
+    fn flattened(&self, tolerance: f64) -> Vec<Point> {
+        let mut out = Vec::new();
+        self.flatten_into(tolerance, &mut out);
+        out
+    }
+
+    /// Appends polyline vertices approximating `self` within Hausdorff `tolerance` into `out`.
+    fn flatten_into(&self, tolerance: f64, out: &mut Vec<Point>);
 }
 
 impl Flatten for LineSegment {
-    fn flattened(&self, _tolerance: f64) -> Vec<Point> {
-        vec![self.to]
+    fn flatten_into(&self, _tolerance: f64, out: &mut Vec<Point>) {
+        out.push(self.to);
     }
 }
 
@@ -108,7 +115,7 @@ impl ParabolaFit<'_> {
     }
 }
 
-impl QuadraticBezierSegment {
+impl Flatten for QuadraticBezierSegment {
     /// Flattens `self` into `out` (excluding `self.from`, ending at `self.to`) using Raph
     /// Levien's analytic parabola-integral flattening, certifying every chord against the exact
     /// parabola Hausdorff error bound.
@@ -116,43 +123,40 @@ impl QuadraticBezierSegment {
         let d0 = self.ctrl - self.from;
         let d1 = self.to - self.ctrl;
         let d2 = d1 - d0;
-        let d2_sq = d2.square_length();
-        if tolerance <= 0.0 || !tolerance.is_finite() || d2_sq == 0.0 || !d2_sq.is_finite() {
+        let d2_len = d2.length();
+        if tolerance <= 0.0 || !tolerance.is_finite() || d2_len == 0.0 || !d2_len.is_finite() {
             out.push(self.to);
             return;
         }
 
-        let d2_len = d2_sq.sqrt();
         let coord_scale = self
             .from
-            .x
-            .abs()
-            .max(self.from.y.abs())
-            .max(self.ctrl.x.abs())
-            .max(self.ctrl.y.abs())
-            .max(self.to.x.abs())
-            .max(self.to.y.abs());
+            .max_abs()
+            .max(self.ctrl.max_abs())
+            .max(self.to.max_abs());
         // Floor tolerance at `√ε * d2_len` (caps chord count at O(ε^-1/4)) and at
         // `8ε * coord_scale` (absorbs coordinate ULP quantization noise).
         let tol = tolerance
             .max(SQRT_EPSILON * d2_len)
             .max(PAIR_ROUNDOFF_EPSILON * coord_scale);
-        let cross = d0.cross(d2);
+        let d2_unit = d2.normalize();
+        let cross_n = d0.cross(d2_unit);
         // Near-collinear foldback: perpendicular deviation is below roundoff, so avoid dividing
-        // by tiny `cross` and emit the exact reversal apex if it lies inside (0, 1).
-        if cross.abs() <= CROSS_ROUNDOFF_EPSILON * d0.length() * d2_len {
-            let t_apex = -d0.dot(d2) / d2_sq;
+        // by tiny `cross_n` and emit the exact reversal apex if it lies inside (0, 1).
+        if cross_n.abs() <= CROSS_ROUNDOFF_EPSILON * d0.length() {
+            let t_apex = -(d0 / d2_len).dot(d2_unit);
             if t_apex > 0.0 && t_apex < 1.0 {
                 out.push(self.sample(t_apex));
             }
             out.push(self.to);
             return;
         }
-        let x0 = d0.dot(d2) / (2.0 * cross);
-        let x2 = d1.dot(d2) / (2.0 * cross);
-        // Scale relating physical coordinates to canonical parabola y = x^2: 4*(cross/d2_len)^2 / d2_len.
-        let perp = 2.0 * (cross / d2_len);
-        let scale = (perp * perp) / d2_len;
+        let x0 = d0.dot(d2_unit) / (2.0 * cross_n);
+        let x2 = d1.dot(d2_unit) / (2.0 * cross_n);
+        // Scale relating physical coordinates to canonical parabola `y = x²`:
+        // `4 * cross_n² / d2_len`, factored as `(perp / d2_len) * perp` to avoid `perp²` overflow.
+        let perp = 2.0 * cross_n;
+        let scale = (perp / d2_len) * perp;
         let inv_dx = 1.0 / (x2 - x0);
         if !x0.is_finite() || !x2.is_finite() || !scale.is_finite() || !inv_dx.is_finite() {
             out.push(self.to);
@@ -189,23 +193,14 @@ impl QuadraticBezierSegment {
     }
 }
 
-impl Flatten for QuadraticBezierSegment {
-    /// Uses Raph Levien's analytic parabola-integral flattening for near-optimal non-uniform
-    /// `t`-stepping within `tolerance`.
-    fn flattened(&self, tolerance: f64) -> Vec<Point> {
-        let mut points = Vec::new();
-        self.flatten_into(tolerance, &mut points);
-        points
-    }
-}
-
 impl Flatten for CubicBezierSegment {
     /// Lowers the CBS to optimal midpoint QBS segments within `0.1 * tolerance` (exact bound
     /// `|p3 - 3*p2 + 3*p1 - p0| / (12 * sqrt(3) * k^3)`), then flattens each QBS
     /// analytically within the remaining tolerance budget.
-    fn flattened(&self, tolerance: f64) -> Vec<Point> {
+    fn flatten_into(&self, tolerance: f64, out: &mut Vec<Point>) {
         if tolerance <= 0.0 || !tolerance.is_finite() {
-            return vec![self.to];
+            out.push(self.to);
+            return;
         }
         // Adjacent-difference form cancels common translation offsets before multiplying.
         let d0 = self.ctrl1 - self.from;
@@ -214,28 +209,25 @@ impl Flatten for CubicBezierSegment {
         let cbs_err_vec = (d2 - d1) - (d1 - d0);
         let cbs_err = cbs_err_vec.length();
         if !cbs_err.is_finite() {
-            return vec![self.to];
+            out.push(self.to);
+            return;
         }
 
         let extent = d0.length().max(d1.length()).max(d2.length());
         let coord_scale = self
             .from
-            .x
-            .abs()
-            .max(self.from.y.abs())
-            .max(self.ctrl1.x.abs())
-            .max(self.ctrl1.y.abs())
-            .max(self.ctrl2.x.abs())
-            .max(self.ctrl2.y.abs())
-            .max(self.to.x.abs())
-            .max(self.to.y.abs());
+            .max_abs()
+            .max(self.ctrl1.max_abs())
+            .max(self.ctrl2.max_abs())
+            .max(self.to.max_abs());
         let tol = tolerance
             .max(SQRT_EPSILON * extent)
             .max(PAIR_ROUNDOFF_EPSILON * coord_scale);
         // Fast path: if the CBS already lies within `tol` of its finite baseline, emit a single
         // segment instead of letting parametric third-derivative error over-split straight curves.
         if self.approx_linear(tol) {
-            return vec![self.to];
+            out.push(self.to);
+            return;
         }
 
         // Exact max deviation of a CBS from its midpoint QBS is |D| / (12 * sqrt(3)).
@@ -249,7 +241,7 @@ impl Flatten for CubicBezierSegment {
         let actual_qbs_err = base_qbs_err / (k * k * k);
         let flat_tol = tol - actual_qbs_err;
 
-        let mut points = Vec::new();
+        let start_len = out.len();
         let inv_k = 1.0 / k;
         for i in 0..num_qbs {
             let t0 = f64::from(i) * inv_k;
@@ -273,13 +265,14 @@ impl Flatten for CubicBezierSegment {
                 ctrl,
                 to: sub.to,
             };
-            qbs.flatten_into(flat_tol, &mut points);
+            Flatten::flatten_into(&qbs, flat_tol, out);
         }
         // Ensure exact final endpoint without rounding drift from sub-CBS splitting.
-        if let Some(last) = points.last_mut() {
+        if out.len() > start_len
+            && let Some(last) = out.last_mut()
+        {
             *last = self.to;
         }
-        points
     }
 }
 
@@ -357,7 +350,7 @@ impl Arc {
 impl Flatten for Arc {
     /// Flattens the elliptical arc within `tolerance`: globally optimal uniform angular stepping
     /// for circles, and certified curvature-adaptive marching for eccentric ellipses.
-    fn flattened(&self, tolerance: f64) -> Vec<Point> {
+    fn flatten_into(&self, tolerance: f64, out: &mut Vec<Point>) {
         let sweep = self.sweep_angle.radians;
         if sweep == 0.0
             || !sweep.is_finite()
@@ -367,7 +360,8 @@ impl Flatten for Arc {
             || !self.radii.x.is_finite()
             || !self.radii.y.is_finite()
         {
-            return vec![self.end()];
+            out.push(self.end());
+            return;
         }
         let arc = self.with_normalized_angles();
         let sweep = arc.sweep_angle.radians;
@@ -375,7 +369,7 @@ impl Flatten for Arc {
         let ry = arc.radii.y.abs();
         let max_radius = rx.max(ry);
         let min_radius = rx.min(ry);
-        let coord_scale = arc.center.x.abs().max(arc.center.y.abs()).max(max_radius);
+        let coord_scale = arc.center.max_abs().max(max_radius);
         let tol = tolerance
             .max(SQRT_EPSILON * max_radius)
             .max(PAIR_ROUNDOFF_EPSILON * coord_scale);
@@ -384,7 +378,8 @@ impl Flatten for Arc {
             || !max_radius.is_finite()
             || max_radius <= 0.5 * tol
         {
-            return vec![arc.end()];
+            out.push(arc.end());
+            return;
         }
 
         // Chord error of a circle of radius R with step angle dθ is
@@ -400,8 +395,8 @@ impl Flatten for Arc {
             let x = arc.radii.x * cos_a;
             let y = arc.radii.y * sin_a;
             Point::new(
-                arc.center.x + cos_phi * x - sin_phi * y,
-                arc.center.y + sin_phi * x + cos_phi * y,
+                arc.center.x + diff_of_products(cos_phi, x, sin_phi, y),
+                arc.center.y + sum_of_products(sin_phi, x, cos_phi, y),
             )
         };
         let sample_angle = |angle: f64| {
@@ -412,10 +407,14 @@ impl Flatten for Arc {
         if arc.is_circular() {
             let steps = finite_step_count(sweep.abs() / min_step);
             let inv_steps = 1.0 / f64::from(steps);
-            return (1..steps)
-                .map(|i| sample_angle(arc.start_angle.radians + sweep * f64::from(i) * inv_steps))
-                .chain(core::iter::once(arc.end()))
-                .collect();
+            out.extend(
+                (1..steps)
+                    .map(|i| {
+                        sample_angle(arc.start_angle.radians + sweep * f64::from(i) * inv_steps)
+                    })
+                    .chain(core::iter::once(arc.end())),
+            );
+            return;
         }
 
         // Eccentric ellipse: march from `start_angle` with local curvature-predicted `dθ`,
@@ -426,7 +425,6 @@ impl Flatten for Arc {
         let dir = sweep.signum();
         let max_single_step = core::f64::consts::FRAC_PI_2;
         let min_step = min_step.min(max_single_step);
-        let mut points = Vec::new();
         let mut walked = 0.0;
         let mut theta = arc.start_angle.radians;
         let (mut sin_t, mut cos_t) = theta.sin_cos();
@@ -468,23 +466,24 @@ impl Flatten for Arc {
             walked = next_walked;
             theta = arc.start_angle.radians + dir * walked;
             (sin_t, cos_t) = theta.sin_cos();
-            points.push(point_from_sc(sin_t, cos_t));
+            out.push(point_from_sc(sin_t, cos_t));
         }
-        points.push(arc.end());
-        points
+        out.push(arc.end());
     }
 }
 
 impl Flatten for SvgArc {
-    fn flattened(&self, tolerance: f64) -> Vec<Point> {
+    fn flatten_into(&self, tolerance: f64, out: &mut Vec<Point>) {
         if let Some(exact) = self.to_curved_double_double_arc() {
-            let mut pts = Flatten::flattened(&exact.to_arc(), tolerance);
-            if let Some(last) = pts.last_mut() {
+            let start_len = out.len();
+            Flatten::flatten_into(&exact.to_arc(), tolerance, out);
+            if out.len() > start_len
+                && let Some(last) = out.last_mut()
+            {
                 *last = self.to;
             }
-            pts
         } else {
-            vec![self.to]
+            out.push(self.to);
         }
     }
 }
@@ -660,9 +659,9 @@ pub(in crate::geom) mod tests {
     pub(super) fn qbs_apex_ts(qbs: &super::QuadraticBezierSegment) -> Vec<f64> {
         let d0 = qbs.ctrl - qbs.from;
         let d2 = (qbs.to - qbs.ctrl) - d0;
-        let d2_sq = d2.square_length();
-        if d2_sq > 0.0 && d2_sq.is_finite() {
-            let t = -d0.dot(d2) / d2_sq;
+        let d2_len = d2.length();
+        if d2_len > 0.0 && d2_len.is_finite() {
+            let t = -(d0 / d2_len).dot(d2.normalize());
             if t > 0.0 && t < 1.0 {
                 return vec![t];
             }
