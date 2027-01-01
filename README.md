@@ -59,6 +59,9 @@ Options:
   -o, --out <OUT>
           Output file path (overwrites old files), else writes to stdout
 
+      --preview
+          Write an SVG toolpath preview instead of G-code
+
       --settings <SETTINGS>
           Provide settings from a JSON file. Overrides command-line arguments
 
@@ -113,6 +116,12 @@ Options:
 ```
 
 </details>
+
+#### Preview
+
+Run `svg2gcode examples/island.svg --preview -o preview.svg` to see the same
+toolpath as in the web UI. Red lines show the strokes and dashed green lines
+show travel between them. Omit `-o` to write the SVG to standard output.
 
 #### Example
 

@@ -1599,6 +1599,7 @@ dependencies = [
  "roxmltree",
  "serde_json",
  "svg2gcode",
+ "svg2star",
  "svgtypes",
 ]
 

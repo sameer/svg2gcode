@@ -20,6 +20,10 @@ use svg2gcode::{
     config::{ConversionOptions, Settings, SupportedFunctionality, Version},
     svg_to_gcode,
 };
+use svg2star::{
+    lower::svg_to_turtle,
+    turtle::{CoordinateSystem, SvgPreviewTurtle},
+};
 use svgtypes::Length;
 
 #[derive(Debug, Parser)]
@@ -52,6 +56,9 @@ struct Opt {
     /// Output file path (overwrites old files), else writes to stdout
     #[arg(short, long)]
     out: Option<PathBuf>,
+    /// Write an SVG toolpath preview instead of G-code
+    #[arg(long, conflicts_with = "export")]
+    preview: bool,
     /// Provide settings from a JSON file. Overrides command-line arguments.
     #[arg(long)]
     settings: Option<PathBuf>,
@@ -356,6 +363,22 @@ fn main() -> io::Result<()> {
         },
     )
     .unwrap();
+
+    if opt.preview {
+        let preview = svg_to_turtle(
+            &document,
+            &settings.conversion.inner,
+            options,
+            SvgPreviewTurtle::default(),
+            CoordinateSystem::YUp,
+        )
+        .into_preview();
+        return if let Some(path) = opt.out {
+            std::fs::write(path, preview)
+        } else {
+            io::stdout().write_all(preview.as_bytes())
+        };
+    }
 
     let program = svg_to_gcode(&document, &settings.conversion, options, machine);
 
