@@ -262,6 +262,7 @@ fn test_svg_roundtrip() {
             optimize_path_order: false,
             selector_filter: None,
             starting_point: [None; 2],
+            ..Default::default()
         },
         title: "test".to_string(),
         autofocus: false,
@@ -336,6 +337,7 @@ fn svg_fill_rect_uses_raster_fill() {
             optimize_path_order: false,
             selector_filter: None,
             starting_point: [None; 2],
+            ..Default::default()
         },
         title: "fill-test".to_string(),
         autofocus: false,
@@ -407,6 +409,7 @@ fn svg_raster_bottom_up_emits_descending_rows() {
             optimize_path_order: false,
             selector_filter: None,
             starting_point: [None; 2],
+            ..Default::default()
         },
         title: "bottom-up-test".to_string(),
         autofocus: false,

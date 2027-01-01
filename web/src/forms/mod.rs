@@ -28,7 +28,8 @@ mod inputs;
 use editors::{BeginSequenceInput, EndSequenceInput, ToolOffSequenceInput, ToolOnSequenceInput};
 use help::SelectorFilterHelp;
 use inputs::{
-    DpiInput, FeedrateInput, OriginXInput, OriginYInput, SelectorFilterInput, ToleranceInput,
+    DedupeToleranceInput, DpiInput, FeedrateInput, OriginXInput, OriginYInput, PenDownBridgeInput,
+    SelectorFilterInput, ToleranceInput,
 };
 
 #[function_component(SettingsForm)]
@@ -38,6 +39,8 @@ pub fn settings_form() -> Html {
 
     let disabled = form_state.tolerance.is_err()
         || form_state.feedrate.is_err()
+        || form_state.dedupe_tolerance_mm.is_err()
+        || form_state.pen_down_bridge_mm.is_err()
         || form_state.dpi.is_err()
         || form_state
             .origin
@@ -75,6 +78,10 @@ pub fn settings_form() -> Html {
         form_dispatch.reduce_mut_callback_with(|form, event: Event| {
             form.optimize_path_order = event.target_unchecked_into::<HtmlInputElement>().checked();
         });
+
+    let on_deduplicate_change = form_dispatch.reduce_mut_callback_with(|form, event: Event| {
+        form.deduplicate = event.target_unchecked_into::<HtmlInputElement>().checked();
+    });
 
     let on_checksums_change = form_dispatch.reduce_mut_callback_with(|form, event: Event| {
         form.checksums = event.target_unchecked_into::<HtmlInputElement>().checked();
@@ -157,6 +164,22 @@ pub fn settings_form() -> Html {
                                 onchange={on_optimize_path_order_change}
                             />
                         </FormGroup>
+                    </div>
+                    <div class="column col-12">
+                        <FormGroup>
+                            <Checkbox
+                                label="Deduplicate strokes"
+                                desc="Remove duplicate geometry and stitch touching strokes into continuous paths before output."
+                                checked={form_state.deduplicate}
+                                onchange={on_deduplicate_change}
+                            />
+                        </FormGroup>
+                    </div>
+                    <div class="column col-6 col-sm-12">
+                        <DedupeToleranceInput/>
+                    </div>
+                    <div class="column col-6 col-sm-12">
+                        <PenDownBridgeInput/>
                     </div>
                     <div class="column col-12">
                         <DpiInput/>

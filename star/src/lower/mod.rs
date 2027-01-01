@@ -13,13 +13,15 @@ use crate::{
     geom::primitives::{Box2D, Point, Transform},
     lower::{
         elements::{ClipPathState, UseState, ViewportState},
-        selector::SelectorList,
         visit::ExpansionState,
     },
     turtle::{
-        CoordinateSystem, DpiConvertingTurtle, PreprocessTurtle, StrokeCollectingTurtle, Terrarium,
-        Turtle,
-        elements::{Stroke, minimize_travel_time},
+        CoordinateSystem, DpiConvertingTurtle, Geometry, PreprocessTurtle, StrokeCollectingTurtle,
+        Terrarium, Turtle,
+        elements::{
+            Stroke, bridge_pen_down_gaps, dedupe_strokes, drop_overlapping_strokes,
+            join_collinear_overlaps, merge_connected_strokes, minimize_travel_time, stitch_strokes,
+        },
     },
 };
 
@@ -62,6 +64,23 @@ pub struct ConversionConfig {
     /// <https://developer.mozilla.org/en-US/docs/Web/CSS/Guides/Selectors>
     pub selector_filter: Option<String>,
     pub starting_point: [Option<f64>; 2],
+    /// Remove strokes that duplicate the geometry of an earlier stroke
+    /// (CAD/blender exports often emit the same shape many times).
+    pub deduplicate: bool,
+    /// Maximum distance in millimeters at which two parallel strokes count as
+    /// the same ink.
+    ///
+    /// The geometric dedup pass drops a stroke when it is fully covered by
+    /// earlier geometry at this distance. Set it to your pen width (1 mm is a
+    /// clean default for a 0.7 mm ballpoint). `0` disables the geometric pass;
+    /// exact duplicates are still removed while [`Self::deduplicate`] is on.
+    pub dedupe_tolerance_mm: f64,
+    /// Bridge gaps up to this many **paper** millimeters with the pen down
+    /// instead of lifting.
+    ///
+    /// A connector is only drawn when it runs along ink that is already in the
+    /// drawing, so it cannot show. `0` always lifts.
+    pub pen_down_bridge_mm: f64,
 }
 
 const fn zero_origin() -> [Option<f64>; 2] {
@@ -77,6 +96,9 @@ impl Default for ConversionConfig {
             optimize_path_order: false,
             selector_filter: None,
             starting_point: zero_origin(),
+            deduplicate: true,
+            dedupe_tolerance_mm: 1.0,
+            pen_down_bridge_mm: 0.5,
         }
     }
 }
@@ -224,67 +246,14 @@ pub fn svg_to_turtle<T: Turtle>(
         [None, None] => Transform::identity(),
     };
 
-    let mut conversion_visitor = ConversionVisitor {
-        terrarium: Terrarium::new(DpiConvertingTurtle::new(config.dpi, turtle)),
-        coordinate_system,
-        config,
-        options: options.clone(),
-        name_stack: vec![],
-        selector_filter: selector_filter.clone(),
-        css_rules: &css_rules,
-        viewport: ViewportState::new(config.dpi),
-        expansions: ExpansionState::default(),
-        use_state: UseState::default(),
-        visiting: vec![],
-        clip_paths: ClipPathState::default(),
-    };
-
-    conversion_visitor
-        .terrarium
-        .push_transform(origin_transform);
-    conversion_visitor.begin();
-
-    if config.optimize_path_order {
-        let strokes = svg_to_optimized_strokes(
-            doc,
-            config,
-            options,
-            origin_transform,
-            selector_filter,
-            &css_rules,
-            coordinate_system,
-            starting_point,
-        );
-        conversion_visitor.terrarium.apply_strokes(strokes);
-    } else {
-        visit::depth_first_visit(doc, &mut conversion_visitor);
-    }
-
-    conversion_visitor.end();
-    conversion_visitor.terrarium.pop_transform();
-
-    conversion_visitor.terrarium.finish().into_inner()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn svg_to_optimized_strokes<'a, 'input>(
-    doc: &Document<'input>,
-    config: &'a ConversionConfig,
-    options: ConversionOptions,
-    origin_transform: Transform,
-    selector_filter: Option<SelectorList>,
-    css_rules: &'a style::CssRules<'input>,
-    coordinate_system: CoordinateSystem,
-    starting_point: [Option<f64>; 2],
-) -> Vec<Stroke> {
     let mut collect_visitor = ConversionVisitor {
         terrarium: Terrarium::new(StrokeCollectingTurtle::default()),
         coordinate_system,
         config,
         options,
         name_stack: vec![],
-        selector_filter,
-        css_rules,
+        selector_filter: selector_filter.clone(),
+        css_rules: &css_rules,
         viewport: ViewportState::new(config.dpi),
         expansions: ExpansionState::default(),
         use_state: UseState::default(),
@@ -296,8 +265,87 @@ fn svg_to_optimized_strokes<'a, 'input>(
     visit::depth_first_visit(doc, &mut collect_visitor);
     collect_visitor.end();
     collect_visitor.terrarium.pop_transform();
-    let strokes = collect_visitor.terrarium.finish().into_strokes();
-    minimize_travel_time(strokes, starting_point)
+    let Geometry {
+        strokes,
+        fill_regions,
+        #[cfg(feature = "image")]
+        images,
+    } = collect_visitor.terrarium.finish().into_geometry();
+
+    let strokes = clean_strokes(strokes, config);
+
+    let strokes = if config.optimize_path_order {
+        minimize_travel_time(strokes, starting_point)
+    } else {
+        strokes
+    };
+
+    let stitch_tolerance = mm_to_user_units_at_dpi(STITCH_TOLERANCE_MM, config.dpi);
+    let strokes = bridge_pen_down_gaps(
+        strokes,
+        stitch_tolerance,
+        bridge_tolerance(config),
+        mm_to_user_units_at_dpi(BRIDGE_INVISIBLE_MM, config.dpi),
+        mm_to_user_units_at_dpi(BRIDGE_INK_RADIUS_MM, config.dpi),
+    );
+    let strokes = merge_connected_strokes(strokes, stitch_tolerance);
+
+    let mut terrarium = Terrarium::new(DpiConvertingTurtle::new(config.dpi, turtle));
+    #[cfg(feature = "image")]
+    terrarium.apply_images(images);
+    terrarium.apply_fills(fill_regions);
+    terrarium.apply_strokes(strokes);
+    terrarium.finish().into_inner()
+}
+
+/// Tolerance for treating two stroke endpoints as coincident, in paper
+/// millimeters.
+const STITCH_TOLERANCE_MM: f64 = 0.05;
+
+/// Gaps below this many paper millimeters are bridged with the pen down
+/// without looking for ink: such a connector is narrower than the pen.
+const BRIDGE_INVISIBLE_MM: f64 = 0.3;
+
+/// How close a longer pen-down connector must stay to existing ink, in paper
+/// millimeters.
+const BRIDGE_INK_RADIUS_MM: f64 = 0.3;
+
+/// Relative cap on the geometric overlap tolerance: a fraction of the drawing
+/// diagonal, so small drawings are not treated as one big duplicate.
+const OVERLAP_TOLERANCE_FRACTION: f64 = 0.005;
+
+fn mm_to_user_units_at_dpi(mm: f64, dpi: f64) -> f64 {
+    UomLength::new::<millimeter>(mm).get::<inch>() * dpi
+}
+
+fn bridge_tolerance(config: &ConversionConfig) -> f64 {
+    let mm = config.pen_down_bridge_mm;
+    if !mm.is_finite() || mm <= 0.0 {
+        return 0.0;
+    }
+    mm_to_user_units_at_dpi(mm, config.dpi)
+}
+
+fn clean_strokes(strokes: Vec<Stroke>, config: &ConversionConfig) -> Vec<Stroke> {
+    if !config.deduplicate {
+        return strokes;
+    }
+    let strokes = dedupe_strokes(strokes);
+    let stitch_tolerance = mm_to_user_units_at_dpi(STITCH_TOLERANCE_MM, config.dpi);
+    let strokes = stitch_strokes(strokes, stitch_tolerance);
+    let strokes = join_collinear_overlaps(strokes, stitch_tolerance);
+
+    let requested_mm = config.dedupe_tolerance_mm;
+    if !requested_mm.is_finite() || requested_mm <= 0.0 {
+        return strokes;
+    }
+    let diagonal_mm = strokes
+        .iter()
+        .map(Stroke::bounding_box)
+        .reduce(|a, b| Box2D::from_points(a.min, [a.max, b.min, b.max]))
+        .map_or(0.0, |bb| (bb.max - bb.min).length() * 25.4 / config.dpi);
+    let tolerance_mm = requested_mm.min(OVERLAP_TOLERANCE_FRACTION * diagonal_mm);
+    drop_overlapping_strokes(strokes, mm_to_user_units_at_dpi(tolerance_mm, config.dpi))
 }
 
 fn node_name<'input>(node: Node<'_, 'input>, attr_to_print: Option<&str>) -> Cow<'input, str> {
@@ -475,5 +523,59 @@ mod pipeline_tests {
                 generated.unit
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use roxmltree::Document;
+
+    use super::*;
+
+    fn strokes(svg: &str, config: &ConversionConfig) -> Vec<Stroke> {
+        let doc = Document::parse(svg).unwrap();
+        svg_to_turtle(
+            &doc,
+            config,
+            ConversionOptions::default(),
+            StrokeCollectingTurtle::default(),
+            CoordinateSystem::YDown,
+        )
+        .into_strokes()
+    }
+
+    #[test]
+    fn duplicate_strokes_are_removed_and_touching_chains_stitched() {
+        let svg = r#"<svg width="100" height="100" viewBox="0 0 100 100">
+            <line x1="0" y1="10" x2="20" y2="10" stroke="black"/>
+            <line x1="0" y1="10" x2="20" y2="10" stroke="black"/>
+            <line x1="30" y1="20" x2="40" y2="20" stroke="black"/>
+            <line x1="40" y1="20" x2="50" y2="20" stroke="black"/>
+        </svg>"#;
+        let config = ConversionConfig {
+            dpi: 25.4,
+            origin: [None, None],
+            optimize_path_order: false,
+            ..Default::default()
+        };
+        let cleaned = strokes(svg, &config);
+        assert_eq!(cleaned.len(), 2);
+        let chain = cleaned
+            .iter()
+            .find(|stroke| {
+                stroke.commands().len() == 1 && (stroke.end_point().x - 50.).abs() < 1e-6
+            })
+            .expect("touching collinear segments should form one stroke");
+        assert!((chain.start_point().x - 30.).abs() < 1e-6);
+
+        let raw = strokes(
+            svg,
+            &ConversionConfig {
+                deduplicate: false,
+                pen_down_bridge_mm: 0.,
+                ..config
+            },
+        );
+        assert!(raw.len() >= 3, "cleanup off keeps the duplicates");
     }
 }
