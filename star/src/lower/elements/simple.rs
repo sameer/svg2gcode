@@ -2,6 +2,7 @@
 
 use std::result::Result;
 
+use log::warn;
 use roxmltree::Node;
 use smallvec::{SmallVec, smallvec};
 use svgtypes::{Error, PathParser, PathSegment, PointsParser};
@@ -59,7 +60,22 @@ impl<'a, 'input> SimpleElement<'a, 'input> {
         match self.kind {
             Kind::Path => {
                 let d = self.node.attribute("d").ok_or(Error::InvalidValue)?;
-                PathParser::from(d).collect::<Result<_, _>>()
+                // Draw the path up to (but not including) the segment with the first error
+                // https://www.w3.org/TR/SVG2/paths.html#PathDataErrorHandling
+                let mut segments = SmallVec::new();
+                for segment in PathParser::from(d) {
+                    match segment {
+                        Ok(segment) => segments.push(segment),
+                        Err(err) => {
+                            warn!(
+                                "Invalid path data in {:?}, drawing up to the error: {err}",
+                                self.node
+                            );
+                            break;
+                        }
+                    }
+                }
+                Ok(segments)
             }
             Kind::Polygon { is_closed } => {
                 let points = self.node.attribute("points").ok_or(Error::InvalidValue)?;
