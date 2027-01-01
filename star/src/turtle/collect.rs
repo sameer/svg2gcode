@@ -1,12 +1,37 @@
-use super::{Turtle, elements::Stroke};
+#[cfg(feature = "image")]
+use super::elements::RasterImage;
+use super::{
+    Turtle,
+    elements::{Shape, Stroke},
+};
 
-/// Collects [Stroke]s for pre-flattening operations.
+/// Collects geometry for pre-flattening operations.
 #[derive(Debug, Default)]
 pub struct StrokeCollectingTurtle {
     strokes: Vec<Stroke>,
+    fill_regions: Vec<Shape>,
+    #[cfg(feature = "image")]
+    images: Vec<RasterImage>,
+}
+
+/// Everything collected from one document.
+pub struct Geometry {
+    pub strokes: Vec<Stroke>,
+    pub fill_regions: Vec<Shape>,
+    #[cfg(feature = "image")]
+    pub images: Vec<RasterImage>,
 }
 
 impl StrokeCollectingTurtle {
+    pub fn into_geometry(self) -> Geometry {
+        Geometry {
+            strokes: self.strokes,
+            fill_regions: self.fill_regions,
+            #[cfg(feature = "image")]
+            images: self.images,
+        }
+    }
+
     pub fn into_strokes(self) -> Vec<Stroke> {
         self.strokes
     }
@@ -21,9 +46,11 @@ impl Turtle for StrokeCollectingTurtle {
     }
 
     #[cfg(feature = "image")]
-    fn image(&mut self, _image: super::elements::RasterImage) {}
+    fn image(&mut self, image: RasterImage) {
+        self.images.push(image);
+    }
 
-    fn fill(&mut self, _shape: super::elements::Shape) {
-        // TODO?
+    fn fill(&mut self, shape: Shape) {
+        self.fill_regions.push(shape);
     }
 }

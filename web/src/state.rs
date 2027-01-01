@@ -26,6 +26,9 @@ pub struct FormState {
     pub newline_before_comment: bool,
     pub starting_point: [Option<Result<f64, ParseFloatError>>; 2],
     pub selector_filter: Option<Result<String, String>>,
+    pub deduplicate: bool,
+    pub dedupe_tolerance_mm: Result<f64, ParseFloatError>,
+    pub pen_down_bridge_mm: Result<f64, ParseFloatError>,
 }
 
 impl Default for FormState {
@@ -59,6 +62,9 @@ impl TryInto<Settings> for &FormState {
                     ],
                     extra_attribute_name: None,
                     optimize_path_order: self.optimize_path_order,
+                    deduplicate: self.deduplicate,
+                    dedupe_tolerance_mm: self.dedupe_tolerance_mm.clone()?,
+                    pen_down_bridge_mm: self.pen_down_bridge_mm.clone()?,
                     selector_filter: self
                         .selector_filter
                         .clone()
@@ -117,6 +123,9 @@ impl From<&Settings> for FormState {
                 .supported_functionality
                 .circular_interpolation,
             optimize_path_order: settings.conversion.inner.optimize_path_order,
+            deduplicate: settings.conversion.inner.deduplicate,
+            dedupe_tolerance_mm: Ok(settings.conversion.inner.dedupe_tolerance_mm),
+            pen_down_bridge_mm: Ok(settings.conversion.inner.pen_down_bridge_mm),
             origin: [
                 settings.conversion.inner.origin[0].map(Ok),
                 settings.conversion.inner.origin[1].map(Ok),

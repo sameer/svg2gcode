@@ -82,6 +82,18 @@ form_input! {
         origin => 1,
         settings.conversion.inner.origin => 1,
     }
+    DedupeTolerance {
+        "Duplicate tolerance (mm)",
+        "Parallel strokes closer than this count as the same ink. 0 disables the geometric duplicate pass.",
+        dedupe_tolerance_mm,
+        settings.conversion.inner.dedupe_tolerance_mm,
+    }
+    PenDownBridge {
+        "Pen-down bridge gap (mm)",
+        "Bridge gaps up to this size with the pen down when the connector runs along existing ink. 0 always lifts.",
+        pen_down_bridge_mm,
+        settings.conversion.inner.pen_down_bridge_mm,
+    }
 }
 
 /// CSS selector choosing which SVG elements are converted. Empty disables filtering.

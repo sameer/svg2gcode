@@ -111,6 +111,17 @@ struct Opt {
     /// Starting point , usefull only if try optimize path
     #[arg(long)]
     starting_point: Option<String>,
+    /// Remove strokes that duplicate the geometry of an earlier stroke
+    #[arg(long)]
+    deduplicate: Option<bool>,
+    /// Maximum distance (mm) at which two parallel strokes count as the same ink;
+    /// 0 disables the geometric duplicate pass
+    #[arg(long, value_name = "MM")]
+    dedupe_tolerance: Option<f64>,
+    /// Bridge gaps up to this many paper millimeters with the pen down instead
+    /// of lifting; 0 always lifts
+    #[arg(long, value_name = "MM")]
+    pen_down_bridge: Option<f64>,
 }
 
 fn main() -> io::Result<()> {
@@ -208,6 +219,15 @@ fn main() -> io::Result<()> {
         }
         if let Some(selector_filter) = opt.selector_filter {
             settings.conversion.inner.selector_filter = Some(selector_filter);
+        }
+        if let Some(deduplicate) = opt.deduplicate {
+            settings.conversion.inner.deduplicate = deduplicate;
+        }
+        if let Some(dedupe_tolerance) = opt.dedupe_tolerance {
+            settings.conversion.inner.dedupe_tolerance_mm = dedupe_tolerance;
+        }
+        if let Some(pen_down_bridge) = opt.pen_down_bridge {
+            settings.conversion.inner.pen_down_bridge_mm = pen_down_bridge;
         }
 
         if let Version::Unknown(ref unknown) = settings.version {

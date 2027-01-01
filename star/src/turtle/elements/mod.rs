@@ -3,6 +3,10 @@
 use std::{iter, ops::Range};
 
 pub use self::tsp::minimize_travel_time;
+pub use self::{
+    overlap::{bridge_pen_down_gaps, drop_overlapping_strokes, join_collinear_overlaps},
+    stroke_ops::{dedupe_strokes, merge_connected_strokes, stitch_strokes},
+};
 pub use crate::geom::flatten::{ArcOrLineSegment, FlattenWithArcs};
 use crate::geom::{
     curves::{CubicBezierSegment, LineSegment, QuadraticBezierSegment, SvgArc},
@@ -12,6 +16,12 @@ use crate::geom::{
 
 /// Reorders strokes to minimize pen-up travel using TSP heuristics
 mod tsp;
+
+/// Removes strokes whose ink duplicates earlier geometry.
+mod overlap;
+
+/// Stroke deduplication, stitching, and collinear command cleanup.
+mod stroke_ops;
 
 /// Find intersections between curves and lines in parameterized (t, u) form.
 mod intersect;

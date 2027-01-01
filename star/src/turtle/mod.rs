@@ -23,7 +23,9 @@ mod preprocess;
 mod svg_preview;
 
 pub use self::{
-    collect::StrokeCollectingTurtle, dpi::DpiConvertingTurtle, preprocess::PreprocessTurtle,
+    collect::{Geometry, StrokeCollectingTurtle},
+    dpi::DpiConvertingTurtle,
+    preprocess::PreprocessTurtle,
     svg_preview::SvgPreviewTurtle,
 };
 
@@ -637,6 +639,32 @@ impl<T: Turtle + std::fmt::Debug> Terrarium<T> {
     ) {
         for shape in self.to_shapes(closed_paths, fill_rule) {
             self.turtle.fill(shape);
+        }
+    }
+
+    /// Passes already-built fill shapes (with transforms attached) to the
+    /// underlying turtle.
+    pub fn apply_fills(&mut self, shapes: impl IntoIterator<Item = Shape>) {
+        let shapes: Vec<Shape> = shapes.into_iter().collect();
+        if shapes.is_empty() {
+            return;
+        }
+        self.begin();
+        for shape in shapes {
+            self.turtle.fill(shape);
+        }
+    }
+
+    /// Passes already-transformed raster images to the underlying turtle.
+    #[cfg(feature = "image")]
+    pub fn apply_images(&mut self, images: impl IntoIterator<Item = elements::RasterImage>) {
+        let images: Vec<elements::RasterImage> = images.into_iter().collect();
+        if images.is_empty() {
+            return;
+        }
+        self.begin();
+        for image in images {
+            self.turtle.image(image);
         }
     }
 
