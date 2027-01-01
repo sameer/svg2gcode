@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 svg2gcode = { path = "../g_code", version = "0.5.0", features = ["serde"] }
+svg2star = { path = "../star", version = "0.5.0" }
 env_logger = "0.11"
 log.workspace = true
 g-code.workspace = true
