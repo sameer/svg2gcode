@@ -506,4 +506,20 @@ mod tests {
         assert!(res.strokes.is_empty());
         assert!(res.fills.is_empty());
     }
+
+    #[test]
+    fn path_with_invalid_data_is_drawn_up_to_the_error() {
+        // https://www.w3.org/TR/SVG2/paths.html#PathDataErrorHandling
+        let res = run(r#"
+            <svg width="100" height="100" viewBox="0 0 100 100">
+                <path d="M 0 10 L 50 10 L 50 x 0 0" stroke="black"/>
+            </svg>
+        "#);
+        let [stroke] = res.strokes.as_slice() else {
+            panic!("expected 1 stroke, got {}", res.strokes.len());
+        };
+        assert!((stroke.start_point().x - 0.0).abs() < 1e-6);
+        assert!((stroke.end_point().x - 50.0).abs() < 1e-6);
+        assert!((stroke.end_point().y - 10.0).abs() < 1e-6);
+    }
 }
